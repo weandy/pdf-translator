@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from pdftr.config import Settings
-from pdftr.domain.llm import ChatOptions, ChatResult
+from pdftr.domain.llm import ChatError, ChatOptions, ChatResult, ChatUsage
 from pdftr.glossary import sources
 from pdftr.glossary.extract import PROMPT as EXTRACT_PROMPT
 from pdftr.glossary.extract import Extraction, extract_terms, frequent_candidates, parse, select_candidate_contexts
@@ -468,3 +468,111 @@ def test_term_selection_filters_legacy_lazy_self_maps_lets_library_fill_and_keep
     # 用户显式指定的自映射不受自动抽取过滤影响，且优先于公共词库。
     user_selection = TermSelection(found, {"drop-in": "drop-in"}, lambda: library)
     assert user_selection.match_segment("A drop-in module.") == ({"drop-in": "drop-in"}, {}, {})
+
+
+def test_extract_terms_downgrades_when_thinking_exhausts_budget():
+    # 1. xhigh 返回 length 且正文为空时自动降级 low (4000) 并累加用量
+    seen1: list[tuple[str, int]] = []
+
+    class LowRecoverChat:
+        model = "deepseek-v4-pro"
+
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            seen1.append((opts.thinking, opts.max_tokens))
+            if opts.thinking == "xhigh":
+                return ChatResult(
+                    text="",
+                    finish_reason="length",
+                    usage=ChatUsage(prompt_tokens=100, completion_tokens=8000, reasoning_tokens=8000),
+                )
+            return ChatResult(
+                text="领域：自然语言处理\nAI公共词库：启用\nattention=注意力",
+                finish_reason="stop",
+                usage=ChatUsage(prompt_tokens=100, completion_tokens=500, reasoning_tokens=400),
+            )
+
+        async def list_models(self) -> list[str]:
+            return []
+
+    got1 = asyncio.run(extract_terms(LowRecoverChat(), title="T", abstract="A", intro="I", headings=[]))
+    assert seen1 == [("xhigh", 8000), ("low", 4000)]
+    assert got1.use_library and got1.domain == "自然语言处理" and got1.terms == {"attention": "注意力"}
+    assert got1.usage == ChatUsage(prompt_tokens=200, completion_tokens=8500, reasoning_tokens=8400)
+
+    # 2. xhigh 与 low 均耗尽为空时继续降级 off (1500) 并累加三次用量
+    seen2: list[tuple[str, int]] = []
+
+    class OffRecoverChat:
+        model = "deepseek-v4-pro"
+
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            seen2.append((opts.thinking, opts.max_tokens))
+            if opts.thinking != "off":
+                return ChatResult(
+                    text="",
+                    finish_reason="length",
+                    usage=ChatUsage(
+                        prompt_tokens=10,
+                        completion_tokens=opts.max_tokens,
+                        reasoning_tokens=opts.max_tokens,
+                    ),
+                )
+            return ChatResult(
+                text="领域：深度学习\nAI公共词库：启用\nresidual connection=残差连接",
+                finish_reason="stop",
+                usage=ChatUsage(prompt_tokens=10, completion_tokens=120),
+            )
+
+        async def list_models(self) -> list[str]:
+            return []
+
+    got2 = asyncio.run(extract_terms(OffRecoverChat(), title="T", abstract="A", intro="I", headings=[]))
+    assert seen2 == [("xhigh", 8000), ("low", 4000), ("off", 1500)]
+    assert got2.terms == {"residual connection": "残差连接"}
+    assert got2.usage == ChatUsage(prompt_tokens=30, completion_tokens=12120, reasoning_tokens=12000)
+
+    # 3. low 降级阶段超时仍继续兜底至 off (1500)
+    seen3: list[tuple[str, int]] = []
+
+    class LowTimeoutChat:
+        model = "deepseek-v4-pro"
+
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            seen3.append((opts.thinking, opts.max_tokens))
+            if opts.thinking == "xhigh":
+                return ChatResult(
+                    text="",
+                    finish_reason="length",
+                    usage=ChatUsage(prompt_tokens=5, completion_tokens=8000),
+                )
+            if opts.thinking == "low":
+                raise ChatError("术语抽取请求超时", retryable=True, status_code=408)
+            return ChatResult(
+                text="领域：机器学习\nAI公共词库：启用\nattention=注意力",
+                finish_reason="stop",
+                usage=ChatUsage(prompt_tokens=5, completion_tokens=60),
+            )
+
+        async def list_models(self) -> list[str]:
+            return []
+
+    got3 = asyncio.run(extract_terms(LowTimeoutChat(), title="T", abstract="A", intro="I", headings=[]))
+    assert seen3 == [("xhigh", 8000), ("low", 4000), ("off", 1500)]
+    assert got3.use_library and got3.terms == {"attention": "注意力"}
+    assert got3.usage == ChatUsage(prompt_tokens=10, completion_tokens=8060)
+
+    # 4. refusal / content_filter 不触发降级重试
+    class RefusalChat:
+        model = "deepseek-v4-pro"
+        calls = 0
+
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            self.calls += 1
+            return ChatResult(text="", finish_reason="refusal")
+
+        async def list_models(self) -> list[str]:
+            return []
+
+    rc = RefusalChat()
+    got4 = asyncio.run(extract_terms(rc, title="T", abstract="A", intro="I", headings=[]))
+    assert rc.calls == 1 and got4.domain == "" and not got4.terms and not got4.use_library

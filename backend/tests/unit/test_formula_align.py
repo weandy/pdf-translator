@@ -14,6 +14,7 @@ from pdftr.fusion.formula_align import (
     locate_formulas,
     merge_torn_formulas,
     promote_native_math_spans,
+    recover_omitted_native_math_spans,
     refine_block,
 )
 
@@ -982,3 +983,146 @@ def test_trailing_citation_brackets_and_left_underscore_identifier() -> None:
         ("text", "foo_"),
         ("inline_formula", ". b a r = 1"),
     ]
+
+
+def test_recover_omitted_native_math_spans_and_negative_guards() -> None:
+    def seq_chars(items: list[tuple[str, str, float, float, float]]) -> list[Char]:
+        out: list[Char] = []
+        x = 10.0
+        for ch, font, size, y0, y1 in items:
+            w = 2.2 if ch == " " else 4.5
+            out.append(Char(c=ch, bbox=Rect(x0=x, y0=y0, x1=x + w, y1=y1), font=font, size=size, line=0))
+            x += w
+        return out
+
+    # 1. 正例：脚注中漏抽 q · k = sum_{i=1}^{d_k} q_i k_i，CMEX P 转 \sum，上下限叠排不乱序
+    prefix_items = [(ch, "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9) for ch in "Then their dot product,"]
+    math_prefix = [
+        (" ", "CMMI9", 9.0, 713.8, 721.7),
+        ("q", "CMMI9", 9.0, 713.8, 721.7),
+        (" ", "CMSY9", 9.0, 713.3, 721.7),
+        ("·", "CMSY9", 9.0, 713.3, 721.7),
+        (" ", "CMMI9", 9.0, 713.8, 721.7),
+        ("k", "CMMI9", 9.0, 713.8, 721.7),
+        (" ", "CMR9", 9.0, 713.8, 721.7),
+        ("=", "CMR9", 9.0, 713.8, 721.7),
+        (" ", "CMEX9", 9.0, 712.9, 725.4),
+        ("P", "CMEX9", 9.0, 712.9, 718.7),
+    ]
+    chars = seq_chars(prefix_items + math_prefix)
+    sum_x = chars[-1].bbox.x1
+    # 在同一横坐标区间叠加 CMEX9 右侧上限 d_k 与下限 i=1
+    chars.extend(
+        [
+            Char(c="d", bbox=Rect(x0=sum_x, y0=711.6, x1=sum_x + 3.8, y1=716.9), font="CMMI6", size=6.0, line=0),
+            Char(c="i", bbox=Rect(x0=sum_x, y0=718.6, x1=sum_x + 2.6, y1=723.9), font="CMMI6", size=6.0, line=1),
+            Char(c="=", bbox=Rect(x0=sum_x + 2.6, y0=718.6, x1=sum_x + 8.2, y1=723.9), font="CMR6", size=6.0, line=1),
+            Char(c="k", bbox=Rect(x0=sum_x + 3.8, y0=713.7, x1=sum_x + 7.6, y1=718.1), font="CMMI5", size=5.0, line=0),
+            Char(c="1", bbox=Rect(x0=sum_x + 8.2, y0=718.6, x1=sum_x + 11.9, y1=723.9), font="CMR6", size=6.0, line=1),
+        ]
+    )
+    tail_chars = [
+        (" ", "CMMI9", 9.0, 713.8, 724.5),
+        ("q", "CMMI9", 9.0, 713.8, 721.7),
+        ("i", "CMMI6", 6.0, 716.8, 722.2),
+        ("k", "CMMI9", 9.0, 713.8, 721.7),
+        ("i", "CMMI6", 6.0, 716.8, 722.2),
+        (",", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
+        (" ", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
+    ] + [(ch, "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9) for ch in "has variance "] + [
+        ("d", "CMMI9", 9.0, 713.8, 721.7),
+        ("k", "CMMI6", 6.0, 716.8, 722.2),
+        (".", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
+    ]
+    x = sum_x + 12.0
+    for ch, font, size, y0, y1 in tail_chars:
+        w = 2.2 if ch == " " else 4.2
+        chars.append(Char(c=ch, bbox=Rect(x0=x, y0=y0, x1=x + w, y1=y1), font=font, size=size, line=1))
+        x += w
+
+    box = Rect(x0=chars[0].bbox.x0, y0=711.0, x1=chars[-1].bbox.x1, y1=725.5)
+    fn_block = LayoutBlock(
+        order=0,
+        type=BlockType.FOOTNOTE,
+        bbox=box,
+        lines=[
+            LayoutLine(
+                bbox=box,
+                spans=[
+                    LayoutSpan(
+                        kind="text",
+                        content="Then their dot product has variance d<sub>k</sub>.",
+                        bbox=box,
+                    )
+                ],
+            )
+        ],
+    )
+    recovered = clean_formula_lines(recover_omitted_native_math_spans(fn_block, chars), chars)
+    assert [(s.kind, s.content) for s in recovered.lines[0].spans] == [
+        ("text", "Then their dot product,"),
+        ("inline_formula", r"q \cdot k = \sum_{i=1}^{d_{k}} q_{i} k_{i}"),
+        ("text", ", has variance d<sub>k</sub>."),
+    ]
+    assert recovered.lines[0].spans[1].located is True
+
+    # 2. 负例：正文已包含公式文本时不重复切分
+    kept_block = LayoutBlock(
+        order=0,
+        type=BlockType.FOOTNOTE,
+        bbox=box,
+        lines=[
+            LayoutLine(
+                bbox=box,
+                spans=[
+                    LayoutSpan(
+                        kind="text",
+                        content="Then their dot product, q · k = P, has variance d<sub>k</sub>.",
+                        bbox=box,
+                    )
+                ],
+            )
+        ],
+    )
+    assert recover_omitted_native_math_spans(kept_block, chars) is kept_block
+
+    # 3. 负例：不含算符的短数学字体 d_k 不切分
+    short_chars = seq_chars(
+        [(ch, "NimbusRomNo9L-Regu", 9.0, 10.0, 19.0) for ch in "variance "]
+        + [("d", "CMMI9", 9.0, 10.0, 19.0), ("k", "CMMI6", 6.0, 13.0, 19.5)]
+        + [(ch, "NimbusRomNo9L-Regu", 9.0, 10.0, 19.0) for ch in " has value"]
+    )
+    short_box = Rect(x0=short_chars[0].bbox.x0, y0=10.0, x1=short_chars[-1].bbox.x1, y1=20.0)
+    short_block = LayoutBlock(
+        order=0,
+        type=BlockType.FOOTNOTE,
+        bbox=short_box,
+        lines=[
+            LayoutLine(
+                bbox=short_box,
+                spans=[LayoutSpan(kind="text", content="variance has value", bbox=short_box)],
+            )
+        ],
+    )
+    assert recover_omitted_native_math_spans(short_block, short_chars) is short_block
+
+    # 4. 负例：非 CMEX 字体的 P=1 保持字母 P，不转为 \sum
+    p_chars = seq_chars(
+        [(ch, "NimbusRomNo9L-Regu", 9.0, 10.0, 19.0) for ch in "compute "]
+        + [("P", "CMMI9", 9.0, 10.0, 19.0), ("=", "CMR9", 9.0, 10.0, 19.0), ("1", "CMR9", 9.0, 10.0, 19.0)]
+        + [(ch, "NimbusRomNo9L-Regu", 9.0, 10.0, 19.0) for ch in " for input"]
+    )
+    p_box = Rect(x0=p_chars[0].bbox.x0, y0=10.0, x1=p_chars[-1].bbox.x1, y1=20.0)
+    p_block = LayoutBlock(
+        order=0,
+        type=BlockType.TEXT,
+        bbox=p_box,
+        lines=[LayoutLine(bbox=p_box, spans=[LayoutSpan(kind="text", content="compute for input", bbox=p_box)])],
+    )
+    p_out = recover_omitted_native_math_spans(p_block, p_chars)
+    assert [(s.kind, s.content) for s in p_out.lines[0].spans] == [
+        ("text", "compute"),
+        ("inline_formula", "P = 1"),
+        ("text", "for input"),
+    ]
+

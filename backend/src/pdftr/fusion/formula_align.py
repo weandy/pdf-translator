@@ -1988,6 +1988,273 @@ def _promote_text_span(
     return spans
 
 
+_CMEX_BIG_OPS: dict[str, str] = {
+    "P": r"\sum",
+    "X": r"\sum",
+    "Q": r"\prod",
+    "Y": r"\prod",
+    "R": r"\int",
+    "Z": r"\int",
+    "S": r"\bigcup",
+    "[": r"\bigcup",
+    "T": r"\bigcap",
+    "\\": r"\bigcap",
+}
+_NATIVE_MATH_SYM: dict[str, str] = {
+    "·": r"\cdot",
+    "×": r"\times",
+    "−": "-",
+    "≤": r"\le",
+    "≥": r"\ge",
+    "≠": r"\neq",
+    "≈": r"\approx",
+    "∈": r"\in",
+    "±": r"\pm",
+    "∑": r"\sum",
+    "∏": r"\prod",
+    "∫": r"\int",
+    "∞": r"\infty",
+    "→": r"\to",
+}
+_OMITTED_MATH_OP_CHARS = frozenset("=·∑∫∏∈≤≥≠≈±×+−")
+_TRAILING_TEX_COMMAND = re.compile(r"\\[A-Za-z]+$")
+
+
+def _native_glyph_latex(ch: Char) -> str:
+    if re.search(r"CMEX", ch.font, re.I) and ch.c in _CMEX_BIG_OPS:
+        return _CMEX_BIG_OPS[ch.c]
+    return _NATIVE_MATH_SYM.get(ch.c, unicodedata.normalize("NFKC", ch.c))
+
+
+def _native_math_run_to_latex(glyphs: Sequence[Char], *, depth: int = 0) -> str:
+    vis = sorted((c for c in glyphs if c.c.strip()), key=lambda c: (c.bbox.x0, c.bbox.y0))
+    if not vis:
+        return ""
+    max_size = max(c.size for c in vis)
+    main_glyphs = [c for c in vis if c.size > 0.85 * max_size] or vis
+    main_size = statistics.median(c.size for c in main_glyphs)
+    main_cy = statistics.median(c.bbox.center[1] for c in main_glyphs)
+    items: list[tuple[str, Char, bool]] = []
+    i = 0
+    while i < len(vis):
+        ch = vis[i]
+        if ch.size <= 0.85 * main_size:
+            items.append((_native_glyph_latex(ch), ch, False))
+            i += 1
+            continue
+        sym = _native_glyph_latex(ch)
+        j = i + 1
+        while j < len(vis) and vis[j].size <= 0.85 * main_size:
+            j += 1
+        script = vis[i + 1 : j]
+        lower = [g for g in script if g.bbox.center[1] >= main_cy]
+        upper = [g for g in script if g.bbox.center[1] < main_cy]
+        sub = ""
+        sup = ""
+        if lower:
+            sub_body = (
+                _native_math_run_to_latex(lower, depth=depth + 1)
+                if depth < 2
+                else "".join(_native_glyph_latex(g) for g in lower)
+            )
+            if sub_body:
+                sub = f"_{{{sub_body}}}"
+        if upper:
+            sup_body = (
+                _native_math_run_to_latex(upper, depth=depth + 1)
+                if depth < 2
+                else "".join(_native_glyph_latex(g) for g in upper)
+            )
+            if sup_body:
+                sup = f"^{{{sup_body}}}"
+        items.append((f"{sym}{sub}{sup}", ch, bool(sub or sup)))
+        i = j
+    if not items:
+        return ""
+    out = [items[0][0]]
+    for (prev_tok, prev_ch, prev_script), (tok, ch, has_script) in pairwise(items):
+        if depth > 0:
+            sep = " " if _TRAILING_TEX_COMMAND.search(prev_tok) and tok[:1].isalpha() else ""
+        else:
+            tight_digits = (
+                not prev_script
+                and not has_script
+                and prev_tok.isdigit()
+                and tok.isdigit()
+                and ch.bbox.x0 - prev_ch.bbox.x1 <= 0.25 * main_size
+            )
+            sep = "" if tight_digits else " "
+        out.append(sep + tok)
+    return "".join(out)
+
+
+def _has_omitted_math_signal(run: Sequence[Char]) -> bool:
+    if len(run) < 3:
+        return False
+    return any(
+        ch.c in _OMITTED_MATH_OP_CHARS or (bool(re.search(r"CMEX", ch.font, re.I)) and ch.c in _CMEX_BIG_OPS)
+        for ch in run
+    )
+
+
+def _recover_omitted_math_in_span(
+    span: LayoutSpan, row: Sequence[Char], size: float, baseline: float | None = None
+) -> list[LayoutSpan]:
+    raw_glyphs = sorted(
+        (
+            c
+            for c in row
+            if span.bbox.x0 - 0.5 <= c.bbox.center[0] <= span.bbox.x1 + 0.5
+            and (span.bbox.contains_point(*c.bbox.center, 0.5) or script_glyph(c, size, baseline))
+        ),
+        key=lambda c: (c.bbox.x0, c.bbox.y0),
+    )
+    vis: list[Char] = []
+    space_before: list[bool] = []
+    saw_space = False
+    for ch in raw_glyphs:
+        if not ch.c.strip():
+            saw_space = True
+        else:
+            vis.append(ch)
+            space_before.append(saw_space)
+            saw_space = False
+    if len(vis) < 5:
+        return [span]
+
+    runs: list[tuple[int, int]] = []
+    idx = 0
+    while idx < len(vis):
+        if not MATH_FONT.search(vis[idx].font):
+            idx += 1
+            continue
+        end = idx + 1
+        while end < len(vis) and MATH_FONT.search(vis[end].font):
+            if vis[end].bbox.x0 - vis[end - 1].bbox.x1 > 2.5 * size:
+                break
+            end += 1
+        if _has_omitted_math_signal(vis[idx:end]):
+            runs.append((idx, end))
+        idx = end
+    if not runs:
+        return [span]
+
+    plain = RICH_TAG.sub("", span.content)
+    spans: list[LayoutSpan] = []
+    cur_text_pos = 0
+    cur_glyph_idx = 0
+    pending_prefix = ""
+
+    for ms, me in runs:
+        if ms < cur_glyph_idx:
+            continue
+        li = ms - 1
+        left_punct = ""
+        if li >= cur_glyph_idx and vis[li].c in {",", ";"} and not MATH_FONT.search(vis[li].font):
+            left_punct = vis[li].c
+            li -= 1
+        l_start = li + 1
+        while l_start > cur_glyph_idx:
+            cand = vis[l_start - 1]
+            if MATH_FONT.search(cand.font) or not cand.c.isalpha():
+                break
+            if l_start <= li and (space_before[l_start] or vis[l_start].bbox.x0 - cand.bbox.x1 > 0.4 * size):
+                break
+            l_start -= 1
+        left_word = _native_letters(vis[l_start : li + 1])
+
+        ri = me
+        right_punct = ""
+        if ri < len(vis) and vis[ri].c in {",", ";"} and not MATH_FONT.search(vis[ri].font):
+            right_punct = vis[ri].c
+            ri += 1
+        r_end = ri
+        while r_end < len(vis):
+            cand = vis[r_end]
+            if MATH_FONT.search(cand.font) or not cand.c.isalpha():
+                break
+            if r_end > ri and (space_before[r_end] or cand.bbox.x0 - vis[r_end - 1].bbox.x1 > 0.4 * size):
+                break
+            r_end += 1
+        right_word = _native_letters(vis[ri:r_end])
+
+        if len(left_word) < 2 or len(right_word) < 2:
+            continue
+        pattern = rf"(?<![A-Za-z]){re.escape(left_word)}(?P<gap>[\s,;]*){re.escape(right_word)}(?![A-Za-z])"
+        matches = list(re.finditer(pattern, plain[cur_text_pos:]))
+        if len(matches) != 1:
+            continue
+        match = matches[0]
+        gap_start = cur_text_pos + match.start("gap")
+        gap_end = cur_text_pos + match.end("gap")
+        left_glyphs = vis[cur_glyph_idx:ms]
+        math_glyphs = vis[ms:me]
+        latex = _native_math_run_to_latex(math_glyphs)
+        if not latex or not left_glyphs or not math_glyphs:
+            continue
+        left_content = _rich_slice(span.content, cur_text_pos, gap_start)
+        if pending_prefix:
+            if not RICH_TAG.sub("", left_content).lstrip().startswith(pending_prefix.strip()):
+                left_content = pending_prefix + left_content
+            pending_prefix = ""
+        if left_punct and not RICH_TAG.sub("", left_content).rstrip().endswith(left_punct):
+            left_content += left_punct
+        if RICH_TAG.sub("", left_content).strip():
+            spans.append(span.model_copy(update={"content": left_content, "bbox": _box(left_glyphs)}))
+        spans.append(LayoutSpan(kind="inline_formula", content=latex, bbox=_box(math_glyphs), located=True))
+        cur_text_pos = gap_end
+        cur_glyph_idx = me
+        pending_prefix = f"{right_punct} " if right_punct else ""
+
+    if not spans:
+        return [span]
+    rest_content = _rich_slice(span.content, cur_text_pos, len(plain))
+    if pending_prefix and not RICH_TAG.sub("", rest_content).lstrip().startswith(pending_prefix.strip()):
+        rest_content = pending_prefix + rest_content
+    rest_glyphs = vis[cur_glyph_idx:]
+    if RICH_TAG.sub("", rest_content).strip() and rest_glyphs:
+        spans.append(span.model_copy(update={"content": rest_content, "bbox": _box(rest_glyphs)}))
+    return spans
+
+
+def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBlock:
+    """从原生正文/脚注块中切出被解析器漏抽且带显式算符的行内数学公式。"""
+    if block.type not in (BlockType.TEXT, BlockType.FOOTNOTE) or not block.lines:
+        return block
+    if not any(MATH_FONT.search(c.font) for c in chars):
+        return block
+    rows = visual_lines(chars)
+    centers = [statistics.median(c.bbox.center[1] for c in row) for row in rows]
+    lines = block.lines.copy()
+    changed = False
+    for i, line in enumerate(lines):
+        if not any(s.kind == "text" and s.located for s in line.spans):
+            continue
+        idx = _line_row(line, chars, centers)
+        row = rows[idx]
+        if not any(MATH_FONT.search(c.font) for c in row):
+            continue
+        size, baseline = main_metrics(row)
+        existing = [s.bbox for s in line.spans if s.kind == "inline_formula" and s.located]
+        available = [c for c in row if not any(box.contains_point(*c.bbox.center, 0.5) for box in existing)]
+        spans: list[LayoutSpan] = []
+        added: list[int] = []
+        for span in line.spans:
+            if span.kind == "text" and span.located:
+                parts = _recover_omitted_math_in_span(span, available, size, baseline)
+                if len(parts) > 1 or parts[0] is not span:
+                    added.extend(k for k, part in enumerate(parts, len(spans)) if part.kind == "inline_formula")
+                spans.extend(parts)
+            else:
+                spans.append(span)
+        if added:
+            lines[i] = _clamp_line_formulas(
+                line.model_copy(update={"spans": spans}), chars, centers, rows, indices=added
+            )
+            changed = True
+    return block.model_copy(update={"lines": lines}) if changed else block
+
+
 def promote_native_math_spans(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBlock:
     """用黑板体加关系符或实测上标识别正文片段中的向量空间记号。"""
     if block.type is not BlockType.TEXT or not block.lines or not any(_blackboard_letter(c) for c in chars):

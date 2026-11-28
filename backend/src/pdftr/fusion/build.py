@@ -37,6 +37,7 @@ from pdftr.fusion.formula_align import (
     clean_formula_lines,
     exclude_formula_chars,
     promote_native_math_spans,
+    recover_omitted_native_math_spans,
     refine_block,
     visual_lines,
 )
@@ -211,6 +212,10 @@ def _fuse_relocated(
                 promoted = promote_native_math_spans(lb, chars)
                 if promoted is not lb:
                     lb = clean_formula_lines(promoted, chars)
+            if cp.kind is PageKind.NATIVE and lb.type in (BlockType.TEXT, BlockType.FOOTNOTE) and chars:
+                recovered = recover_omitted_native_math_spans(lb, chars)
+                if recovered is not lb:
+                    lb = clean_formula_lines(recovered, chars)
             first = len(blocks)
             pieces, matched = split_layout(lb, chars, marks, cp.width)
             if matched:

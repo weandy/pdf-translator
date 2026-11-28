@@ -30,6 +30,7 @@ _MAX_EXTRACTED_TERMS = 45
 _MAX_CONTEXT_SENTENCES = 12
 _MAX_CONTEXT_CHARS = 2400
 _EXTRACT_MAX_TOKENS = 8000
+_EXTRACT_LOW_MAX_TOKENS = 4000
 _EXTRACT_FALLBACK_MAX_TOKENS = 1500
 _EXTRACT_THINKING: Thinking = "xhigh"
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9<])")
@@ -417,6 +418,16 @@ def select_candidate_contexts(
     return picked
 
 
+def _is_empty_extraction(found: Extraction) -> bool:
+    return not found.domain and not found.terms and not found.use_library
+
+
+def _parse_extraction(result: ChatResult, *, truncated: bool) -> Extraction:
+    if result.finish_reason in ("refusal", "content_filter"):
+        return Extraction()
+    return parse(result.text, truncated=truncated)
+
+
 async def extract_terms(
     chat: ChatModel,
     *,
@@ -466,6 +477,7 @@ async def extract_terms(
                 raise ChatError("术语抽取请求超时", retryable=True, status_code=408) from exc
         return await chat.complete("你是学术术语专家。", prompt, call_opts)
 
+    did_timeout_fallback = False
     try:
         result = await _call(opts, budget)
     except ChatError as exc:
@@ -473,18 +485,61 @@ async def extract_terms(
         if not (thinking != "off" and timed_out and not has_fallbacks):
             raise
         log.warning("术语抽取思考档超时，自动降级为关闭思考重试")
+        did_timeout_fallback = True
         fallback_opts = ChatOptions(max_tokens=_EXTRACT_FALLBACK_MAX_TOKENS, thinking="off")
         fallback_budget = min(budget, 30.0) if budget is not None else None
         result = await _call(fallback_opts, fallback_budget)
+
+    total_usage = result.usage
+    actual_model = result.actual_model
+    used_fallback = result.used_fallback
     truncated = result.finish_reason in ("length", "max_tokens")
-    found = (
-        Extraction()
-        if result.finish_reason in ("refusal", "content_filter")
-        else parse(result.text, truncated=truncated)
-    )
+    found = _parse_extraction(result, truncated=truncated)
+
+    if (
+        not did_timeout_fallback
+        and thinking != "off"
+        and truncated
+        and _is_empty_extraction(found)
+        and result.finish_reason not in ("refusal", "content_filter")
+    ):
+        steps: list[tuple[Thinking, int, float]] = (
+            [("low", _EXTRACT_LOW_MAX_TOKENS, 60.0), ("off", _EXTRACT_FALLBACK_MAX_TOKENS, 30.0)]
+            if thinking == "xhigh"
+            else [("off", _EXTRACT_FALLBACK_MAX_TOKENS, 30.0)]
+        )
+        for idx, (step_thinking, step_tokens, step_cap) in enumerate(steps):
+            log.warning(
+                "术语抽取思考档（%s）耗尽输出预算且结果为空，降级为 %s（max_tokens=%d）重试",
+                thinking,
+                step_thinking,
+                step_tokens,
+            )
+            step_opts = ChatOptions(max_tokens=step_tokens, thinking=step_thinking)
+            step_budget = min(budget, step_cap) if budget is not None else None
+            try:
+                step_result = await _call(step_opts, step_budget)
+            except ChatError as exc:
+                timed_out = exc.status_code == 408 or "超时" in str(exc)
+                if timed_out and idx + 1 < len(steps) and not has_fallbacks:
+                    log.warning("术语抽取降级思考档超时，继续降级为关闭思考重试")
+                    continue
+                raise
+            total_usage = total_usage + step_result.usage
+            actual_model = step_result.actual_model or actual_model
+            used_fallback = used_fallback or step_result.used_fallback
+            if step_result.finish_reason in ("refusal", "content_filter"):
+                found = Extraction()
+                truncated = False
+                break
+            truncated = step_result.finish_reason in ("length", "max_tokens")
+            found = parse(step_result.text, truncated=truncated)
+            if not truncated or not _is_empty_extraction(found):
+                break
+
     if truncated:
         log.info("术语抽取截断，保留 %d 条", len(found.terms))
-    found.usage = result.usage
-    found.actual_model = result.actual_model
-    found.used_fallback = result.used_fallback
+    found.usage = total_usage
+    found.actual_model = actual_model
+    found.used_fallback = used_fallback
     return found
