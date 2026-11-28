@@ -33,7 +33,7 @@ from pdftr.pipeline.runner import (
     load_document,
 )
 from pdftr.pipeline.secrets import Secrets
-from pdftr.pipeline.usecases import Limits, UserError, _check_admission, _check_maintenance, get_job
+from pdftr.pipeline.usecases import Limits, UserError, _check_admission, _check_maintenance, ensure_mutable_job, get_job
 from pdftr.pipeline.versions import candidate_dir, discard_candidate, version_artifact
 from pdftr.pipeline.workers import run_thread
 from pdftr.rendering.background import make_background
@@ -50,6 +50,7 @@ def start_expansion(
     limits: Limits,
     resolve_secrets: Callable[[Job, bool], Secrets],
 ) -> ExpansionOp:
+    ensure_mutable_job(pipeline, job_id)
     with pipeline.expansion_admission(job_id) as allowed:
         if not allowed:
             raise UserError("任务已有操作正在进行，请稍后再试")

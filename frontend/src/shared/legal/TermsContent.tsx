@@ -1,5 +1,5 @@
 /**
- * 服务条款与隐私说明共享正文（供首页弹窗与 /tos 独立页复用，位于 shared 层无上层依赖）。
+ * 服务条款与隐私说明共享正文（位于 shared 层无上层依赖，供弹窗复用）。
  */
 export interface TermsContentProps {
   retentionHours?: number;
@@ -22,8 +22,8 @@ export function TermsContent({ retentionHours = 24, submissionAuditEnabled }: Te
             PaddleOCR-VL）进行版面、公式与图表识别。
           </li>
           <li>
-            <strong>自备 API Key 模式</strong>：正文片段将转发至你在“设置”中指定的翻译服务商接口；
-            <strong>免费体验模式</strong>：正文片段将发往本站配置的公共免费推理接口。
+            <strong>自备模型模式（API Key）</strong>：正文片段将转发至你在“设置”中指定的强模型服务接口；
+            <strong>直接翻译模式（内置通道）</strong>：正文片段将发往本站配置的公共内置推理接口。
           </li>
           <li>
             <strong>请勿上传涉密、未公开或包含敏感个人隐私的文档</strong>；高峰时段云端版面解析可能排队 10 分钟以上。
@@ -59,8 +59,7 @@ export function TermsContent({ retentionHours = 24, submissionAuditEnabled }: Te
               <>
                 <strong>当前站点已开启提交审计</strong>
                 ：系统会留存论文标题（识别失败时回退为上传文件名）、提交时间、页数、通道方式、可信提交 IP 与客户端
-                User-Agent（免费体验与自备 Key
-                模式均适用），仅限管理员用于故障排查与安全审计，并随运维元数据备份长期保留（备份采用白名单机制，严格排除正文与一切密钥/代理凭据）。
+                User-Agent（直接翻译与自备模型模式均适用），仅限管理员用于故障排查与安全审计，并随运维元数据备份长期保留（备份采用白名单机制，严格排除正文与一切密钥/代理凭据）。
               </>
             ) : submissionAuditEnabled === false ? (
               <>

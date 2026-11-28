@@ -45,6 +45,10 @@ export function JobPage() {
   const confirm = useConfirm();
   const [request, setLocateRequest] = useState<{ key: string; target: LocatePage } | null>(null);
   const { job, error, refresh } = useJob(id);
+  const { data: config } = useQuery({
+    queryKey: ["config"],
+    queryFn: api.config,
+  });
   const { active, started } = useExpansion(job, id, refresh);
   const [expanding, setExpanding] = useState<string | null>(null);
   const contentVersion = job?.content_version ?? 1;
@@ -138,7 +142,10 @@ export function JobPage() {
     );
 
   const displayedVersion = doc.job.content_version ?? 1;
-  const readOnly = Boolean(active) || displayedVersion !== contentVersion;
+  const isDemo = Boolean(
+    job.is_demo || doc.job.is_demo || (config?.demo_job_id && config.demo_job_id === job.id),
+  );
+  const readOnly = isDemo || Boolean(active) || displayedVersion !== contentVersion;
   const pages = job.published_pages ?? job.options.pages;
   const publishedCount = pages?.length ?? job.page_count;
   const queryPage = new URLSearchParams(location.search).get("page");
@@ -276,14 +283,15 @@ export function JobPage() {
   };
 
   const docTooltipParts = [doc.title || job.filename];
-  if (job.cost_cny !== null) docTooltipParts.push(`花费 ¥${job.cost_cny.toFixed(3)}`);
-  if (job.expires_at) docTooltipParts.push(`服务器保留${formatRemaining(job.expires_at)}`);
+  if (!isDemo && job.cost_cny !== null) docTooltipParts.push(`花费 ¥${job.cost_cny.toFixed(3)}`);
+  if (!isDemo && job.expires_at) docTooltipParts.push(`服务器保留${formatRemaining(job.expires_at)}`);
   const hasHighSignalMeta =
+    isDemo ||
     publishedCount < job.page_count ||
     Boolean(active) ||
     stats.failed > 0 ||
-    Boolean(job.expires_at && expiresSoon(job.expires_at));
-  const rightPanelOpen = Boolean(showHistory || showTerms || (!readOnly && segment));
+    Boolean(!isDemo && job.expires_at && expiresSoon(job.expires_at));
+  const rightPanelOpen = Boolean((!isDemo && showHistory) || showTerms || (!readOnly && segment));
   const termsMounted = showTerms || returnToTerms;
 
   const heading = (
@@ -300,6 +308,17 @@ export function JobPage() {
         </span>
         {hasHighSignalMeta && (
           <span className="doc-meta num">
+            {isDemo && (
+              <>
+                <span className="demo-badge">公开示例</span>
+                <span>
+                  只读体验 ·{" "}
+                  <Link className="link demo-meta-link" to="/">
+                    上传我的论文可逐段编辑
+                  </Link>
+                </span>
+              </>
+            )}
             {publishedCount < job.page_count && <span>仅翻译了 {publishedCount}/{job.page_count} 页</span>}
             {active && <span>正在补翻其余页</span>}
             {stats.failed > 0 && (
@@ -308,12 +327,12 @@ export function JobPage() {
                 className="link failed-segments-link"
                 disabled={readOnly}
                 onClick={() => locateFailed(failedSegments[failedIndex >= 0 ? failedIndex : 0]!.id)}
-                title="定位问题段落并打开编辑面板，可重翻或手动修改"
+                title={readOnly ? "当前视图只读" : "定位问题段落并打开编辑面板，可重翻或手动修改"}
               >
-                {stats.failed} 段未完成翻译 · 点击定位
+                {stats.failed} 段未完成翻译{!readOnly && " · 点击定位"}
               </button>
             )}
-            {job.expires_at && expiresSoon(job.expires_at) && (
+            {!isDemo && job.expires_at && expiresSoon(job.expires_at) && (
               <span className="error">保留{formatRemaining(job.expires_at)}，请先下载</span>
             )}
           </span>
@@ -391,30 +410,32 @@ export function JobPage() {
                 </svg>
                 <span>术语</span>
               </button>
-              <button
-                type="button"
-                className={showHistory ? "quiet toolbar-btn on" : "quiet toolbar-btn"}
-                ref={historyButton}
-                aria-pressed={showHistory}
-                onClick={() => {
-                  guardDirty(() => {
-                    setShowHistory((v) => !v);
-                    setShowTerms(false);
-                    setReturnToTerms(false);
-                    setSpot(null);
-                    setMarked(new Set());
-                  });
-                }}
-                title="所有手动修改，可按步撤回"
-              >
-                <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-                  <polyline points="1 4 1 10 7 10" />
-                  <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
-                </svg>
-                <span>
-                  <span className="wide-only">修改</span>记录{changes > 0 && <span className="num"> {changes}</span>}
-                </span>
-              </button>
+              {!isDemo && (
+                <button
+                  type="button"
+                  className={showHistory ? "quiet toolbar-btn on" : "quiet toolbar-btn"}
+                  ref={historyButton}
+                  aria-pressed={showHistory}
+                  onClick={() => {
+                    guardDirty(() => {
+                      setShowHistory((v) => !v);
+                      setShowTerms(false);
+                      setReturnToTerms(false);
+                      setSpot(null);
+                      setMarked(new Set());
+                    });
+                  }}
+                  title="所有手动修改，可按步撤回"
+                >
+                  <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <polyline points="1 4 1 10 7 10" />
+                    <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+                  </svg>
+                  <span>
+                    <span className="wide-only">修改</span>记录{changes > 0 && <span className="num"> {changes}</span>}
+                  </span>
+                </button>
+              )}
               {!readOnly && publishedCount < job.page_count && (
                 <button type="button" className="quiet toolbar-btn" onClick={() => setExpanding(id)}>
                   补翻其余页
@@ -436,7 +457,7 @@ export function JobPage() {
             </>
           }
         />
-        {showHistory && (
+        {!isDemo && showHistory && (
           <aside className="editor" aria-label="修改记录">
             <span className="editor-grip" aria-hidden="true" />
             <header>

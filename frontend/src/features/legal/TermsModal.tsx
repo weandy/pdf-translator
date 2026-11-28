@@ -46,11 +46,8 @@ export function TermsModal({ config, onClose }: Props) {
 
         <div className="tos-modal-foot">
           <div className="tos-modal-links">
-            <Link to="/tos" onClick={onClose}>
-              打开独立条款页（/tos）
-            </Link>
             <Link to="/guide#privacy" onClick={onClose}>
-              使用指南 · 隐私节
+              使用指南 · 保留期限与隐私
             </Link>
           </div>
           <button type="button" className="primary" onClick={onClose}>

@@ -37,6 +37,8 @@ interface Props {
 const MAX_BATCH = 10; // 一次最多选几个文件
 const PARALLEL_UPLOADS = 4; // 同时上传几个
 const MAX_INSPECT_CONCURRENCY = 2; // 限制同时 arrayBuffer 计页的文件数，避免多选大 PDF 触发浏览器内存尖峰
+const LEGACY_FREE_NOTICE = "免费体验将通过 MinerU 解析 PDF 并使用公共推理接口翻译，仅建议上传公开论文。";
+const DEFAULT_BUILT_IN_NOTICE = "由站点内置模型直接翻译，仅建议上传公开论文；追求更高译文质量可切换「自备模型」。";
 
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -130,7 +132,7 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
       : null;
   const freeLimitError = (it: Item): string | null =>
     freeLimit !== null && it.pages !== null && !it.error && it.pages > freeLimit
-      ? `共 ${it.pages} 页，超过免费体验上限 ${freeLimit} 页`
+      ? `共 ${it.pages} 页，超过直接翻译上限 ${freeLimit} 页`
       : null;
   const itemError = (it: Item): string | null => it.error ?? freeLimitError(it);
 
@@ -323,8 +325,8 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
       {freeClosedWarning && (
         <div className="site-banner info" role="status">
           {settings.llmKey
-            ? "免费体验通道当前未开放，如需继续翻译将使用你已配置的自备 API Key 按实际用量计费。"
-            : "免费体验通道当前未开放，如需继续翻译请使用自备 API Key。"}
+            ? "内置直接翻译通道当前未开放，将继续使用你配置的自备模型（按服务商实际用量计费）。"
+            : "内置直接翻译通道当前未开放，请先配置自备模型 API Key。"}
         </div>
       )}
 
@@ -337,8 +339,8 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
               aria-pressed={isFree}
               onClick={() => selectMode("free")}
             >
-              <span className="mode-tab-title">免费体验</span>
-              <span className="mode-tab-sub">免填 API Key · 即传即翻</span>
+              <span className="mode-tab-title">直接翻译</span>
+              <span className="mode-tab-sub">免填 Key · 内置轻量模型</span>
             </button>
             <button
               type="button"
@@ -346,8 +348,8 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
               aria-pressed={!isFree}
               onClick={() => selectMode("byok")}
             >
-              <span className="mode-tab-title">自备 API Key</span>
-              <span className="mode-tab-sub">独立队列 · 自定义模型</span>
+              <span className="mode-tab-title">自备模型</span>
+              <span className="mode-tab-sub">译质更佳 · 自选强模型</span>
             </button>
           </div>
           {isFree ? (
@@ -360,13 +362,19 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
                 )}
                 {freeLimit !== null && <span className="mode-pill num">上限 {freeLimit} 页</span>}
               </div>
-              {freeChannel?.notice?.trim() && <span className="mode-summary-note">{freeChannel.notice.trim()}</span>}
+              {freeChannel?.notice?.trim() && (
+                <span className="mode-summary-note">
+                  {freeChannel.notice.trim() === LEGACY_FREE_NOTICE
+                    ? DEFAULT_BUILT_IN_NOTICE
+                    : freeChannel.notice.trim()}
+                </span>
+              )}
             </div>
           ) : (
             <div className="mode-summary byok">
-              <span>使用你配置的翻译服务与独立队列</span>
+              <span>接入自备强模型（DeepSeek / Claude / GPT 等），译质更佳、独立队列</span>
               <button type="button" className="link" onClick={onNeedSettings}>
-                设置服务商与 Key
+                设置模型与 Key
               </button>
             </div>
           )}
@@ -484,9 +492,9 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
       )}
       {overFreeLimit.length > 0 && freeLimit !== null && (
         <p className="free-limit-notice" role="status">
-          当前免费体验单篇上限为 {freeLimit} 页，超出上限的论文可改用自备 API Key 翻译。
+          当前直接翻译单篇上限为 {freeLimit} 页，超出上限可切换自备模型翻译。
           <button type="button" className="link" onClick={() => selectMode("byok")}>
-            切换到自备 API Key
+            切换到自备模型
           </button>
         </p>
       )}
@@ -647,16 +655,10 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
                 《服务条款与隐私说明》
               </button>
             ) : (
-              <Link to="/tos">《服务条款与隐私说明》</Link>
+              <span>《服务条款与隐私说明》</span>
             )}
           </span>
         </label>
-        {config?.submission_audit_enabled && (
-          <p className="consent-audit-note" role="note">
-            已开启提交审计（仅记录标题、提交 IP 与 User-Agent 等必要信息，公开统计仅展示聚合数量）·{" "}
-            <a href="/guide#privacy">隐私说明</a>
-          </p>
-        )}
       </div>
 
       {error && <p className="error">{error}</p>}
@@ -680,12 +682,8 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
           {busy
             ? `正在上传…${items.length > 1 ? ` ${uploading}/${items.length}` : ""}`
             : usable.length > 1
-              ? isFree
-                ? `开始免费翻译 ${usable.length} 篇`
-                : `开始翻译 ${usable.length} 篇`
-              : isFree
-                ? "开始免费翻译"
-                : "开始翻译"}
+              ? `开始翻译 ${usable.length} 篇`
+              : "开始翻译"}
         </button>
       </div>
     </section>

@@ -51,6 +51,8 @@ describe("共享 MinerU 设置引导", () => {
       paddle_public_enabled: false,
       maintenance_mode: false,
       site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
       ...overrides,
     };
     client.setQueryData(["config"], config);

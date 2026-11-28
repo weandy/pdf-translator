@@ -499,10 +499,30 @@ input[type="radio"] {
 }
 /* 微缩对开页校样预览卡 */
 .spread-preview {
+  display: block;
   padding: 12px 12px 10px;
   border: 1px solid var(--rule);
   border-radius: var(--r-md);
   background: var(--desk-deep);
+  color: inherit;
+  text-decoration: none;
+}
+a.spread-preview-link {
+  cursor: pointer;
+  transition:
+    border-color 0.16s,
+    box-shadow 0.16s,
+    transform 0.16s;
+}
+a.spread-preview-link:hover,
+a.spread-preview-link:focus-visible {
+  border-color: var(--pen);
+  box-shadow: 0 10px 26px -14px rgb(15 23 42 / 0.28);
+  transform: translateY(-1px);
+}
+a.spread-preview-link:focus-visible {
+  outline: 2px solid var(--pen);
+  outline-offset: 2px;
 }
 .spread-sheets {
   display: grid;
@@ -791,12 +811,6 @@ input[type="radio"] {
 .consent a {
   margin-left: 2px;
   font-size: inherit;
-}
-.consent-audit-note {
-  margin: 0 0 0 25px;
-  color: var(--ink-soft);
-  font-size: 12px;
-  line-height: 1.5;
 }
 .upload-actions {
   display: flex;
@@ -1468,8 +1482,30 @@ input[type="radio"] {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 10px;
+  align-items: center;
   color: var(--ink-soft);
   font-size: 12px;
+}
+.demo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--pen) 32%, var(--rule));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pen) 10%, var(--chrome-panel));
+  color: var(--pen);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.doc-heading .demo-meta-link {
+  min-height: 0;
+  padding: 0;
+  color: var(--pen);
+  font-size: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .back {
   display: inline-flex;

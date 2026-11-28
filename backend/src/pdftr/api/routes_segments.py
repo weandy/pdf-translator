@@ -30,6 +30,7 @@ async def retranslate(segment_id: str, body: RetranslateIn, request: Request, p:
     if seg is None:
         raise usecases.NotFound("段落不存在")
     job = usecases.get_job(p, seg.job_id)
+    usecases.ensure_mutable_job(p, job.id)
     sec = resolve_existing_job_secrets(request, job, for_retranslate=True)
     seg, applied, notice = await usecases.retranslate_segment(
         p,

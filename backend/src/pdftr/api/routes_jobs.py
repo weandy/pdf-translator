@@ -93,7 +93,11 @@ async def create_job(
 @router.get("/{job_id}", response_model=JobOut)
 def get_job(job_id: str, p: PipelineDep) -> JobOut:
     with p.content_access():
-        return JobOut.of(usecases.get_job(p, job_id), p.active_expansion(job_id))
+        return JobOut.of(
+            usecases.get_job(p, job_id),
+            p.active_expansion(job_id),
+            is_demo=usecases.is_protected_job(p, job_id),
+        )
 
 
 @router.delete("/{job_id}", status_code=204)
@@ -131,7 +135,7 @@ async def job_events(job_id: str, request: Request, p: PipelineDep) -> Streaming
                     ):
                         current = get_job(job_id, p)
                     else:
-                        current = JobOut.of(event)
+                        current = JobOut.of(event, is_demo=usecases.is_protected_job(p, job_id))
         finally:
             p.deps.events.unsubscribe(job_id, q)
 
@@ -142,7 +146,15 @@ async def job_events(job_id: str, request: Request, p: PipelineDep) -> Streaming
 @router.get("/{job_id}/document", response_model=DocumentOut)
 def get_document(job_id: str, p: PipelineDep) -> DocumentOut:
     view = usecases.document_view(p, job_id)
-    return DocumentOut.of(view.job, view.document, view.segments, view.links, view.outline, view.active_expansion)
+    return DocumentOut.of(
+        view.job,
+        view.document,
+        view.segments,
+        view.links,
+        view.outline,
+        view.active_expansion,
+        is_demo=usecases.is_protected_job(p, job_id),
+    )
 
 
 EXPORT_TIMEOUT_S = 300
@@ -260,6 +272,7 @@ async def retranslate_many(
     """一次重翻多段（最多 20 段），如改了术语译法后重翻用到它的段落。"""
     maintenance_mode, site_notice = _maintenance_state(request)
     job = usecases.get_job(p, job_id)
+    usecases.ensure_mutable_job(p, job_id)
     sec = resolve_existing_job_secrets(request, job, for_retranslate=True)
     segs = await usecases.retranslate_segments(
         p,
@@ -290,6 +303,7 @@ async def cancel_job(job_id: str, p: PipelineDep) -> JobOut:
 async def retry_job(job_id: str, request: Request, p: PipelineDep) -> JobOut:
     # 必须是 async：同步路由在线程池里执行，那里没有事件循环，无法创建后台任务
     job = usecases.get_job(p, job_id)
+    usecases.ensure_mutable_job(p, job_id)
     sec = resolve_existing_job_secrets(request, job)
     limits = _build_limits(request, sec.channel_mode)
     return JobOut.of(

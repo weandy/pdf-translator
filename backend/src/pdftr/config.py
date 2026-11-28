@@ -14,6 +14,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from pdftr.domain.admin import AdminPassword
+from pdftr.domain.runtime_config import validate_demo_job_id
 
 _CONFIG_SECRET_KEY_ERROR = "PDFTR_CONFIG_SECRET_KEY 必须是 32 字节 URL-safe Base64 密钥"
 
@@ -72,6 +73,8 @@ class Settings(BaseSettings):
     max_queued_jobs: int = Field(default=10, ge=1, le=10000)  # 排队中的任务超过这个数时拒绝新上传
     retention_hours: int = Field(default=24, ge=0, le=8760)  # 任务文件与译文缓存保留的小时数，0 表示不自动删除
     min_free_disk_mb: int = Field(default=1024, ge=0)  # 磁盘剩余空间低于此值时拒绝新上传
+    demo_job_id: str = ""  # 首页公开示例任务 ID（永不过期且公网只读）
+    demo_title: str = ""  # 首页公开示例展示标题（可选）
     # 论文术语库来源，逗号分隔，排在前面的优先；首次使用时下载（见 glossary/sources.py）。
     # 机器之心术语库（aitd）为 CC BY-NC-SA 4.0，不可商用：商业部署请去掉 aitd；留空则不用术语库
     glossary_sources: str = "aitd,d2l,ml-technical-term,ais-vocab,computerese"
@@ -87,6 +90,16 @@ class Settings(BaseSettings):
     admin_path: str = "/weandy"
     admin_session_days: int = Field(default=30, ge=1, le=30)
     trusted_proxy_cidrs: Annotated[tuple[str, ...], NoDecode] = ()
+
+    @field_validator("demo_job_id")
+    @classmethod
+    def validate_demo_job_id_field(cls, value: str) -> str:
+        return validate_demo_job_id(value)
+
+    @field_validator("demo_title")
+    @classmethod
+    def clean_demo_title(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("admin_path")
     @classmethod

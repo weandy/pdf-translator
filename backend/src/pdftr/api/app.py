@@ -31,7 +31,7 @@ from pdftr.api import (
 from pdftr.api.admin_deps import AdminSecurityMiddleware
 from pdftr.container import Container, build_container
 from pdftr.domain.llm import ChatError
-from pdftr.pipeline.usecases import Conflict, NotFound, ServiceBusy, UserError, purge_expired
+from pdftr.pipeline.usecases import Conflict, Forbidden, NotFound, ServiceBusy, UserError, purge_expired
 from pdftr.pipeline.workers import run_thread
 from pdftr.storage.runtime_config import RevisionConflictError
 
@@ -80,6 +80,8 @@ _ADMIN_ALLOWED_422_FIELDS = frozenset(
         "min_free_disk_mb",
         "maintenance_mode",
         "site_notice",
+        "demo_job_id",
+        "demo_title",
         "sources",
         "providers",
         "presets",
@@ -307,6 +309,10 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.exception_handler(Conflict)
     async def conflict(_: Request, e: Conflict) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(e)})
+
+    @app.exception_handler(Forbidden)
+    async def forbidden(_: Request, e: Forbidden) -> JSONResponse:
+        return JSONResponse({"detail": str(e)}, status_code=403)
 
     @app.exception_handler(RevisionConflictError)
     async def revision_conflict(_: Request, __: RevisionConflictError) -> JSONResponse:

@@ -69,6 +69,8 @@ describe("共享 MinerU 上传流程", () => {
       paddle_public_enabled: false,
       maintenance_mode: false,
       site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
       max_upload_mb: 50,
       max_pages: 200,
       retention_hours: 24,
@@ -103,16 +105,17 @@ describe("共享 MinerU 上传流程", () => {
   const findButton = (text: string) =>
     [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === text);
 
-  it("只有明确开启提交账本时展示有限性告知（含 IP 与 User-Agent 说明）", async () => {
+  it("遵循最小化有限告知：主界面不外露审计细节，仅在勾选同意的弹窗条款中完整披露", async () => {
     await render(true);
-    expect(host.textContent).not.toContain("本站长期保存论文标题");
+    expect(host.querySelector('[role="note"]')).toBeNull();
+    expect(host.textContent).not.toContain("已开启提交审计");
     await act(async () => root.unmount());
     root = createRoot(host);
     await render(true, true);
-    expect(host.querySelector('[role="note"]')?.textContent).toContain("必要信息");
-    expect(host.querySelector('[role="note"]')?.textContent).toContain("User-Agent");
-    expect(host.querySelector('[role="note"]')?.textContent).toContain("公开统计仅展示聚合数量");
-    expect(host.querySelector('a[href="/guide#privacy"]')).not.toBeNull();
+    expect(host.querySelector('[role="note"]')).toBeNull();
+    expect(host.textContent).not.toContain("已开启提交审计");
+    expect(host.textContent).not.toContain("User-Agent");
+    expect(host.querySelector(".consent")?.textContent).toContain("《服务条款与隐私说明》");
   });
 
   it("指纹和历史查询期间禁止提交，忙态冻结拖放与选文件并拦截双击", async () => {
@@ -231,6 +234,8 @@ describe("共享 MinerU 上传流程", () => {
       paddle_public_enabled: false,
       maintenance_mode: false,
       site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
       max_upload_mb: 50,
       max_pages: 200,
       retention_hours: 24,
@@ -299,6 +304,8 @@ describe("共享 MinerU 上传流程", () => {
       paddle_public_enabled: false,
       maintenance_mode: false,
       site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
       max_upload_mb: 50,
       max_pages: 200,
       retention_hours: 24,
@@ -373,6 +380,8 @@ describe("共享 MinerU 上传流程", () => {
       paddle_public_enabled: false,
       maintenance_mode: false,
       site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
       max_upload_mb: 50,
       max_pages: 200,
       retention_hours: 24,
@@ -550,14 +559,14 @@ describe("共享 MinerU 上传流程", () => {
       input.dispatchEvent(new Event("change", { bubbles: true }));
     });
 
-    // 首帧零等待即展示免费体验/自备 API Key 切换面板，不显示占位加载文案
+    // 首帧零等待即展示直接翻译/自备模型切换面板，不显示占位加载文案
     expect(host.querySelector(".mode-panel:not(.mode-panel-skeleton)")).not.toBeNull();
-    expect(host.textContent).toContain("免费体验");
-    expect(host.textContent).toContain("自备 API Key");
+    expect(host.textContent).toContain("直接翻译");
+    expect(host.textContent).toContain("自备模型");
     expect(host.textContent).toContain("cached-free-model");
     expect(host.textContent).not.toContain("正在加载站点配置");
     // 实时配置返回前，提交按钮必须锁定以防误用计费通道
-    expect(findButton("开始免费翻译")!.disabled).toBe(true);
+    expect(findButton("开始翻译")!.disabled).toBe(true);
     expect(create).not.toHaveBeenCalled();
 
     // 实时配置返回后平滑更新并解锁提交
@@ -570,10 +579,10 @@ describe("共享 MinerU 上传流程", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(host.textContent).toContain("live-free-model");
-    expect(findButton("开始免费翻译")!.disabled).toBe(false);
+    expect(findButton("开始翻译")!.disabled).toBe(false);
   });
 
-  it("免费通道关闭且用户此前选过免费模式时明确提示将使用自备 Key", async () => {
+  it("内置通道关闭且用户此前选过直接翻译时明确提示将使用自备模型", async () => {
     saveSettings({
       ...DEFAULTS,
       llmKey: "synthetic-llm-key",
@@ -585,8 +594,8 @@ describe("共享 MinerU 上传流程", () => {
     await render(true, false, {
       free_channel: { enabled: false, model_display: "", max_pages: null, notice: "" },
     });
-    expect(host.textContent).toContain("免费体验通道当前未开放");
-    expect(host.textContent).toContain("自备 API Key");
+    expect(host.textContent).toContain("内置直接翻译通道当前未开放");
+    expect(host.textContent).toContain("自备模型");
   });
 
   it("paddle_public_enabled 开启且有服务 Token 时支持 PaddleOCR-VL；仅 Paddle 可用时默认自动选中并可切换", async () => {
@@ -640,7 +649,7 @@ describe("共享 MinerU 上传流程", () => {
 
     expect(host.querySelector(".setup-hint")).toBeNull();
     expect(host.querySelector(".consent")?.textContent).toContain("我知道文件会上传到 PaddleOCR 云端解析");
-    const freeStart = findButton("开始免费翻译")!;
+    const freeStart = findButton("开始翻译")!;
     expect(freeStart).toBeTruthy();
     expect(freeStart.disabled).toBe(false);
 

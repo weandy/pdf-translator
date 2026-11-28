@@ -38,6 +38,8 @@ function makeConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     paddle_public_enabled: false,
     maintenance_mode: false,
     site_notice: "",
+    demo_job_id: "",
+    demo_title: "",
     ...overrides,
   };
 }

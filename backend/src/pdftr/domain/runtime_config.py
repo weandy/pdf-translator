@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -14,7 +15,18 @@ SecretMode = Literal["custom", "disabled", "inherit_env"]
 ConfigSection = Literal["free_translation", "parser", "default_llm", "pricing", "glossary", "system"]
 
 _PROVIDER_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,39}$"
-_DEFAULT_FREE_NOTICE = "免费体验将通过 MinerU 解析 PDF 并使用公共推理接口翻译，仅建议上传公开论文。"
+_DEMO_JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_DEFAULT_FREE_NOTICE = "由站点内置模型直接翻译，仅建议上传公开论文；追求更高译文质量可切换「自备模型」。"
+
+
+def validate_demo_job_id(value: str) -> str:
+    """校验公开示例任务 ID（允许留空或 16 位十六进制任务编号）。"""
+    cleaned = value.strip().lower()
+    if cleaned and not _DEMO_JOB_ID_RE.fullmatch(cleaned):
+        raise ValueError("示例任务 ID 须为空或 16 位十六进制任务编号")
+    return cleaned
+
+
 _DEFAULT_GLOSSARY_SOURCES = ("aitd", "d2l", "ml-technical-term", "ais-vocab", "computerese")
 DEFAULT_PRICING_SOURCE_URL = (
     "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json"
@@ -201,6 +213,18 @@ class SystemConfig(BaseModel):
     min_free_disk_mb: int = Field(default=1024, ge=0)
     maintenance_mode: bool = False
     site_notice: str = Field(default="", max_length=500)
+    demo_job_id: str = Field(default="", max_length=64)
+    demo_title: str = Field(default="", max_length=200)
+
+    @field_validator("demo_job_id")
+    @classmethod
+    def validate_demo_job_id_field(cls, value: str) -> str:
+        return validate_demo_job_id(value)
+
+    @field_validator("demo_title")
+    @classmethod
+    def clean_demo_title(cls, value: str) -> str:
+        return value.strip()
 
 
 class RuntimeConfigData(BaseModel):

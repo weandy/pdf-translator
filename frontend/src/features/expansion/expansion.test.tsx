@@ -11,7 +11,7 @@ import { ExpansionBanner } from "./ExpansionBanner";
 
 const job: Job = {
   id: "sample", status: "done", filename: "sample.pdf", stage: "done", progress: 1,
-  message: "", error: "", page_count: 5, content_version: 1, fallback_used: false, model: "fixture", cost_cny: null, channel_mode: "free",
+  message: "", error: "", page_count: 5, content_version: 1, fallback_used: false, is_demo: false, model: "fixture", cost_cny: null, channel_mode: "free",
   created_at: "2026-01-01T00:00:00Z", stage_started_at: null, expires_at: null,
   options: {
     parser: "mineru-cloud", quality: "default", include_references: false,

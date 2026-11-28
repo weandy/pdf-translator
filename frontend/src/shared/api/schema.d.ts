@@ -1268,6 +1268,16 @@ export interface components {
              * @default
              */
             site_notice: string;
+            /**
+             * Demo Job Id
+             * @default
+             */
+            demo_job_id: string;
+            /**
+             * Demo Title
+             * @default
+             */
+            demo_title: string;
         };
         /** ConfigRevisionSummary */
         ConfigRevisionSummary: {
@@ -1786,6 +1796,11 @@ export interface components {
              * @default false
              */
             fallback_used: boolean;
+            /**
+             * Is Demo
+             * @default false
+             */
+            is_demo: boolean;
             /**
              * Created At
              * Format: date-time
@@ -2580,6 +2595,16 @@ export interface components {
              * @default
              */
             site_notice: string;
+            /**
+             * Demo Job Id
+             * @default
+             */
+            demo_job_id: string;
+            /**
+             * Demo Title
+             * @default
+             */
+            demo_title: string;
         };
         /** SystemPatch */
         SystemPatch: {
@@ -2638,6 +2663,16 @@ export interface components {
              * @default
              */
             site_notice: string;
+            /**
+             * Demo Job Id
+             * @default
+             */
+            demo_job_id: string;
+            /**
+             * Demo Title
+             * @default
+             */
+            demo_title: string;
             /** Expected Revision */
             expected_revision: number;
         };

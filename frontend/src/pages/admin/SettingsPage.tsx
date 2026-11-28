@@ -48,6 +48,8 @@ interface SystemFormDraft {
   retention_hours: string;
   maintenance_mode: boolean;
   site_notice: string;
+  demo_job_id: string;
+  demo_title: string;
 }
 
 function toSystemDraft(sys: SystemConfig): SystemFormDraft {
@@ -63,6 +65,8 @@ function toSystemDraft(sys: SystemConfig): SystemFormDraft {
     retention_hours: String(sys.retention_hours),
     maintenance_mode: sys.maintenance_mode,
     site_notice: sys.site_notice,
+    demo_job_id: sys.demo_job_id ?? "",
+    demo_title: sys.demo_title ?? "",
   };
 }
 
@@ -78,6 +82,8 @@ const SYSTEM_FIELD_SPECS: readonly MergeFieldSpec<SystemFormDraft>[] = [
   { key: "retention_hours", label: "文件保留时长（小时）" },
   { key: "maintenance_mode", label: "维护模式" },
   { key: "site_notice", label: "全站公告" },
+  { key: "demo_job_id", label: "公开示例任务 ID" },
+  { key: "demo_title", label: "公开示例展示标题" },
 ];
 
 function parseStrictNonNegativeInt(raw: string): number {
@@ -245,6 +251,8 @@ export function SettingsPage() {
       retention_hours: parseStrictNonNegativeInt(draft.retention_hours),
       maintenance_mode: draft.maintenance_mode,
       site_notice: draft.site_notice.trim(),
+      demo_job_id: draft.demo_job_id.trim().toLowerCase(),
+      demo_title: draft.demo_title.trim(),
     };
 
     const numericFields = [
@@ -260,6 +268,10 @@ export function SettingsPage() {
     ];
     if (numericFields.some((num) => !Number.isInteger(num) || num < 0)) {
       setBanner({ tone: "err", message: "所有并发、队列、容量与时长项须填写合法整数。" });
+      return;
+    }
+    if (payload.demo_job_id && !/^[0-9a-f]{16}$/.test(payload.demo_job_id)) {
+      setBanner({ tone: "err", message: "公开示例任务 ID 须留空或填写 16 位十六进制任务编号。" });
       return;
     }
 
@@ -596,6 +608,39 @@ export function SettingsPage() {
                 onChange={(event) => {
                   setDirty(true);
                   setDraft({ ...draft, site_notice: event.target.value });
+                }}
+              />
+            </div>
+
+            <div className="ac-field">
+              <label htmlFor="sys-demo-job-id">
+                <span>公开示例任务 ID（留空隐藏入口）</span>
+                <span className="ac-hint">永久保留且只读防删</span>
+              </label>
+              <input
+                id="sys-demo-job-id"
+                type="text"
+                maxLength={64}
+                placeholder="16 位十六进制任务编号"
+                value={draft.demo_job_id}
+                onChange={(event) => {
+                  setDirty(true);
+                  setDraft({ ...draft, demo_job_id: event.target.value });
+                }}
+              />
+            </div>
+
+            <div className="ac-field">
+              <label htmlFor="sys-demo-title">公开示例展示标题（可选）</label>
+              <input
+                id="sys-demo-title"
+                type="text"
+                maxLength={200}
+                placeholder="例如：Attention Is All You Need"
+                value={draft.demo_title}
+                onChange={(event) => {
+                  setDirty(true);
+                  setDraft({ ...draft, demo_title: event.target.value });
                 }}
               />
             </div>

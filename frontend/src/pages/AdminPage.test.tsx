@@ -267,6 +267,8 @@ function makeConfig(overrides?: Partial<AdminConfigView>): AdminConfigView {
       min_free_disk_mb: 1024,
       maintenance_mode: false,
       site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
     },
     env_locks: [
       { name: "ADMIN_PASSWORD_HASH", status: "已锁定", detail: "仅限环境变量修改" },

@@ -13,6 +13,7 @@ router = APIRouter(prefix="/api/jobs", tags=["expansions"])
 
 @router.post("/{job_id}/expand-pages", status_code=202, response_model=ExpansionOut)
 async def expand_pages(job_id: str, body: ExpandPagesIn, request: Request, p: PipelineDep) -> ExpansionOut:
+    usecases.ensure_mutable_job(p, job_id)
     job = usecases.get_job(p, job_id)
     limits = _build_limits(request, job.channel_mode)
     op = start_expansion(

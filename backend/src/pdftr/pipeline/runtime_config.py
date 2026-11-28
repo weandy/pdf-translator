@@ -413,6 +413,8 @@ def _baseline_from_settings(settings: Settings) -> RuntimeConfigData:
             min_free_disk_mb=settings.min_free_disk_mb,
             maintenance_mode=False,
             site_notice="",
+            demo_job_id=settings.demo_job_id,
+            demo_title=settings.demo_title,
         ),
     )
 
@@ -1326,6 +1328,8 @@ class RuntimeConfigManager:
             min_free_disk_mb=patch.min_free_disk_mb,
             maintenance_mode=patch.maintenance_mode,
             site_notice=patch.site_notice.strip(),
+            demo_job_id=patch.demo_job_id,
+            demo_title=patch.demo_title,
         )
         with self._lock:
             old_system = self._snapshot.data.system

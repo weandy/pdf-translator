@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -72,6 +72,10 @@ class NotFound(LookupError):
 
 class Conflict(RuntimeError):
     pass
+
+
+class Forbidden(PermissionError):
+    """只读或受保护资源禁止修改/删除，对应 403。"""
 
 
 class ServiceBusy(RuntimeError):
@@ -320,6 +324,25 @@ def _submit_received_job(pipeline: Pipeline, job: Job, secrets: Secrets) -> None
         deps.store.save_job(job)
 
 
+def _protected_job_ids(pipeline: Pipeline) -> set[str]:
+    loader = getattr(pipeline, "protected_job_ids", None)
+    if callable(loader) and isinstance(ids := loader(), Collection):
+        return {str(job_id) for job_id in ids}
+    return set()
+
+
+def is_protected_job(pipeline: Pipeline, job_id: str) -> bool:
+    """判断任务是否为只读受保护的公开示例任务（兼容未实现全部 Pipeline 方法的轻量测试替身）。"""
+    checker = getattr(pipeline, "is_protected_job", None)
+    return bool(checker(job_id)) if callable(checker) else False
+
+
+def ensure_mutable_job(pipeline: Pipeline, job_id: str) -> None:
+    """受保护的公开示例任务只读展示，拒绝任何修改、重翻或删除请求。"""
+    if is_protected_job(pipeline, job_id):
+        raise Forbidden("公开示例文档仅供在线体验，不支持修改或删除")
+
+
 def get_job(pipeline: Pipeline, job_id: str) -> Job:
     job = pipeline.deps.store.get_job(job_id)
     if job is None:
@@ -329,6 +352,7 @@ def get_job(pipeline: Pipeline, job_id: str) -> Job:
 
 def delete_job(pipeline: Pipeline, job_id: str) -> None:
     """删除任务及其全部文件。进行中的任务要等结束后才能删（后台线程可能还在写文件）。"""
+    ensure_mutable_job(pipeline, job_id)
     with pipeline.deletion_access(job_id) as allowed:
         if not allowed:
             raise UserError("任务进行中，结束后才能删除")
@@ -359,15 +383,32 @@ def _cleanup_artifacts_locked(pipeline: Pipeline, job_id: str) -> bool:
     return True
 
 
-def purge_expired(pipeline: Pipeline, retention_hours: int, now: datetime | None = None) -> int:
-    """删除已到期的任务（跳过进行中的）与超过保留期的译文缓存，返回删除的任务数。
+def purge_expired(
+    pipeline: Pipeline,
+    retention_hours: int,
+    now: datetime | None = None,
+    *,
+    protected_job_ids: Collection[str] = (),
+) -> int:
+    """删除已到期的任务（跳过进行中的与受保护示例任务）与超过保留期的译文缓存，返回删除的任务数。
 
     没有到期时间的旧任务（保留期改为 24 小时之前创建的）不立即删除：从现在起再给一个保留期，留出下载时间。
     """
     now = now or datetime.now(UTC)
     removed = 0
     store = pipeline.deps.store
+    protected = _protected_job_ids(pipeline) | set(protected_job_ids)
     for job in store.all_jobs():
+        if job.id in protected:
+            # 公开示例任务免受过期清理与自动补写到期时间，同时仍整理旧版本冗余工件。
+            with pipeline.version_cleanup_access(job.id) as allowed:
+                if allowed and (current := store.get_job(job.id)) is not None:
+                    if current.expires_at is not None:
+                        current.expires_at = None
+                        store.save_job(current)
+                    with suppress(OSError):
+                        purge_versions(pipeline.deps.artifacts, current, now)
+            continue
         if retention_hours > 0 and job.expires_at is not None and job.expires_at <= now:
             with pipeline.deletion_access(job.id) as allowed:
                 if allowed:
@@ -661,6 +702,7 @@ async def export_status(
 
 def cancel_job(pipeline: Pipeline, job_id: str) -> Job:
     """取消排队中或进行中的任务。"""
+    ensure_mutable_job(pipeline, job_id)
     job = get_job(pipeline, job_id)
     if job.status not in (JobStatus.QUEUED, JobStatus.RUNNING) or not pipeline.cancel(job_id):
         raise UserError("任务不在进行中，无法取消")
@@ -676,6 +718,7 @@ def retry_job(
     maintenance_mode: bool = False,
     site_notice: str = "",
 ) -> Job:
+    ensure_mutable_job(pipeline, job_id)
     _check_maintenance(
         limits.maintenance_mode if limits is not None else maintenance_mode,
         limits.site_notice if limits is not None else site_notice,
@@ -875,6 +918,7 @@ def edit_segment(
     if not cleaned:
         raise UserError("译文不能为空")
     seg = _segment(pipeline, segment_id)
+    ensure_mutable_job(pipeline, seg.job_id)
     job = get_job(pipeline, seg.job_id)
     if job.status is not JobStatus.DONE:
         raise UserError("任务完成后才能编辑译文")
@@ -971,6 +1015,7 @@ def revert_revision(pipeline: Pipeline, revision_id: int) -> Segment:
     rev = store.revision(revision_id)
     if rev is None:
         raise NotFound("修改记录不存在")
+    ensure_mutable_job(pipeline, rev.job_id)
     if rev.action == "revert" or rev.reverted_by is not None:
         raise UserError("这一步已经撤回过了")
     if get_job(pipeline, rev.job_id).status is not JobStatus.DONE:
@@ -1074,6 +1119,7 @@ async def _retranslate_segments(
     instruction: str = "",
 ) -> list[tuple[Segment, bool, str]]:
     _check_maintenance(maintenance_mode, site_notice)
+    ensure_mutable_job(pipeline, job_id)
     _require_secrets(secrets, parser=None)
     if not 1 <= len(segment_ids) <= MAX_RETRANSLATE:
         raise UserError(f"一次最多重翻 {MAX_RETRANSLATE} 段")

@@ -25,6 +25,7 @@ const job: Job = {
   cost_cny: null,
   channel_mode: "byok",
   fallback_used: false,
+  is_demo: false,
   created_at: "2026-01-01T00:00:00Z",
   stage_started_at: null,
   expires_at: null,
@@ -379,5 +380,27 @@ describe("任务完成后的阅读数据等待", () => {
     await click("返回「本文术语」");
     expect(host.querySelector('[aria-label="段落编辑"]')).toBeNull();
     expect(termsAside.hidden).toBe(false);
+  });
+
+  it("公开示例（is_demo=true）进入只读体验态：隐藏修改记录、禁止打开编辑，但保留术语与下载", async () => {
+    const demoJob: Job = {
+      ...job,
+      id: "d000000000000001",
+      is_demo: true,
+      expires_at: "2026-11-29T00:00:00Z",
+    };
+    currentJob = demoJob;
+    const doc: DocumentData = { ...failedDoc(), job: demoJob };
+    client.setQueryData(["document", "synthetic", 1], doc);
+    vi.spyOn(api, "document").mockResolvedValue(doc);
+    await render();
+
+    expect(host.textContent).toContain("公开示例");
+    expect(host.textContent).toContain("上传我的论文可逐段编辑");
+    expect(host.textContent).not.toContain("修改记录");
+    expect(host.textContent).toContain("术语");
+    expect(host.textContent).toContain("下载 PDF");
+    expect(host.querySelector('[data-editable="false"]')).not.toBeNull();
+    expect(host.querySelector('[aria-label="段落编辑"]')).toBeNull();
   });
 });

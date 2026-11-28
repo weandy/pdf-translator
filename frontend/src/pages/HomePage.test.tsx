@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { BatchEntry } from "@/entities/batch/model";
 import type { HistoryEntry } from "@/entities/history/model";
 import { HomePage } from "@/pages/HomePage";
-import { api, type Job } from "@/shared/api/client";
+import { api, type Job, type ServerConfig } from "@/shared/api/client";
 import { ConfirmProvider } from "@/shared/feedback/ConfirmDialog";
 
 const fixture = vi.hoisted(() => ({
@@ -91,6 +91,7 @@ function syntheticJob(id: string, filename: string, status: Job["status"], day: 
     cost_cny: null,
     channel_mode: "byok",
     fallback_used: false,
+    is_demo: false,
     created_at: `2026-11-${day}T00:00:00Z`,
     stage_started_at: null,
     expires_at: null,
@@ -374,11 +375,42 @@ describe("首页内容", () => {
     });
   });
 
-  it("首页底部居中提供 ToS 弹窗与独立条款页链接", async () => {
+  it("首页底部仅保留 ToS 弹窗与使用指南入口（去掉独立条款页），并在弹窗中完整披露提交审计说明", async () => {
+    vi.spyOn(api, "config").mockResolvedValue({
+      version: "test",
+      default_base_url: "https://api.deepseek.com",
+      default_mineru_base_url: "https://mineru.net",
+      default_model: "deepseek-chat",
+      default_protocol: "openai",
+      admin_path: "/weandy",
+      server_has_llm_key: false,
+      server_has_parser_token: true,
+      server_has_paddle_token: false,
+      max_upload_mb: 50,
+      max_pages: 200,
+      retention_hours: 24,
+      submission_audit_enabled: true,
+      attributions: [],
+      paddle_public_enabled: false,
+      maintenance_mode: false,
+      site_notice: "",
+      demo_job_id: "d000000000000001",
+      demo_title: "Attention Is All You Need",
+    } satisfies ServerConfig);
+
     await renderHome(async (host) => {
+      // 左侧微缩对开页在配置了 demo_job_id 时成为可点击的在线体验入口
+      await vi.waitFor(() => {
+        expect(host.querySelector('a.spread-preview-link[href="/jobs/d000000000000001"]')).not.toBeNull();
+      });
+      const demoLink = host.querySelector<HTMLAnchorElement>('a.spread-preview-link[href="/jobs/d000000000000001"]')!;
+      expect(demoLink.textContent).toContain("Attention Is All You Need");
+      expect(demoLink.textContent).toContain("在线体验完整译文");
+
       const footer = host.querySelector(".home-footer")!;
       expect(footer).not.toBeNull();
-      expect(footer.querySelector('a[href="/tos"]')).not.toBeNull();
+      expect(footer.querySelector('a[href="/tos"]')).toBeNull();
+      expect(footer.querySelector('a[href="/guide"]')).not.toBeNull();
       const trigger = [...footer.querySelectorAll("button")].find((b) =>
         b.textContent?.includes("服务条款与隐私说明"),
       )!;
@@ -388,7 +420,8 @@ describe("首页内容", () => {
       const dialog = host.querySelector('[role="dialog"]')!;
       expect(dialog).not.toBeNull();
       expect(dialog.textContent).toContain("文档解析与翻译数据传输");
-      expect(dialog.querySelector('a[href="/tos"]')).not.toBeNull();
+      expect(dialog.textContent).toContain("当前站点已开启提交审计");
+      expect(dialog.querySelector('a[href="/tos"]')).toBeNull();
 
       const closeBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent === "我已了解")!;
       await act(async () => closeBtn.click());

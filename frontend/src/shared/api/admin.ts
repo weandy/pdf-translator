@@ -181,6 +181,8 @@ const fieldMessages: Record<string, string> = {
   retention_hours: "文件保留时长须在 0 至 8760 小时之间。",
   min_free_disk_mb: "最小剩余磁盘空间须为非负整数。",
   site_notice: "全站公告最多 500 个字符。",
+  demo_job_id: "示例任务 ID 须为空或 16 位十六进制任务编号。",
+  demo_title: "示例标题最多 200 个字符。",
   sources: "术语库来源配置无效，请刷新后重试。",
   source_url: "请输入合法的远程价格源 HTTPS 地址（留空表示停用）。",
   source_format: "价格源格式仅支持自动识别、LiteLLM、models.dev 或 pdftr。",

@@ -35,6 +35,7 @@ function job(status: Job["status"], id = ID, progress = 0.5): Job {
     cost_cny: null,
     channel_mode: "byok",
     fallback_used: false,
+    is_demo: false,
     created_at: "2026-01-01T00:00:00Z",
     stage_started_at: null,
     expires_at: null,

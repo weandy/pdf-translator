@@ -10,7 +10,7 @@ import { ExpandPagesDialog } from "./ExpandPagesDialog";
 const job: Job = {
   id: "synthetic", filename: "synthetic.pdf", status: "done", stage: "done", progress: 1,
   page_count: 3, content_version: 1, channel_mode: "free", model: "", message: "", error: "",
-  cost_cny: null, fallback_used: false, created_at: "2026-01-01T00:00:00Z", stage_started_at: null, expires_at: null,
+  cost_cny: null, fallback_used: false, is_demo: false, created_at: "2026-01-01T00:00:00Z", stage_started_at: null, expires_at: null,
   options: {
     parser: "mineru-cloud", quality: "default", pages: [0],
     include_references: false, translate_figures: false, cloud_consent: true,

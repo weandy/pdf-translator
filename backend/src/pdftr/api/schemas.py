@@ -49,6 +49,8 @@ class ConfigOut(BaseModel):
     paddle_public_enabled: bool = False
     maintenance_mode: bool = False
     site_notice: str = ""
+    demo_job_id: str = ""
+    demo_title: str = ""
 
 
 class ExpandPagesIn(BaseModel):
@@ -94,21 +96,26 @@ class JobOut(BaseModel):
     cost_cny: float | None
     channel_mode: Literal["byok", "free"] = "byok"
     fallback_used: bool = False
+    is_demo: bool = False
     created_at: datetime
     parse_queue_elapsed_s: float | None = None
     stage_started_at: datetime | None
     expires_at: datetime | None  # 到期后服务器自动删除；None 表示不自动删除
 
     @classmethod
-    def of(cls, job: Job, active_expansion: ExpansionOp | None = None) -> "JobOut":
+    def of(cls, job: Job, active_expansion: ExpansionOp | None = None, *, is_demo: bool = False) -> "JobOut":
         started = job.parse_queue_started_at
         elapsed = (
             round(max(0.0, (datetime.now(UTC) - started).total_seconds()), 1)
             if job.status is JobStatus.RUNNING and job.stage == "parse" and started is not None
             else None
         )
+        payload = job.model_dump(exclude={"updated_at", "channel_provider_id", "parse_queue_started_at"})
+        if is_demo:
+            payload["expires_at"] = None
         return cls(
-            **job.model_dump(exclude={"updated_at", "channel_provider_id", "parse_queue_started_at"}),
+            **payload,
+            is_demo=is_demo,
             parse_queue_elapsed_s=elapsed,
             active_expansion=ExpansionOut.of(active_expansion) if active_expansion is not None else None,
         )
@@ -273,6 +280,8 @@ class DocumentOut(BaseModel):
         links: list[PdfLink] | None = None,
         outline: list[OutlineItem] | None = None,
         active_expansion: ExpansionOp | None = None,
+        *,
+        is_demo: bool = False,
     ) -> "DocumentOut":
         pages = [
             PageOut(
@@ -289,7 +298,7 @@ class DocumentOut(BaseModel):
             for p in doc.pages
         ]  # fmt: skip
         return cls(
-            job=JobOut.of(job, active_expansion),
+            job=JobOut.of(job, active_expansion, is_demo=is_demo),
             title=doc.meta.title,
             pages=pages,
             segments=[SegmentOut.of(s) for s in segments],

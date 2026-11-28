@@ -1,7 +1,8 @@
 """健康检查、公开配置、费用预估、阅读器字体。"""
 
 import os
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -9,6 +10,7 @@ from fastapi.responses import FileResponse
 from pdftr import __version__
 from pdftr.api.deps import container, pipeline, secrets
 from pdftr.api.schemas import ConfigOut, FreeChannelPublicOut, HealthOut, ModelsOut
+from pdftr.domain.job import JobStatus
 from pdftr.domain.runtime_config import default_llm_presets
 from pdftr.glossary.sources import SOURCES, parse_ids
 from pdftr.glossary.user_import import ParsedGlossary
@@ -16,9 +18,23 @@ from pdftr.pipeline import usecases
 from pdftr.pipeline.runner import Pipeline
 from pdftr.pipeline.secrets import Secrets
 
+if TYPE_CHECKING:
+    from pdftr.container import Container
+
 router = APIRouter(prefix="/api", tags=["meta"])
 PipelineDep = Annotated[Pipeline, Depends(pipeline)]
 SecretsDep = Annotated[Secrets, Depends(secrets)]
+
+
+def _public_demo(c: "Container", demo_job_id: str, demo_title: str) -> tuple[str, str]:
+    """只有已完成的示例任务才对外暴露，防止配置未就绪或失效任务时首页露出死链。"""
+    cleaned = demo_job_id.strip()
+    if not cleaned:
+        return "", ""
+    job = c.pipeline.deps.store.get_job(cleaned)
+    if job is None or job.status is not JobStatus.DONE:
+        return "", ""
+    return job.id, demo_title.strip() or Path(job.filename).stem
 
 
 @router.get("/llm/models", response_model=ModelsOut)
@@ -53,6 +69,7 @@ def config(request: Request) -> ConfigOut:
     s = c.settings
     snap = c.runtime_config.snapshot() if c.runtime_config is not None else None
     if snap is None:
+        demo_job_id, demo_title = _public_demo(c, s.demo_job_id, s.demo_title)
         return ConfigOut(
             version=__version__,
             default_base_url=s.llm_base_url,
@@ -74,10 +91,17 @@ def config(request: Request) -> ConfigOut:
                 *(f"术语库：{src.attribution}" for src in parse_ids(s.glossary_sources)),
             ],
             llm_presets=default_llm_presets(),
+            demo_job_id=demo_job_id,
+            demo_title=demo_title,
         )
 
     use_hot_system = snap.revision > 0
     sys_cfg = snap.data.system
+    demo_job_id, demo_title = _public_demo(
+        c,
+        sys_cfg.demo_job_id if use_hot_system else s.demo_job_id,
+        sys_cfg.demo_title if use_hot_system else s.demo_title,
+    )
     free_ready = snap.free_channel_ready()
     active_free = snap.active_free_providers()
     glossary_items = [SOURCES[sid] for sid in snap.data.glossary.sources if sid in SOURCES]
@@ -117,6 +141,8 @@ def config(request: Request) -> ConfigOut:
         paddle_public_enabled=snap.data.parser.paddle_public_enabled,
         maintenance_mode=sys_cfg.maintenance_mode,
         site_notice=sys_cfg.site_notice,
+        demo_job_id=demo_job_id,
+        demo_title=demo_title,
     )
 
 

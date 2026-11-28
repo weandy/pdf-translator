@@ -3508,6 +3508,16 @@
       "type": "string",
       "title": "Site Notice",
       "default": ""
+     },
+     "demo_job_id": {
+      "type": "string",
+      "title": "Demo Job Id",
+      "default": ""
+     },
+     "demo_title": {
+      "type": "string",
+      "title": "Demo Title",
+      "default": ""
      }
     },
     "type": "object",
@@ -4863,6 +4873,11 @@
      "fallback_used": {
       "type": "boolean",
       "title": "Fallback Used",
+      "default": false
+     },
+     "is_demo": {
+      "type": "boolean",
+      "title": "Is Demo",
       "default": false
      },
      "created_at": {
@@ -6676,6 +6691,18 @@
       "maxLength": 500,
       "title": "Site Notice",
       "default": ""
+     },
+     "demo_job_id": {
+      "type": "string",
+      "maxLength": 64,
+      "title": "Demo Job Id",
+      "default": ""
+     },
+     "demo_title": {
+      "type": "string",
+      "maxLength": 200,
+      "title": "Demo Title",
+      "default": ""
      }
     },
     "type": "object",
@@ -6754,6 +6781,18 @@
       "type": "string",
       "maxLength": 500,
       "title": "Site Notice",
+      "default": ""
+     },
+     "demo_job_id": {
+      "type": "string",
+      "maxLength": 64,
+      "title": "Demo Job Id",
+      "default": ""
+     },
+     "demo_title": {
+      "type": "string",
+      "maxLength": 200,
+      "title": "Demo Title",
       "default": ""
      },
      "expected_revision": {

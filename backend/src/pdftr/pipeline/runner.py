@@ -92,6 +92,7 @@ ParserFactory = Callable[[Secrets, str], LayoutParser]  # （密钥, 解析服�
 ChatFactory = Callable[[Secrets], ChatModel]
 MatcherLoader = Callable[[], TermMatcher | None]
 PriceOverridesLoader = Callable[[], Mapping[str, Price] | None]
+ProtectedJobIdsLoader = Callable[[], frozenset[str]]
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class PipelineDeps:
     font_dir: Path | None = None  # 导出 PDF 用的字体目录
     llm_concurrency: int = 0  # 0 = 按服务商自动选择（translation.service.default_concurrency）
     price_overrides_loader: PriceOverridesLoader | None = None
+    protected_job_ids_loader: ProtectedJobIdsLoader | None = None
 
 
 # 阶段的中文名（错误说明里用，与前端 STAGE_LABELS 一致）
@@ -435,6 +437,13 @@ class Pipeline:
         """同步读取同一次发布提交内的任务、段落与操作指针。"""
         with self._state_guard:
             yield
+
+    def protected_job_ids(self) -> frozenset[str]:
+        """返回免自动清理且只读保护的任务 ID 集合（如公开示例论文）。"""
+        return self.deps.protected_job_ids_loader() if self.deps.protected_job_ids_loader is not None else frozenset()
+
+    def is_protected_job(self, job_id: str) -> bool:
+        return job_id in self.protected_job_ids()
 
     def active_expansion(self, job_id: str) -> ExpansionOp | None:
         return next(iter(self.deps.store.active_expansions(job_id)), None)

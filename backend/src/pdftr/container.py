@@ -458,6 +458,11 @@ def build_container(settings: Settings | None = None, deps_override: dict | None
             limits=mineru_limits,
         )
 
+    def _protected_job_ids() -> frozenset[str]:
+        cur = runtime_config.snapshot()
+        demo_id = (cur.data.system.demo_job_id if cur.revision > 0 else s.demo_job_id).strip()
+        return frozenset({demo_id}) if demo_id else frozenset()
+
     deps = {
         "artifacts": FileArtifactStore(s.data_dir),
         "store": SqliteStore(db, submission_audit_enabled=s.submission_audit_enabled),
@@ -476,6 +481,7 @@ def build_container(settings: Settings | None = None, deps_override: dict | None
         "llm_concurrency": s.llm_concurrency,
         "mineru_partial_pages_enabled": s.mineru_partial_pages_enabled,
         "price_overrides_loader": lambda: runtime_config.snapshot().price_overrides,
+        "protected_job_ids_loader": _protected_job_ids,
     } | (deps_override or {})  # 测试时替换解析器、大模型等
     pipeline = Pipeline(PipelineDeps(**deps))
     pipeline_ref.append(pipeline)

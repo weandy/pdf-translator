@@ -16,6 +16,8 @@ const SAMPLE: ServerConfig = {
   paddle_public_enabled: false,
   maintenance_mode: false,
   site_notice: "",
+  demo_job_id: "",
+  demo_title: "",
   max_upload_mb: 50,
   max_pages: 200,
   retention_hours: 24,

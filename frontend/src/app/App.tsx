@@ -18,7 +18,6 @@ import { GlossaryPage } from "@/pages/GlossaryPage";
 import { GuidePage } from "@/pages/GuidePage";
 import { HomePage } from "@/pages/HomePage";
 import { StatsPage } from "@/pages/StatsPage";
-import { TermsPage } from "@/pages/TermsPage";
 import { api, setAuthHeaders, type ServerConfig } from "@/shared/api/client";
 import { ConfirmProvider } from "@/shared/feedback/ConfirmDialog";
 import { ToastProvider } from "@/shared/feedback/Toast";
@@ -167,7 +166,7 @@ const router = createBrowserRouter([
       { path: "/guide", element: <GuidePage /> },
       { path: "/glossary", element: <GlossaryPage /> },
       { path: "/stats", element: <StatsPage /> },
-      { path: "/tos", element: <TermsPage /> },
+      { path: "/tos", element: <Navigate to="/" replace /> },
       {
         path: "/jobs/:id",
         element: (
