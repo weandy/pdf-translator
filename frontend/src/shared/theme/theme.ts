@@ -6,10 +6,12 @@ export type ThemePreference = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type DarkPaperMode = "night" | "dim";
 export type LightPaperMode = "white" | "gray" | "green";
+export type ReaderFontMode = "sans" | "serif";
 
 const KEY = "pdftr.theme.v1";
 const DARK_PAPER_KEY = "pdftr.dark_paper.v1";
 const LIGHT_PAPER_KEY = "pdftr.light_paper.v1";
+const READER_FONT_KEY = "pdftr.reader_font.v1";
 const THEME_COLORS: Record<ResolvedTheme, string> = {
   light: "#eaeae3",
   dark: "#101113",
@@ -25,6 +27,10 @@ function isDarkPaperMode(value: unknown): value is DarkPaperMode {
 
 function isLightPaperMode(value: unknown): value is LightPaperMode {
   return value === "white" || value === "gray" || value === "green";
+}
+
+function isReaderFontMode(value: unknown): value is ReaderFontMode {
+  return value === "sans" || value === "serif";
 }
 
 function readStoredPreference(): ThemePreference {
@@ -43,6 +49,11 @@ function readStoredLightPaper(): LightPaperMode {
   return isLightPaperMode(raw) ? raw : "white";
 }
 
+function readStoredReaderFont(): ReaderFontMode {
+  const raw = readJSON<unknown>(READER_FONT_KEY, "sans");
+  return isReaderFontMode(raw) ? raw : "sans";
+}
+
 function systemPrefersDark(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -56,6 +67,7 @@ export function resolveTheme(preference: ThemePreference): ResolvedTheme {
 let preference: ThemePreference = readStoredPreference();
 let darkPaper: DarkPaperMode = readStoredDarkPaper();
 let lightPaper: LightPaperMode = readStoredLightPaper();
+let readerFont: ReaderFontMode = readStoredReaderFont();
 let initialized = false;
 const listeners = new Set<() => void>();
 
@@ -73,6 +85,7 @@ function applyTheme(next: ThemePreference): void {
   }
   root.dataset.darkPaper = darkPaper;
   root.dataset.lightPaper = lightPaper;
+  root.dataset.readerFont = readerFont;
   const resolved = resolveTheme(next);
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
   if (meta) {
@@ -89,6 +102,7 @@ export function initTheme(): void {
   preference = readStoredPreference();
   darkPaper = readStoredDarkPaper();
   lightPaper = readStoredLightPaper();
+  readerFont = readStoredReaderFont();
   applyTheme(preference);
   if (initialized || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
   initialized = true;
@@ -141,8 +155,17 @@ export function setLightPaperMode(next: LightPaperMode): void {
   notify();
 }
 
+export function setReaderFontMode(next: ReaderFontMode): void {
+  readerFont = next;
+  writeJSON(READER_FONT_KEY, next);
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.readerFont = next;
+  }
+  notify();
+}
+
 function getSnapshot(): string {
-  return `${preference}:${resolveTheme(preference)}:${darkPaper}:${lightPaper}`;
+  return `${preference}:${resolveTheme(preference)}:${darkPaper}:${lightPaper}:${readerFont}`;
 }
 
 export function useTheme(): {
@@ -150,10 +173,12 @@ export function useTheme(): {
   resolved: ResolvedTheme;
   darkPaper: DarkPaperMode;
   lightPaper: LightPaperMode;
+  readerFont: ReaderFontMode;
   toggle: () => void;
   setPreference: (next: ThemePreference) => void;
   setDarkPaper: (next: DarkPaperMode) => void;
   setLightPaper: (next: LightPaperMode) => void;
+  setReaderFont: (next: ReaderFontMode) => void;
   toggleDarkPaper: () => void;
 } {
   const snapshot = useSyncExternalStore(
@@ -162,23 +187,26 @@ export function useTheme(): {
       return () => listeners.delete(listener);
     },
     getSnapshot,
-    () => "system:light:night:white",
+    () => "system:light:night:white:sans",
   );
-  const [pref, resolved, dark, light] = snapshot.split(":") as [
+  const [pref, resolved, dark, light, font] = snapshot.split(":") as [
     ThemePreference,
     ResolvedTheme,
     DarkPaperMode,
     LightPaperMode,
+    ReaderFontMode,
   ];
   return {
     preference: pref,
     resolved,
     darkPaper: dark,
     lightPaper: light,
+    readerFont: font,
     toggle: toggleTheme,
     setPreference: setThemePreference,
     setDarkPaper: setDarkPaperMode,
     setLightPaper: setLightPaperMode,
+    setReaderFont: setReaderFontMode,
     toggleDarkPaper: toggleDarkPaperMode,
   };
 }

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { initTheme, setLightPaperMode, setThemePreference, toggleDarkPaperMode, toggleTheme } from "./theme";
+import { initTheme, setLightPaperMode, setReaderFontMode, setThemePreference, toggleDarkPaperMode, toggleTheme } from "./theme";
 
 describe("主题切换", () => {
   beforeEach(() => {
@@ -8,14 +8,16 @@ describe("主题切换", () => {
     delete document.documentElement.dataset.theme;
     delete document.documentElement.dataset.darkPaper;
     delete document.documentElement.dataset.lightPaper;
+    delete document.documentElement.dataset.readerFont;
     document.head.querySelectorAll('meta[name="theme-color"]:not([media])').forEach((el) => el.remove());
     initTheme();
   });
 
-  it("默认跟随系统，深色纸面为暗夜黑底、浅色纸面为原白纸", () => {
+  it("默认跟随系统，深色纸面为暗夜黑底、浅色纸面为原白纸、阅读字体为清晰黑体", () => {
     expect(document.documentElement.dataset.theme).toBeUndefined();
     expect(document.documentElement.dataset.darkPaper).toBe("night");
     expect(document.documentElement.dataset.lightPaper).toBe("white");
+    expect(document.documentElement.dataset.readerFont).toBe("sans");
   });
 
   it("切换明暗主题时同步写入 data-theme 并持久化到本地", () => {
@@ -55,5 +57,15 @@ describe("主题切换", () => {
     window.localStorage.setItem("pdftr.light_paper.v1", JSON.stringify("warm"));
     initTheme();
     expect(document.documentElement.dataset.lightPaper).toBe("gray");
+  });
+
+  it("支持阅读字体在清晰黑体与印刷宋体之间切换并持久化", () => {
+    setReaderFontMode("serif");
+    expect(document.documentElement.dataset.readerFont).toBe("serif");
+    expect(JSON.parse(window.localStorage.getItem("pdftr.reader_font.v1") ?? "null")).toBe("serif");
+
+    setReaderFontMode("sans");
+    expect(document.documentElement.dataset.readerFont).toBe("sans");
+    expect(JSON.parse(window.localStorage.getItem("pdftr.reader_font.v1") ?? "null")).toBe("sans");
   });
 });

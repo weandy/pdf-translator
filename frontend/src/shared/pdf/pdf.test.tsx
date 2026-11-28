@@ -350,7 +350,9 @@ describe("PdfCanvas 像素预算、卸载归零与页级 cleanup 协调", () => 
     vi.clearAllMocks();
   });
 
-  it("canvasRenderScale 对正常缩放不降质，对高缩放与超长边按像素和 4096 上限封顶", () => {
+  it("canvasRenderScale 对正常缩放不降质（低 DPR 自动超采样到 2x），对高缩放与超长边按像素和 4096 上限封顶", () => {
+    // 常规 A4 1x + dpr=1：桌面低分屏自动超采样到 2x（1190×1684 ≈ 2.0M px），消除 1:1 发毛
+    expect(canvasRenderScale(595, 842, 1, 1, { maxPixels: MAX_CANVAS_PIXELS_DESKTOP })).toBeCloseTo(2, 5);
     // 常规 A4 1x + dpr=2：1190×1684 ≈ 2.0M px，远低于桌面 6M 上限，保持全精度
     expect(canvasRenderScale(595, 842, 1, 2, { maxPixels: MAX_CANVAS_PIXELS_DESKTOP })).toBeCloseTo(2, 5);
 

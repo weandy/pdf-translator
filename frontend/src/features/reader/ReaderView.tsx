@@ -28,6 +28,7 @@ import { countCompact } from "@/shared/text/links";
 import { splitCaptionNo } from "@/shared/text/script";
 import { dropFakeScripts, keyActivate, shortLabel, spaceCjkLatin, wantsIndent } from "@/shared/text/typeset";
 import { PdfCanvas, PdfTextLayer, usePdf } from "@/shared/pdf/pdf";
+import { useTheme, type ReaderFontMode } from "@/shared/theme/theme";
 
 import { useReaderShortcuts } from "./shortcuts";
 import { ZoomMenu } from "./ZoomMenu";
@@ -143,6 +144,7 @@ export function ReaderView({
   });
   const [slot, setSlot] = useState(() => readerSlot(window.innerWidth));
   const [prefs, setPrefs] = useState(readReaderPrefs);
+  const { readerFont } = useTheme();
   const mode = preferredMode(prefs, slot);
   const zoom = prefs.zoom ?? AUTO_ZOOM;
   const [zoomOpen, setZoomOpen] = useState(false);
@@ -1013,6 +1015,7 @@ export function ReaderView({
                   marked={markedByPage.get(page.index)}
                   selected={pageSelected}
                   fontsVersion={fontsVersion}
+                  readerFont={readerFont}
                   side={side}
                   searchIds={searchIdsByPage.get(page.index)}
                   currentSearchId={pageCurrentSearch}
@@ -1065,6 +1068,7 @@ interface RowProps {
   marked: ReadonlySet<string> | undefined;
   selected: string | null;
   fontsVersion: number;
+  readerFont: ReaderFontMode;
   side: "left" | "right";
   searchIds: ReadonlySet<string> | undefined;
   currentSearchId: string | null;
@@ -1315,6 +1319,7 @@ const PageRow = memo(function PageRow({
   marked,
   selected,
   fontsVersion,
+  readerFont,
   side,
   searchIds,
   currentSearchId,
@@ -1333,7 +1338,9 @@ const PageRow = memo(function PageRow({
   term,
   onJump,
 }: RowProps) {
-  const size = { width: page.width * scale, height: page.height * scale };
+  const pageWidthPx = Math.max(1, Math.round(page.width * scale));
+  const pageHeightPx = Math.max(1, Math.round(page.height * scale));
+  const size = { width: pageWidthPx, height: pageHeightPx };
   const hoveredSegRef = useRef<string | null>(null);
   const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
   const mark = (segId: string) =>
@@ -1439,7 +1446,7 @@ const PageRow = memo(function PageRow({
     <div
       className={`page-row${mode === "both" ? "" : " single"}${side === "left" ? " side-left" : ""}${highlighted ? " page-located" : ""}`}
       data-page={page.index}
-      style={{ height: rowHeight, transform: `translateY(${top}px)` }}
+      style={{ height: Math.round(rowHeight), top: Math.round(top) }}
     >
       {mode !== "translated" && (
         <div
@@ -1551,7 +1558,7 @@ const PageRow = memo(function PageRow({
           {jumpTarget && <JumpMarker target={jumpTarget} scale={scale} pageWidth={page.width} />}
           <div
             className="overlay"
-            style={{ width: page.width * scale, height: page.height * scale }}
+            style={size}
             onClick={(e) => {
               if (e.target === e.currentTarget) onClearSelection?.();
             }}
@@ -1567,6 +1574,7 @@ const PageRow = memo(function PageRow({
                   className={mark(t.segment.id)}
                   scale={scale}
                   fontsVersion={fontsVersion}
+                  readerFont={readerFont}
                   onHover={onHover}
                   onSelect={onSelect}
                   onEdit={onEdit}
@@ -1629,6 +1637,7 @@ function OverlayBlock({
   className,
   scale,
   fontsVersion,
+  readerFont,
   onHover,
   onSelect,
   onEdit,
@@ -1642,6 +1651,7 @@ function OverlayBlock({
   className: string;
   scale: number;
   fontsVersion: number;
+  readerFont: ReaderFontMode;
   onHover: (id: string | null) => void;
   onSelect?: (id: string) => void;
   onEdit?: (id: string) => void;
@@ -1681,7 +1691,7 @@ function OverlayBlock({
     if (box.current && inner.current) {
       setOverflow(fitElement(box.current, inner.current, block.font_size * scale).overflow);
     }
-  }, [text, block.font_size, width, height, scale, fontsVersion]);
+  }, [text, block.font_size, width, height, scale, fontsVersion, readerFont]);
 
   return (
     <div

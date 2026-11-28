@@ -6,17 +6,19 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useAnchoredMenu } from "@/shared/feedback/useAnchoredMenu";
-import type { DarkPaperMode, LightPaperMode, ResolvedTheme } from "@/shared/theme/theme";
+import type { DarkPaperMode, LightPaperMode, ReaderFontMode, ResolvedTheme } from "@/shared/theme/theme";
 
 interface Props {
   theme: ResolvedTheme;
   lightPaper: LightPaperMode;
   darkPaper: DarkPaperMode;
   side: "left" | "right";
+  readerFont: ReaderFontMode;
   onThemeChange: (theme: ResolvedTheme) => void;
   onLightPaperChange: (mode: LightPaperMode) => void;
   onDarkPaperChange: (mode: DarkPaperMode) => void;
   onSideChange: (side: "left" | "right") => void;
+  onReaderFontChange: (mode: ReaderFontMode) => void;
   onOpenSettings?: () => void;
 }
 
@@ -31,10 +33,12 @@ export function DisplayMenu({
   lightPaper,
   darkPaper,
   side,
+  readerFont,
   onThemeChange,
   onLightPaperChange,
   onDarkPaperChange,
   onSideChange,
+  onReaderFontChange,
   onOpenSettings,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -112,7 +116,7 @@ export function DisplayMenu({
                     ))}
                   </div>
                 </div>
-                <p className="display-menu-hint">仅调整屏幕阅读观感，导出 PDF 保持原色</p>
+                <p className="display-menu-hint">仅调整屏幕阅读观感，导出 PDF 保持原色与宋体排版</p>
               </div>
             ) : (
               <div className="display-menu-section">
@@ -158,6 +162,27 @@ export function DisplayMenu({
                   onClick={() => onSideChange("left")}
                 >
                   译文在左
+                </button>
+              </div>
+            </div>
+            <div className="display-menu-row">
+              <span className="display-menu-label">译文字体</span>
+              <div className="segmented segmented-compact" role="group" aria-label="译文字体">
+                <button
+                  type="button"
+                  className={readerFont === "sans" ? "on" : undefined}
+                  aria-pressed={readerFont === "sans"}
+                  onClick={() => onReaderFontChange("sans")}
+                >
+                  清晰黑体
+                </button>
+                <button
+                  type="button"
+                  className={readerFont === "serif" ? "on" : undefined}
+                  aria-pressed={readerFont === "serif"}
+                  onClick={() => onReaderFontChange("serif")}
+                >
+                  印刷宋体
                 </button>
               </div>
             </div>

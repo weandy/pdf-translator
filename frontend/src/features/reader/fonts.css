@@ -61,9 +61,12 @@
   font-synthesis: none;
 }
 .tblock .zh {
-  font-family: "Pdftr Song", "Source Han Serif CN", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif;
+  font-family: "Pdftr Hei", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-weight: inherit;
   font-synthesis: none;
+}
+:root[data-reader-font="serif"] .tblock .zh {
+  font-family: "Pdftr Song", "Source Han Serif CN", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif;
 }
 .tblock.role-heading {
   font-weight: 700;

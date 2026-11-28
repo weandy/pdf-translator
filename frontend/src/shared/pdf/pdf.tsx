@@ -21,6 +21,7 @@ export const MAX_CACHED_PDFS = 8;
 export const MAX_CANVAS_PIXELS_DESKTOP = 6_000_000;
 export const MAX_CANVAS_PIXELS_MOBILE = 4_000_000;
 export const MAX_CANVAS_DIMENSION = 4096;
+export const MIN_CANVAS_DPR = 2;
 const MOBILE_BREAKPOINT_PX = 768;
 
 export function canvasRenderScale(
@@ -31,7 +32,7 @@ export function canvasRenderScale(
   limits?: { maxPixels?: number; maxDimension?: number },
 ): number {
   const safeScale = Number.isFinite(cssScale) && cssScale > 0 ? cssScale : 1;
-  const safeDpr = Math.min(Math.max(Number.isFinite(dpr) ? dpr : 1, 1), 2);
+  const safeDpr = Math.min(Math.max(Number.isFinite(dpr) ? dpr : 1, MIN_CANVAS_DPR), 2);
   const wanted = safeScale * safeDpr;
   if (!(pageWidth > 0 && pageHeight > 0)) return wanted;
   const maxPixels = limits?.maxPixels ?? MAX_CANVAS_PIXELS_DESKTOP;

@@ -41,7 +41,7 @@ export function JobPage() {
   const { id = "" } = useParams();
   const location = useLocation();
   const outlet = useOutletContext<JobOutletContext | null>();
-  const { resolved: theme, lightPaper, darkPaper, setPreference: setTheme, setLightPaper, setDarkPaper } = useTheme();
+  const { resolved: theme, lightPaper, darkPaper, readerFont, setPreference: setTheme, setLightPaper, setDarkPaper, setReaderFont } = useTheme();
   const confirm = useConfirm();
   const [request, setLocateRequest] = useState<{ key: string; target: LocatePage } | null>(null);
   const { job, error, refresh } = useJob(id);
@@ -447,10 +447,12 @@ export function JobPage() {
                 lightPaper={lightPaper}
                 darkPaper={darkPaper}
                 side={translationSide}
+                readerFont={readerFont}
                 onThemeChange={setTheme}
                 onLightPaperChange={setLightPaper}
                 onDarkPaperChange={setDarkPaper}
                 onSideChange={(nextSide) => savePrefs({ translationSide: nextSide })}
+                onReaderFontChange={setReaderFont}
                 onOpenSettings={outlet?.openSettings}
               />
               <DownloadMenu jobId={id} contentVersion={contentVersion} onLocatePage={showPage} />

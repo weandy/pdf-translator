@@ -59,7 +59,6 @@
   color: var(--ink);
   background: var(--desk);
   color-scheme: light;
-  -webkit-font-smoothing: antialiased;
 }
 
 :root[data-theme="dark"] {
@@ -1958,7 +1957,6 @@ a.spread-preview-link:focus-visible {
   display: flex;
   justify-content: center;
   gap: 1px;
-  will-change: transform;
 }
 .page-row.single {
   gap: 0;
@@ -4080,6 +4078,9 @@ a.spread-preview-link:focus-visible {
   line-height: 1.7;
 }
 .edit-preview .zh {
+  font-family: "Pdftr Hei", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", sans-serif;
+}
+:root[data-reader-font="serif"] .edit-preview .zh {
   font-family: "Pdftr Song", "Noto Serif CJK SC", "Source Han Serif SC", serif;
 }
 
