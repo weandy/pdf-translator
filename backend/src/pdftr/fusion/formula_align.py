@@ -475,6 +475,12 @@ def _formula_box(
     """左右覆盖全部字形，上下只避开与公式水平投影重叠的邻行字形。"""
     box = _box(part)
     normal = _box([c for c in part if c.bbox.height <= _NORMAL_GLYPH_HEIGHT * c.size] or part)
+    if any(c.c == "√" for c in part):
+        others = [c for c in part if c.c != "√"]
+        if others:
+            radical_top = min(c.bbox.y0 for c in others) - 0.25 * max(c.size for c in part)
+            if normal.y0 < radical_top < normal.y1:
+                normal = normal.model_copy(update={"y0": radical_top})
     top, bottom = normal.y0, normal.y1
     if first:
         top = max(top, _neighbor_limit(normal, box, part, centers, rows, first, above=True))
@@ -2329,6 +2335,19 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
             lines.append(_clamp_line_formulas(line, chars, block_centers, block_rows))
             continue
         line_chars = chars_in(chars, line.bbox, tol=1.0)
+        if chars and block_rows:
+            seen_ids = {id(c) for c in line_chars}
+            row = block_rows[_line_row(line, chars, block_centers)]
+            extras = [
+                c
+                for c in row
+                if id(c) not in seen_ids
+                and line.bbox.x0 - 1.0 <= c.bbox.center[0] <= line.bbox.x1 + 1.0
+                and c.bbox.y1 > line.bbox.y0
+                and c.bbox.y0 < line.bbox.y1
+            ]
+            if extras:
+                line_chars = sorted([*line_chars, *extras], key=lambda c: (c.line, c.bbox.x0))
         refined, total, found = refine_block(
             block.model_copy(update={"bbox": line.bbox, "content": content}),
             line_chars,

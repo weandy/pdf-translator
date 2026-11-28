@@ -508,13 +508,15 @@ async def extract_terms(
             if thinking == "xhigh"
             else [("off", _EXTRACT_FALLBACK_MAX_TOKENS, 30.0)]
         )
+        prev_thinking: Thinking = thinking
         for idx, (step_thinking, step_tokens, step_cap) in enumerate(steps):
             log.warning(
                 "术语抽取思考档（%s）耗尽输出预算且结果为空，降级为 %s（max_tokens=%d）重试",
-                thinking,
+                prev_thinking,
                 step_thinking,
                 step_tokens,
             )
+            prev_thinking = step_thinking
             step_opts = ChatOptions(max_tokens=step_tokens, thinking=step_thinking)
             step_budget = min(budget, step_cap) if budget is not None else None
             try:

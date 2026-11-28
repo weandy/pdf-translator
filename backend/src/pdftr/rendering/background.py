@@ -47,33 +47,52 @@ def paper_color(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[float, float, f
     return (r / 255, g / 255, b / 255)
 
 
-def _glyph_rows(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> Iterable[list[Rect]]:
+def _glyph_rows_with_text(
+    page: pymupdf.Page, clip: pymupdf.Rect | None = None
+) -> Iterable[list[tuple[Rect, str]]]:
     text = page.get_textpage(clip=clip, flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
     for block in text.extractRAWDICT()["blocks"]:
         for line in block.get("lines", []):
-            boxes = [Rect.of(ch["bbox"]) for span in line["spans"] for ch in span["chars"] if ch["c"].strip()]
-            if boxes:
+            items = [
+                (Rect.of(ch["bbox"]), ch["c"])
+                for span in line["spans"]
+                for ch in span["chars"]
+                if ch["c"].strip()
+            ]
+            if items:
                 if abs(line["dir"][1]) < 0.01:
-                    yield boxes
+                    yield items
                 else:
-                    yield from ([box] for box in boxes)
+                    yield from ([item] for item in items)
+
+
+def _glyph_rows(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> Iterable[list[Rect]]:
+    for row in _glyph_rows_with_text(page, clip):
+        yield [box for box, _ in row]
 
 
 def _safe_body_rects(page: pymupdf.Page, rects: list[Rect]) -> list[Rect]:
     # 从每个待擦框减掉外部字框的交集。上下左右分别切开，保留同一行其余位置的擦除面积。
-    pieces = [[r] for r in rects]
-    guards = []
-    for row in _glyph_rows(page):
-        # 紧邻行的下标中心有时也伸进了下一正文块，归属时同时核对原生行的位置。
-        row_y = median(box.center[1] for box in row)
-        for glyph in row:
+    all_rects = list(rects)
+    guards: list[Rect] = []
+    for row in _glyph_rows_with_text(page):
+        # 紧邻行的下标中心有时也伸进了下一正文块，归属时同时核对原生行的位置；√ 顶部高出块框时一并纳入去字区。
+        row_y = median(box.center[1] for box, _ in row)
+        for glyph, ch in row:
             x, y = glyph.center
-            if not any(r.y0 <= row_y <= r.y1 and r.contains_point(x, y) for r in rects):
-                guards.append(glyph)
+            if any(r.y0 <= row_y <= r.y1 and r.contains_point(x, y) for r in rects):
+                continue
+            if ch == "√" and any(
+                r.x0 - 1.0 <= x <= r.x1 + 1.0 and glyph.y1 > r.y0 + 1.0 and glyph.y0 < r.y1 for r in rects
+            ):
+                all_rects.append(glyph.shrink(-0.2))
+                continue
+            guards.append(glyph)
+    pieces = [[r] for r in all_rects]
     for glyph in guards:
         # 极窄的字形和零宽组合符也要避开，且浮点坐标写回 PDF 后仍要分离。
         guard = glyph.shrink(-0.01)
-        for i, r in enumerate(rects):
+        for i, r in enumerate(all_rects):
             if not r.intersection(guard):
                 continue
             kept = []
@@ -108,7 +127,20 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
         if b.type is BlockType.FIGURE_TEXT:
             labels[b.page].append(_label_band(b.bbox))
         else:
-            by_page[b.page].append(b.bbox.shrink(SHRINK))
+            shrunk = b.bbox.shrink(SHRINK)
+            by_page[b.page].append(shrunk)
+            for f in b.formulas:
+                if (
+                    f.located
+                    and f.bbox.area > 0
+                    and (
+                        f.bbox.x0 < shrunk.x0
+                        or f.bbox.y0 < shrunk.y0
+                        or f.bbox.x1 > shrunk.x1
+                        or f.bbox.y1 > shrunk.y1
+                    )
+                ):
+                    overflows[b.page].append(f.bbox)
             for span in b.spans:
                 if span.bbox.x1 > b.bbox.x1 and span.bbox.height > 0:
                     overflows[b.page].append(
@@ -243,13 +275,17 @@ def crop_formula(page: pymupdf.Page, bbox: Rect, zoom: float = 4.0) -> tuple[byt
     margin = max(16.0, bbox.height)
     search = pymupdf.Rect(clip.x0 - margin, clip.y0 - margin, clip.x1 + margin, clip.y1 + margin)
     for ch in chain.from_iterable(_glyph_rows(page, search)):
-        if ch.y0 >= bbox.y1 or ch.y1 <= bbox.y0:
-            continue
-        x, _ = ch.center
-        if x < bbox.x0:
-            clip.x0 = max(clip.x0, min(ch.x1, bbox.x0))
-        elif x > bbox.x1:
-            clip.x1 = min(clip.x1, max(ch.x0, bbox.x1))
+        x, y = ch.center
+        if ch.y0 < bbox.y1 and ch.y1 > bbox.y0:
+            if x < bbox.x0:
+                clip.x0 = max(clip.x0, min(ch.x1, bbox.x0))
+            elif x > bbox.x1:
+                clip.x1 = min(clip.x1, max(ch.x0, bbox.x1))
+        if ch.x0 < bbox.x1 and ch.x1 > bbox.x0:
+            if y < bbox.y0 and ch.y1 <= bbox.y0 + 0.5:
+                clip.y0 = max(clip.y0, min(ch.y1 + 0.2, bbox.y0))
+            elif y > bbox.y1 and ch.y0 >= bbox.y1 - 0.5:
+                clip.y1 = min(clip.y1, max(ch.y0 - 0.2, bbox.y1))
     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csRGB, alpha=True)
     pix = _trim_formula_edges(pix, zoom)
     return pix.tobytes("png"), pix.width / zoom, pix.height / zoom

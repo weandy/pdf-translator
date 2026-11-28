@@ -1126,3 +1126,75 @@ def test_recover_omitted_native_math_spans_and_negative_guards() -> None:
         ("text", "for input"),
     ]
 
+
+def test_clean_formula_lines_preserves_overhanging_sqrt_radical() -> None:
+    def roman(ch: str, w: float, pos_x: float) -> Char:
+        return Char(
+            c=ch,
+            bbox=Rect(x0=pos_x, y0=321.5, x1=pos_x + w, y1=330.4),
+            font="NimbusRomNo9L-Regu",
+            size=10.0,
+            line=0,
+        )
+
+    chars: list[Char] = []
+    x = 10.0
+    for ch in "divide by":
+        w = 2.5 if ch == " " else 4.5
+        chars.append(roman(ch, w, x))
+        x += w
+    chars.append(Char(c=" ", bbox=Rect(x0=x, y0=313.0, x1=x + 2.5, y1=330.2), font="CMSY10", size=10.0, line=0))
+    x += 2.5
+    sqrt_char = Char(c="√", bbox=Rect(x0=x, y0=313.0, x1=x + 8.3, y1=322.4), font="CMSY10", size=10.0, line=0)
+    chars.append(sqrt_char)
+    x += 8.3
+    d_char = Char(c="d", bbox=Rect(x0=x, y0=321.3, x1=x + 5.2, y1=330.2), font="CMMI10", size=10.0, line=0)
+    chars.append(d_char)
+    x += 5.2
+    k_char = Char(c="k", bbox=Rect(x0=x, y0=324.9, x1=x + 4.2, y1=331.1), font="CMMI7", size=7.0, line=0)
+    chars.append(k_char)
+    x += 4.5
+    chars.append(roman(",", 2.5, x))
+    x += 2.5
+    for ch in " and apply":
+        w = 2.5 if ch == " " else 4.5
+        chars.append(roman(ch, w, x))
+        x += w
+
+    line_box = Rect(x0=10.0, y0=319.0, x1=x, y1=331.0)
+    block = LayoutBlock(
+        order=0,
+        type=BlockType.TEXT,
+        bbox=line_box,
+        lines=[
+            LayoutLine(
+                bbox=line_box,
+                spans=[
+                    LayoutSpan(
+                        kind="text",
+                        content="divide by",
+                        bbox=Rect(x0=10.0, y0=320.0, x1=sqrt_char.bbox.x0, y1=331.0),
+                    ),
+                    LayoutSpan(
+                        kind="inline_formula",
+                        content=r"\sqrt { d _ { k } } ,",
+                        bbox=Rect(x0=sqrt_char.bbox.x0, y0=319.0, x1=k_char.bbox.x1 + 1.0, y1=331.0),
+                    ),
+                    LayoutSpan(
+                        kind="text",
+                        content=", and apply",
+                        bbox=Rect(x0=k_char.bbox.x1 + 1.0, y0=320.0, x1=x, y1=331.0),
+                    ),
+                ],
+            )
+        ],
+    )
+    cleaned = clean_formula_lines(block, chars)
+    formula_spans = [s for s in cleaned.lines[0].spans if s.kind == "inline_formula"]
+    assert len(formula_spans) == 1
+    f = formula_spans[0]
+    assert f.content == r"\sqrt { d _ { k } }"
+    assert f.located is True
+    assert f.bbox.x0 <= sqrt_char.bbox.x0 + 0.1
+    assert f.bbox.height <= 14.0
+

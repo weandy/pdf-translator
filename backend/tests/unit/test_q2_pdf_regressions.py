@@ -312,3 +312,72 @@ def test_export_normalizes_legacy_spacing_and_keeps_link_geometry(tmp_path):
         assert link["uri"] == uri
         (anchor,) = page.search_for("[1]")
         assert link["from"].intersects(anchor)
+
+
+def test_make_background_erases_overhanging_radical_without_touching_neighbor(tmp_path):
+    original = tmp_path / "radical.pdf"
+    background = tmp_path / "bg.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=400)
+        page.insert_text((100, 108), "neighbor line", fontsize=10)
+        page.insert_text((100, 130), "divide by ", fontsize=10)
+        tw = pymupdf.TextWriter(page.rect)
+        tw.append((145, 129), "√", font=pymupdf.Font("cjk"), fontsize=16)
+        tw.write_text(page)
+        page.insert_text((160, 130), "dk", fontsize=10)
+        pdf.save(original)
+    raw = extract(original)
+    sqrt_char = next(c for c in raw[0].chars if c.c == "√")
+    dk_x1 = max(c.bbox.x1 for c in raw[0].chars if c.bbox.y1 > 125)
+    # 故意把块顶设在 √ 中心点下方，模拟块框紧贴正文行而 √ 上浮的情况。
+    box = Rect.of([98, sqrt_char.bbox.center[1] + 1.5, dk_x1 + 2, 134])
+    layout = LayoutResult(
+        parser="synthetic",
+        pages=[
+            LayoutPage(
+                index=0,
+                width=400,
+                height=400,
+                blocks=[
+                    LayoutBlock(
+                        type=TEXT,
+                        order=0,
+                        bbox=box,
+                        lines=[
+                            LayoutLine(
+                                bbox=box,
+                                spans=[LayoutSpan(kind="text", content="divide by √dk", bbox=box)],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    doc, _ = fuse("rad", layout, raw, used_cloud=False)
+    make_background(original, [b for b in doc.blocks() if not b.orphan], background)
+    with pymupdf.open(background) as pdf:
+        text = pdf[0].get_text()
+        assert "neighbor line" in text
+        assert "√" not in text and "divide" not in text
+
+
+def test_crop_formula_clamps_vertical_neighbor_descender() -> None:
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=120, height=80)
+        # 上行红色字母放在公式上缘上方 0.1pt（距 clip.y0=-0.25pt 会落入原始 clip 内），验证垂直钳制隔断红字像素。
+        page.insert_text((20, 22), "yyyyy", fontsize=10, color=(1, 0, 0))
+        page.insert_text((20, 34), "d=64", fontsize=10)
+        top_box = next(
+            Rect.of(ch["bbox"])
+            for b in page.get_textpage().extractRAWDICT()["blocks"]
+            for line in b.get("lines", [])
+            for s in line["spans"]
+            for ch in s["chars"]
+            if ch["c"] == "y"
+        )
+        formula_box = Rect.of([19, top_box.y1 + 0.1, 45, 36])
+        result = crop_formula(page, formula_box)
+    assert result is not None
+    pix = pymupdf.Pixmap(result[0])
+    assert not any(pix.samples[::4])

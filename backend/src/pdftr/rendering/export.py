@@ -339,8 +339,27 @@ def _formula_images(original: pymupdf.Document, seg: Segment) -> dict[str, tuple
     return out
 
 
+def _page_horizontal_rules(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    rules: list[pymupdf.Rect] = []
+    for d in page.get_drawings():
+        r = d.get("rect")
+        if not isinstance(r, pymupdf.Rect):
+            continue
+        color, fill = d.get("color"), d.get("fill")
+        visible = color is not None or (fill is not None and fill != (1.0, 1.0, 1.0))
+        if visible and r.width >= 40.0 and r.height <= 6.0:
+            rules.append(r)
+    return rules
+
+
 def _safe_bottom(
-    page: pymupdf.Page, box: pymupdf.Rect, right: float, block: Block, neighbors: Sequence[Block]
+    page: pymupdf.Page,
+    box: pymupdf.Rect,
+    right: float,
+    block: Block,
+    neighbors: Sequence[Block],
+    *,
+    rules: Sequence[pymupdf.Rect] | None = None,
 ) -> float:
     bottom = max(box.y1, page.rect.y1 - BOTTOM_MARGIN)
     for other in neighbors:
@@ -349,6 +368,10 @@ def _safe_bottom(
         r = _box(other) if other.translatable else other.bbox
         if r.x0 < right and r.x1 > box.x0 and r.y1 > box.y1:
             bottom = min(bottom, max(box.y1, r.y0))
+    page_rules = _page_horizontal_rules(page) if rules is None else rules
+    for rr in page_rules:
+        if rr.width >= max(40.0, 0.5 * (right - box.x0)) and rr.x0 < right and rr.x1 > box.x0 and rr.y0 > box.y1:
+            bottom = min(bottom, max(box.y1, rr.y0 - 2.0))
     return bottom
 
 
@@ -432,6 +455,7 @@ def _place(
     *,
     neighbors: Sequence[Block] = (),
     placed_images: dict[str, list[pymupdf.Rect]] | None = None,
+    rules: Sequence[pymupdf.Rect] | None = None,
 ) -> bool:
     """先收紧行距再缩小字号。返回译文是否有行未写入 PDF。"""
     box = _expand_title_box(block, _box(block) & page.rect, page.rect.width, neighbors)
@@ -466,7 +490,7 @@ def _place(
              for i, line in enumerate(lines)),
             default=box.x1,
         )  # fmt: skip
-        return _safe_bottom(page, box, max(box.x1, right), block, neighbors) - box.y0
+        return _safe_bottom(page, box, max(box.x1, right), block, neighbors, rules=rules) - box.y0
 
     def fits(lines: list[Line], bases: list[float], height: float, scale: float, *, borrow: bool = False) -> bool:
         if height > box_limit and not borrow:
@@ -608,6 +632,7 @@ def _typeset_all(
     ts = Typesetter(FontSet.load(font_dir))
     blocks = {b.id: b for b in doc.blocks()}
     by_page = {page.index: page.blocks for page in doc.pages}
+    page_rules: dict[int, list[pymupdf.Rect]] = {}
     for seg in segments:
         images = _formula_images(src, seg)
         groups = _merge_render_parts(seg, blocks, by_page)
@@ -633,9 +658,13 @@ def _typeset_all(
                 for bid in group.member_ids:
                     placed[bid] = runs
                     placed_images[bid] = drawn_images
+            rules = page_rules.get(block.page)
+            if rules is None:
+                rules = _page_horizontal_rules(out[block.page])
+                page_rules[block.page] = rules
             overflow = _place(
                 ts, out[block.page], block, tokens, indent, images, runs, bool(seg.target),
-                neighbors=neighbors, placed_images=drawn_images,
+                neighbors=neighbors, placed_images=drawn_images, rules=rules,
             )  # fmt: skip
             if overflow:
                 overflow_pages.add(block.page + 1)

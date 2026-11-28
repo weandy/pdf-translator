@@ -319,3 +319,23 @@ def test_drop_fake_scripts_preserves_technical_subscripts():
         == "X这是一个没有空格但显然应当作为普通文字展示的长中文句子。"
     )
     assert drop_fake_scripts("X<sup>n + 1</sup>") == "X<sup>n + 1</sup>"
+
+
+def test_centered_title_stops_above_horizontal_rule_without_crossing():
+    title = _block("title", BlockType.TITLE, [209, 97, 400, 116])
+    title = title.model_copy(update={"style": BlockStyle(font_size=17.22, bold=True)})
+    tokens = TS.tokenize("注意力就是你所需要的一切", "heading", 17.22, lambda _: None)
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=612, height=792)
+        rule_y = 129.15
+        page.draw_line(pymupdf.Point(108, rule_y), pymupdf.Point(504, rule_y), color=(0, 0, 0), width=0.5)
+        assert not _place(TS, page, title, tokens, False, {}, neighbors=[title])
+        spans = [
+            s
+            for b in page.get_textpage().extractDICT()["blocks"]
+            for line in b["lines"]
+            for s in line["spans"]
+        ]
+    assert spans
+    assert len({round(s["origin"][1], 1) for s in spans}) == 1
+    assert max(s["bbox"][3] for s in spans) < rule_y
