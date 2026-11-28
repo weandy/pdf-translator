@@ -1,19 +1,22 @@
 /**
  * 目录侧栏（以原文为准）：每项显示原文标题，下面小字是译文；点一项跳到对应位置。
  */
+import { useEffect, useRef } from "react";
+
 import type { OutlineData } from "@/shared/api/client";
 
 interface Props {
   items: OutlineData[];
-  current: number; // 当前页（0 起），用来标出读到哪一节
-  picked: number | null; // 刚点过、且仍在当前页的一项
+  activeIndex: number; // 当前高亮的目录下标，-1 表示无高亮
   onGo: (item: OutlineData) => void;
   onClose: () => void;
 }
 
-export function OutlinePanel({ items, current, picked, onGo, onClose }: Props) {
-  // 当前所在的一节：刚点过的那项；否则页码不超过当前页的最后一项
-  const active = picked ?? items.reduce((at, it, i) => (it.page <= current ? i : at), -1);
+export function OutlinePanel({ items, activeIndex, onGo, onClose }: Props) {
+  const activeBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    activeBtnRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex]);
   return (
     <nav className="outline" aria-label="目录">
       <div className="outline-head">
@@ -27,9 +30,10 @@ export function OutlinePanel({ items, current, picked, onGo, onClose }: Props) {
         {items.map((it, i) => (
           <li key={i} style={{ paddingLeft: `${(Math.min(it.level, 4) - 1) * 14}px` }}>
             <button
+              ref={i === activeIndex ? activeBtnRef : undefined}
               type="button"
-              className={`outline-item${i === active ? " on" : ""}`}
-              aria-current={i === active ? "location" : undefined}
+              className={`outline-item${i === activeIndex ? " on" : ""}`}
+              aria-current={i === activeIndex ? "location" : undefined}
               onClick={() => onGo(it)}
             >
               <span className="outline-title">{it.title}</span>

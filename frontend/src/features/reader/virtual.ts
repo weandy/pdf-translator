@@ -182,3 +182,27 @@ export function hitBlockAt(blocks: readonly BlockData[], xPt: number, yPt: numbe
   }
   return best;
 }
+
+/** 按当前滚动锚点精确计算对应目录项下标（同页多个标题按竖直位置判定，不误亮页末项）。 */
+export function activeOutlineIndex(
+  items: readonly { page: number; top: number }[],
+  layout: PageLayout,
+  layoutScrollTop: number,
+  scale: number,
+  anchorOffset = CURRENT_PAGE_ANCHOR_PX,
+): number {
+  if (items.length === 0 || layout.items.length === 0 || !Number.isFinite(scale) || scale <= 0) return -1;
+  const targetY = Math.max(0, layoutScrollTop) + anchorOffset + 12;
+  let active = -1;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it) continue;
+    const metric = layout.byPageIndex.get(it.page);
+    if (!metric) continue;
+    const y = metric.top + it.top * scale;
+    if (y <= targetY) active = i;
+  }
+  if (active >= 0) return active;
+  const page = currentPageAt(layout, layoutScrollTop, anchorOffset);
+  return items[0]?.page === page ? 0 : -1;
+}

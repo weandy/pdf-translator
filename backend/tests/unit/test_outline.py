@@ -85,3 +85,26 @@ def test_outline_uses_roman_chapters_to_infer_lettered_sections(tmp_path: Path):
         levels={"A. Details": 3},
     )  # fmt: skip
     assert [item.level for item in build_outline(_pdf(tmp_path), doc, segs)] == [1, 1, 2, 2, 2, 1, 2, 2, 3]
+
+
+def test_numbered_headings_override_flat_parser_levels(tmp_path: Path):
+    flat_titles = [
+        (0, "Paper Title"),
+        (0, "Abstract"),
+        (0, "1 Introduction"),
+        (1, "3 Model Architecture"),
+        (1, "3.1 Encoder"),
+        (2, "3.2.1 Scaled"),
+        (2, "References"),
+    ]
+    levels = {title: (1 if title == "Paper Title" else 2) for _, title in flat_titles}
+    doc, segs = _doc(flat_titles, levels=levels)
+    items = build_outline(_pdf(tmp_path), doc, segs)
+    assert [(i.title, i.level) for i in items] == [
+        ("Abstract", 1),
+        ("1 Introduction", 1),
+        ("3 Model Architecture", 1),
+        ("3.1 Encoder", 2),
+        ("3.2.1 Scaled", 3),
+        ("References", 1),
+    ]

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  activeOutlineIndex,
   buildPageLayout,
   captureScrollAnchor,
   currentPageAt,
@@ -112,5 +113,26 @@ describe("阅读器虚拟化几何计算", () => {
     expect(hitBlockAt([degenerate, outer, inner], 60, 60)?.id).toBe("inner");
     expect(hitBlockAt([outer, inner], 20, 20)?.id).toBe("outer");
     expect(hitBlockAt([outer, inner], 300, 300)).toBeNull();
+  });
+
+  it("按滚动位置精确高亮目录项，同一页多节不误亮页末项", () => {
+    const pages = [makePage(0, 800), makePage(1, 800)];
+    const layout = buildPageLayout(pages, 1, 28); // p0: 0..800, p1: 828..1628
+    const items = [
+      { page: 0, top: 335 }, // Abstract
+      { page: 0, top: 519 }, // 1 Introduction
+      { page: 1, top: 274 }, // 2 Background
+      { page: 1, top: 549 }, // 3 Model Architecture
+    ];
+    expect(activeOutlineIndex([], layout, 0, 1)).toBe(-1);
+    // 第 1 页顶部尚未滑到 Abstract，应兜底亮首项 Abstract，而非错亮 1 Introduction
+    expect(activeOutlineIndex(items, layout, 0, 1)).toBe(0);
+    // 滑入 1 Introduction 之后
+    expect(activeOutlineIndex(items, layout, 460, 1)).toBe(1);
+    // 跳转到第 2 页 2 Background（pageJumpTop inset=56 -> 828 + 274 - 56 = 1046）
+    const jumped = pageJumpTop(layout, 1, 274, 1, 56, 0)!;
+    expect(activeOutlineIndex(items, layout, jumped, 1)).toBe(2);
+    // 继续下滚到 3 Model Architecture 附近
+    expect(activeOutlineIndex(items, layout, 828 + 490, 1)).toBe(3);
   });
 });

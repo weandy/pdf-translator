@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { ReaderView } from "@/features/reader/ReaderView";
 import type { DocumentData } from "@/shared/api/client";
+import { removeChecked } from "@/shared/storage/local";
 
 const pdfMock = vi.hoisted(() => ({
   originalDoc: null as unknown,
@@ -681,5 +682,127 @@ describe("阅读位置恢复、手动段落定位与虚拟化搜索", () => {
     expect(actions[1]!.dataset.align).toBe("left");
     expect(actions[2]!.dataset.placement).toBe("inside");
     expect(actions[2]!.dataset.align).toBe("right");
+  });
+
+  it("目录按层级缩进，点击使用关联标题块精确落位并在后续滚动后解锁切回追踪", async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    const base = makeDoc(2);
+    base.pages[0]!.blocks = [
+      {
+        id: "t0",
+        page: 0,
+        type: "title",
+        bbox: { x0: 50, y0: 335, x1: 200, y1: 350 },
+        font_size: 12,
+        color: 0,
+        bold: true,
+        italic: false,
+        serif: true,
+        translatable: true,
+        list_item: false,
+      },
+      {
+        id: "t1",
+        page: 0,
+        type: "title",
+        bbox: { x0: 50, y0: 520, x1: 260, y1: 535 },
+        font_size: 12,
+        color: 0,
+        bold: true,
+        italic: false,
+        serif: true,
+        translatable: true,
+        list_item: false,
+      },
+    ];
+    base.pages[1]!.blocks = [
+      {
+        id: "t2",
+        page: 1,
+        type: "title",
+        bbox: { x0: 50, y0: 260, x1: 260, y1: 274 },
+        font_size: 10,
+        color: 0,
+        bold: true,
+        italic: false,
+        serif: true,
+        translatable: true,
+        list_item: false,
+      },
+    ];
+    base.segments = [
+      {
+        id: "s0",
+        block_ids: ["t0"],
+        parts: [{ block_id: "t0", chars: 8 }],
+        source: "Abstract",
+        target: "摘要",
+        status: "done",
+        quality: "default",
+        formulas: {},
+        translation_attempts: 0,
+        failure_reason: "",
+      },
+      {
+        id: "s1",
+        block_ids: ["t1"],
+        parts: [{ block_id: "t1", chars: 14 }],
+        source: "1 Introduction",
+        target: "1 引言",
+        status: "done",
+        quality: "default",
+        formulas: {},
+        translation_attempts: 0,
+        failure_reason: "",
+      },
+      {
+        id: "s2",
+        block_ids: ["t2"],
+        parts: [{ block_id: "t2", chars: 16 }],
+        source: "3.2.1 Scaled Dot",
+        target: "3.2.1 缩放点积",
+        status: "done",
+        quality: "default",
+        formulas: {},
+        translation_attempts: 0,
+        failure_reason: "",
+      },
+    ];
+    base.outline = [
+      { title: "Abstract", translated: "摘要", level: 1, page: 0, top: 335, segment_id: "s0" },
+      { title: "1 Introduction", translated: "1 引言", level: 1, page: 0, top: 530, segment_id: "s1" },
+      { title: "3.2.1 Scaled Dot", translated: "3.2.1 缩放点积", level: 3, page: 1, top: 260, segment_id: "s2" },
+    ];
+
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      return this.classList.contains("page") ? new DOMRect(0, 0, 600, 800) : new DOMRect();
+    });
+    removeChecked("pdftr.readerPrefs.v1");
+    localStorage.setItem("pdftr.pos.v1", "{}");
+    await render(null, base, "outline-sync-doc");
+    await act(async () => vi.advanceTimersByTimeAsync(40));
+
+    const items = Array.from(container.querySelectorAll<HTMLLIElement>(".outline li"));
+    const btns = Array.from(container.querySelectorAll<HTMLButtonElement>(".outline .outline-item"));
+    expect(items.map((li) => li.style.paddingLeft)).toEqual(["0px", "0px", "28px"]);
+    // 第 1 页顶部应亮 Abstract（而非同页末尾 1 Introduction）
+    expect(btns[0]!.classList.contains("on")).toBe(true);
+    expect(btns[1]!.classList.contains("on")).toBe(false);
+
+    // 点击 1 Introduction：虽然 outline.top=530，但关联标题块 bbox.y0=520，落位以 520 扣除 inset=56 为准
+    await act(async () => btns[1]!.click());
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: expect.closeTo(520 - 56, 0), behavior: "smooth" });
+    expect(btns[1]!.classList.contains("on")).toBe(true);
+
+    // 锁定时间后向下滚动到第 2 页子标题，picked 解锁并自动切换到第 3 项高亮
+    const scroller = container.querySelector<HTMLDivElement>(".pages")!;
+    await act(async () => vi.advanceTimersByTimeAsync(1100));
+    scroller.scrollTop = 1050;
+    await act(async () => {
+      scroller.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(32);
+    });
+    expect(btns[2]!.classList.contains("on")).toBe(true);
+    expect(btns[1]!.classList.contains("on")).toBe(false);
   });
 });

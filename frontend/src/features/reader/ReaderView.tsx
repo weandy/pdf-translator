@@ -36,6 +36,7 @@ import { AUTO_ZOOM, computeScale, MAX_MANUAL_ZOOM, MIN_MANUAL_ZOOM, NARROW, pref
 import { OutlinePanel } from "./OutlinePanel";
 import { buildSearchIndex, querySearchIndex, type SearchHit } from "./search";
 import {
+  activeOutlineIndex,
   buildPageLayout,
   captureScrollAnchor,
   CURRENT_PAGE_ANCHOR_PX,
@@ -177,6 +178,16 @@ export function ReaderView({
   const located = useRef<string | null>(null);
   const [jumpTarget, setJumpTarget] = useState<JumpTarget | null>(null);
   const [showOutline, setShowOutline] = useState(() => window.innerWidth >= 1280 && doc.outline.length > 0);
+  const [scrollOutline, setScrollOutline] = useState(-1);
+  const [picked, setPicked] = useState<number | null>(null);
+  const [prevOutline, setPrevOutline] = useState(doc.outline);
+  if (doc.outline !== prevOutline) {
+    setPrevOutline(doc.outline);
+    setPicked(null);
+  }
+  const outlineRef = useRef(doc.outline);
+  const pickedScrollRef = useRef<number | null>(null);
+  const pickedLockUntilRef = useRef(0);
   const [prevRightPanelOpen, setPrevRightPanelOpen] = useState(rightPanelOpen);
   if (rightPanelOpen !== prevRightPanelOpen) {
     setPrevRightPanelOpen(rightPanelOpen);
@@ -296,7 +307,24 @@ export function ReaderView({
     scaleRef.current = scale;
     fitWidthScaleRef.current = fitWidthScale;
     viewportHeightRef.current = viewportHeight;
-  }, [visibleStart, visibleEnd, layout, scale, fitWidthScale, viewportHeight]);
+    outlineRef.current = doc.outline;
+  }, [visibleStart, visibleEnd, layout, scale, fitWidthScale, viewportHeight, doc.outline]);
+
+  useEffect(() => {
+    pickedScrollRef.current = null;
+    const id = requestAnimationFrame(() => {
+      setScrollOutline(
+        activeOutlineIndex(
+          outlineRef.current,
+          layoutRef.current,
+          layoutScrollRef.current,
+          scaleRef.current,
+          CURRENT_PAGE_ANCHOR_PX,
+        ),
+      );
+    });
+    return () => cancelAnimationFrame(id);
+  }, [doc.outline]);
 
   // 缩放或切换显示方式导致 scale 变化时，在绘制前把真实 scrollTop 同步回锚点对应的文档位置
   useLayoutEffect(() => {
@@ -318,6 +346,15 @@ export function ReaderView({
       const synced = captureScrollAnchor(layoutRef.current, layoutScrollRef.current, scaleRef.current);
       if (synced) setWindowAnchor(synced);
       setCurrent(currentPageAt(layoutRef.current, layoutScrollRef.current, CURRENT_PAGE_ANCHOR_PX));
+      setScrollOutline(
+        activeOutlineIndex(
+          outlineRef.current,
+          layoutRef.current,
+          layoutScrollRef.current,
+          scaleRef.current,
+          CURRENT_PAGE_ANCHOR_PX,
+        ),
+      );
     });
   }, [layout, scale]);
 
@@ -428,18 +465,25 @@ export function ReaderView({
     });
   }, []);
 
+  const actualPageScale = useCallback(
+    (el: HTMLElement | null, page: number): number | undefined => {
+      if (!el) return undefined;
+      const pageWidth = doc.pages.find((p) => p.index === page)?.width;
+      const shownWidth = el
+        .querySelector<HTMLElement>(`.page-row[data-page="${page}"] .page`)
+        ?.getBoundingClientRect().width;
+      return pageWidth && shownWidth ? shownWidth / pageWidth : undefined;
+    },
+    [doc.pages],
+  );
+
   // 跳到某页的某个位置（top 为离页顶的 PDF 点），不依赖目标页已挂载
   const goTo = useCallback(
     (page: number, top = 0, smooth = true, inset = 56) => {
       const el = scroller.current;
       if (!el) return;
       const paddingTop = scrollerPaddingTop(el);
-      const pageWidth = doc.pages.find((p) => p.index === page)?.width;
-      const shownWidth = el
-        .querySelector<HTMLElement>(`.page-row[data-page="${page}"] .page`)
-        ?.getBoundingClientRect().width;
-      // 滚动条、侧栏会改变实际页宽；布局已更新但 ResizeObserver 中的比例可能还未同步。
-      const actualScale = pageWidth && shownWidth ? shownWidth / pageWidth : undefined;
+      const actualScale = actualPageScale(el, page);
       const targetScrollTop = pageJumpTop(layout, page, top, scale, inset, paddingTop, actualScale);
       if (targetScrollTop === null) return;
       const currentScrollTop = paddingTop + layoutScrollRef.current;
@@ -463,6 +507,9 @@ export function ReaderView({
         }
         setPinnedPage(null);
         setCurrent(page);
+        setScrollOutline(
+          activeOutlineIndex(doc.outline, layout, targetLayoutScroll, scale, CURRENT_PAGE_ANCHOR_PX),
+        );
       }
       pendingSavePageRef.current = page;
       clearTimeout(saveTimer.current);
@@ -471,7 +518,7 @@ export function ReaderView({
         pendingSavePageRef.current = null;
       }, 500);
     },
-    [layout, scale, doc.pages, jobId],
+    [layout, scale, actualPageScale, doc.outline, jobId],
   );
 
   const locateIndex = (locatePage?.page ?? 0) - 1;
@@ -555,6 +602,15 @@ export function ReaderView({
       }
       const page = currentPageAt(layout, layoutScroll, CURRENT_PAGE_ANCHOR_PX);
       setCurrent(page);
+      setScrollOutline(
+        activeOutlineIndex(outlineRef.current, layout, layoutScroll, scaleRef.current, CURRENT_PAGE_ANCHOR_PX),
+      );
+      if (picked !== null && Date.now() > pickedLockUntilRef.current) {
+        if (pickedScrollRef.current === null || Math.abs(el.scrollTop - pickedScrollRef.current) > 24) {
+          pickedScrollRef.current = null;
+          setPicked(null);
+        }
+      }
       setHovered((prev) => (prev === null ? prev : null));
       if (pinnedPage !== null) {
         const pinnedMetric = layout.byPageIndex.get(pinnedPage);
@@ -636,12 +692,20 @@ export function ReaderView({
     };
   }, [spot, texts, blockById]);
 
-  const [picked, setPicked] = useState<number | null>(null); // 刚在目录里点的一项（同一页有好几节时高亮它）
   const goOutline = (item: OutlineData) => {
-    setPicked(doc.outline.indexOf(item));
+    const idx = doc.outline.indexOf(item);
     const seg = item.segment_id ? doc.segments.find((s) => s.id === item.segment_id) : undefined;
     const block = seg ? blockById.get(seg.block_ids[0] ?? "") : undefined;
-    jump(item.page, item.top, block?.bbox);
+    const targetTop = block && block.page === item.page ? block.bbox.y0 : item.top;
+    const el = scroller.current;
+    const paddingTop = scrollerPaddingTop(el);
+    const actualScale = actualPageScale(el, item.page);
+    const rawTarget = pageJumpTop(layout, item.page, targetTop, scale, 56, paddingTop, actualScale);
+    const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+    pickedScrollRef.current = rawTarget === null ? null : maxScroll > 0 ? Math.min(rawTarget, maxScroll) : rawTarget;
+    pickedLockUntilRef.current = Date.now() + 950;
+    setPicked(idx);
+    jump(item.page, targetTop, block?.bbox);
     clearTimeout(flashTimer.current);
     setFlash(item.segment_id ?? null);
     flashTimer.current = setTimeout(() => setFlash(null), 2400);
@@ -894,8 +958,7 @@ export function ReaderView({
         {showOutline && (
           <OutlinePanel
             items={doc.outline}
-            current={current}
-            picked={picked !== null && doc.outline[picked]?.page === current ? picked : null}
+            activeIndex={picked ?? scrollOutline}
             onGo={goOutline}
             onClose={() => setShowOutline(false)}
           />

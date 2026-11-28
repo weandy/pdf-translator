@@ -761,6 +761,11 @@ class DocumentView(BaseModel):
 
 
 _LETTERS = re.compile(r"[^0-9a-z]+")
+_TOP_UNNUMBERED_HEADING = re.compile(
+    r"^(?:abstract|references|bibliography|acknowledg(?:e)?ments?|appendix|conclusions?|summary|introduction|"
+    r"摘要|引言|结论|参考文献|致谢)[:：]?$",
+    re.I,
+)
 
 
 def _norm(text: str) -> str:
@@ -801,6 +806,12 @@ def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[Out
                 item.translated, item.segment_id = translated(match[1]), match[1].id if match[1] else None
         return items
     out = []
+    block_levels = {b.level for b, _, _ in heads if b.level is not None}
+    has_numbered = any(
+        NUMBERED_HEADING.match(t_plain) or ROMAN_HEADING.match(t_plain)
+        for _, _, text in heads
+        if (t_plain := RICH_TAG.sub("", text).lstrip())
+    )
     roman_chapter = False
     previous_letter = ""
     for block, seg, text in heads:
@@ -808,19 +819,28 @@ def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[Out
         numbered = NUMBERED_HEADING.match(plain)
         letter = LETTER_HEADING.match(plain)
         sequential_letter = bool(previous_letter and letter and ord(plain[0]) == ord(previous_letter) + 1)
-        if ROMAN_HEADING.match(plain) and not (roman_chapter and letter and (sequential_letter or block.level == 2)):
+        is_roman_chapter = bool(
+            ROMAN_HEADING.match(plain) and not (roman_chapter and letter and (sequential_letter or block.level == 2))
+        )
+        if is_roman_chapter:
             roman_chapter = True
             previous_letter = ""
-            inferred = 1
+            level = 1
         elif roman_chapter and letter:
             previous_letter = plain[0]
-            inferred = 2
-        else:
-            inferred = 1 + numbered[2].count(".") if numbered else 1
-            if inferred == 1:
+            level = block.level if block.level is not None and block.level > 2 else 2
+        elif numbered:
+            level = 1 + numbered[2].count(".")
+            if level == 1:
                 roman_chapter = False
                 previous_letter = ""
-        level = block.level if block.level is not None else inferred
+        else:
+            roman_chapter = False
+            previous_letter = ""
+            if has_numbered and (len(block_levels) <= 1 or _TOP_UNNUMBERED_HEADING.fullmatch(plain.strip())):
+                level = 1
+            else:
+                level = block.level if block.level is not None else 1
         out.append(OutlineItem(title=text, level=max(1, min(int(level), 4)), page=block.page, top=block.bbox.y0,
                                translated=translated(seg), segment_id=seg.id if seg else None))  # fmt: skip
     return out
