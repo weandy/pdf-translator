@@ -21,6 +21,7 @@ TOL = 3.0  # 行中心点落在块框外扩 3pt 内即视为属于该块
 _BUCKET_HEIGHT = 20.0
 _CHAR_LOW_MATCH = 0.3
 _CHAR_HIGH_MATCH = 0.7
+_DEDUPE_TYPES = (BlockType.TEXT, BlockType.FOOTNOTE)
 
 
 @dataclass
@@ -173,6 +174,49 @@ class _PageLines:
         return False
 
 
+def _dedupe_line_spans(line: LayoutLine, page_buckets: dict[int, list[Char]]) -> LayoutLine:
+    if len(line.spans) < 2:
+        return line
+    text_indices = [idx for idx, span in enumerate(line.spans) if span.kind == "text"]
+    if len(text_indices) < 2:
+        return line
+    drop: set[int] = set()
+    for a in text_indices:
+        if a in drop:
+            continue
+        sa = line.spans[a]
+        if sa.bbox.width <= 0 or sa.bbox.area <= 0:
+            continue
+        key_a = _text_key(sa.content)
+        if not key_a:
+            continue
+        glyphs_a: set[int] | None = None
+        for b in text_indices:
+            if b == a or b in drop:
+                continue
+            sb = line.spans[b]
+            if sb.bbox.width <= 0 or sb.bbox.area <= 0 or sb.bbox.width >= 0.80 * sa.bbox.width:
+                continue
+            inter = sa.bbox.intersection(sb.bbox)
+            if inter is None or inter.area < 0.85 * sb.bbox.area:
+                continue
+            key_b = _text_key(sb.content)
+            if not key_b:
+                continue
+            redundant = key_b in key_a
+            if not redundant and page_buckets:
+                if glyphs_a is None:
+                    glyphs_a = {id(ch) for ch in _box_chars(sa.bbox, page_buckets)}
+                glyphs_b = {id(ch) for ch in _box_chars(sb.bbox, page_buckets)}
+                if glyphs_a and glyphs_b and len(glyphs_b & glyphs_a) >= 0.80 * len(glyphs_b):
+                    redundant = True
+            if redundant:
+                drop.add(b)
+    if not drop:
+        return line
+    return line.model_copy(update={"spans": [s for idx, s in enumerate(line.spans) if idx not in drop]})
+
+
 def _dedupe_relocated_pages(
     pages: Sequence[LayoutPage],
     links: dict[tuple[int, int], tuple[int, int]],
@@ -182,37 +226,54 @@ def _dedupe_relocated_pages(
     removed: set[tuple[int, int]] = set()
     deduped = 0
     for page in pages:
-        owners = _PageLines(char_index.get(page.index, {}))
-        candidates: list[tuple[LayoutBlock, list[tuple[LayoutLine, _Region]]]] = []
-        for block in page.blocks:
-            if block.type is not BlockType.TEXT or block.discarded or block.placeholder:
-                continue
-            rows = [
-                (line, (line.bbox, _line_text_key(line)))
-                for line in block.lines
-                if any(s.content.strip() for s in line.spans)
-            ]
-            if rows:
-                candidates.append((block, rows))
-        candidates.sort(
-            key=lambda pair, pi=page.index: (
-                (pi, pair[0].order) not in linked,
-                -len(pair[1]),
-                -sum(len(key) for _, (_, key) in pair[1]),
-                pair[0].order,
+        page_buckets = char_index.get(page.index, {})
+        for block_type in _DEDUPE_TYPES:
+            owners = _PageLines(page_buckets)
+            candidates: list[tuple[LayoutBlock, list[tuple[LayoutLine, _Region]]]] = []
+            empty_blocks: list[LayoutBlock] = []
+            for block in page.blocks:
+                if block.type is not block_type or block.discarded or block.placeholder:
+                    continue
+                if not block.lines:
+                    empty_blocks.append(block)
+                    continue
+                rows = [
+                    (line, (line.bbox, _line_text_key(line)))
+                    for line in block.lines
+                    if any(s.content.strip() for s in line.spans)
+                ]
+                if rows:
+                    candidates.append((block, rows))
+            candidates.sort(
+                key=lambda pair, pi=page.index: (
+                    (pi, pair[0].order) not in linked,
+                    -len(pair[1]),
+                    -sum(len(key) for _, (_, key) in pair[1]),
+                    pair[0].order,
+                )
             )
-        )
-        for block, rows in candidates:
-            kept = [(line, region) for line, region in rows if not owners.contains(region)]
-            deduped += len(rows) - len(kept)
-            if not kept:
-                removed.add((page.index, block.order))
-                continue
-            if len(kept) < len(rows):
-                kept_ids = {id(line) for line, _ in kept}
-                dropped = {id(line) for line, _ in rows} - kept_ids
-                block.lines = [line for line in block.lines if id(line) not in dropped]
-            owners.add([region for _, region in kept])
+            retained_boxes: list[Rect] = []
+            for block, rows in candidates:
+                kept = [(line, region) for line, region in rows if not owners.contains(region)]
+                deduped += len(rows) - len(kept)
+                if not kept:
+                    removed.add((page.index, block.order))
+                    continue
+                if len(kept) < len(rows):
+                    kept_ids = {id(line) for line, _ in kept}
+                    dropped = {id(line) for line, _ in rows} - kept_ids
+                    block.lines = [line for line in block.lines if id(line) not in dropped]
+                block.lines = [_dedupe_line_spans(line, page_buckets) for line in block.lines]
+                retained_boxes.append(block.bbox)
+                owners.add([region for _, region in kept])
+            for eb in empty_blocks:
+                if eb.bbox.area <= 0:
+                    continue
+                if any(
+                    (inter := eb.bbox.intersection(rb)) is not None and inter.area >= 0.80 * eb.bbox.area
+                    for rb in retained_boxes
+                ):
+                    removed.add((page.index, eb.order))
         page.blocks = [block for block in page.blocks if (page.index, block.order) not in removed]
     for target, source in list(links.items()):
         if target in removed or source in removed:
@@ -239,12 +300,12 @@ def _block_regions(block: Block) -> list[_Region]:
 
 
 def dedupe_page_blocks(blocks: list[Block], page_chars: Sequence[Char] | None = None) -> list[Block]:
-    """孤儿补漏后复核行归属，只移除所有内容行都有物理副本的正文块，保持阅读顺序。"""
+    """孤儿补漏后复核行归属，按页与块类型分别去重，仅移除所有内容行都有物理副本的冗余块。"""
     linked = {b.continues_from for b in blocks if b.continues_from}
-    pages: dict[int, list[tuple[Block, list[_Region]]]] = {}
+    pages: dict[tuple[int, BlockType], list[tuple[Block, list[_Region]]]] = {}
     for block in blocks:
-        if block.type is BlockType.TEXT and block.translatable and (regions := _block_regions(block)):
-            pages.setdefault(block.page, []).append((block, regions))
+        if block.type in _DEDUPE_TYPES and block.translatable and (regions := _block_regions(block)):
+            pages.setdefault((block.page, block.type), []).append((block, regions))
     removed: set[int] = set()
     # 字符序列只属于一页，混合页输入不能把这批字形用于别的页。
     buckets = _char_buckets(page_chars) if page_chars and len({b.page for b in blocks}) == 1 else {}

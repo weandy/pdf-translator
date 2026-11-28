@@ -184,3 +184,99 @@ def test_orphan_lines_can_belong_to_two_distinct_blocks(native: bool) -> None:
     duplicate = paragraph("orphan", [2, 3], orphan=True)
     chars = [c for n in range(1, 5) for c in _native_chars([15, 40], y=n * 20)] if native else None
     assert dedupe_page_blocks([duplicate, first, second], chars) == [first, second]
+
+
+def test_overlapping_footnote_fragments_empty_shell_and_duplicate_line_spans_are_deduped() -> None:
+    line0 = LayoutLine(
+        bbox=Rect.of([119, 700, 504, 711]),
+        spans=[
+            LayoutSpan(
+                kind="text",
+                content="<sup>4</sup>Assume q and k are independent random",
+                bbox=Rect.of([119, 700, 504, 711]),
+            )
+        ],
+    )
+    line1 = LayoutLine(
+        bbox=Rect.of([105, 708, 505, 724]),
+        spans=[
+            LayoutSpan(
+                kind="text",
+                content="variables with mean 0 and variance d<sub>k</sub>.",
+                bbox=Rect.of([105, 708, 505, 724]),
+            ),
+            LayoutSpan(kind="text", content="dk.", bbox=Rect.of([490, 712, 503, 723])),
+        ],
+    )
+    fragment_line = LayoutLine(
+        bbox=Rect.of([326, 708, 400, 727]),
+        spans=[
+            LayoutSpan(kind="text", content=", q · k = P,", bbox=Rect.of([326, 708, 400, 727])),
+            LayoutSpan(kind="text", content="∑dk1", bbox=Rect.of([359, 712, 380, 721])),
+        ],
+    )
+    blocks = [
+        LayoutBlock(order=10, type=BlockType.FOOTNOTE, bbox=Rect.of([329, 711, 397, 723]), lines=[fragment_line]),
+        LayoutBlock(order=11, type=BlockType.FOOTNOTE, bbox=Rect.of([104, 700, 504, 723]), lines=[line0, line1]),
+        LayoutBlock(order=12, type=BlockType.FOOTNOTE, bbox=Rect.of([490, 712, 501, 721]), lines=[]),
+    ]
+    page = LayoutPage(index=0, width=612, height=792, blocks=blocks)
+    chars = (
+        _native_chars([125, 250, 380, 480], y=705)
+        + _native_chars([110, 220, 335, 365, 390, 495], y=716)
+    )
+    cp = CharPage(index=0, width=612, height=792, chars=chars)
+    result, report = relocate(LayoutResult(parser="synthetic", pages=[page]), [cp])
+    assert [b.order for b in result.pages[0].blocks] == [11]
+    assert [s.content for s in result.pages[0].blocks[0].lines[1].spans] == [
+        "variables with mean 0 and variance d<sub>k</sub>."
+    ]
+    assert (report.deduped_lines, report.deduped_blocks) == (1, 2)
+
+
+def test_distinct_footnotes_non_overlapping_spans_and_text_vs_footnote_are_preserved() -> None:
+    fn1 = LayoutLine(
+        bbox=Rect.of([50, 700, 250, 712]),
+        spans=[LayoutSpan(kind="text", content="1 First note.", bbox=Rect.of([50, 700, 250, 712]))],
+    )
+    fn2 = LayoutLine(
+        bbox=Rect.of([50, 720, 250, 732]),
+        spans=[LayoutSpan(kind="text", content="2 Second note.", bbox=Rect.of([50, 720, 250, 732]))],
+    )
+    same_word_line = LayoutLine(
+        bbox=Rect.of([50, 100, 250, 112]),
+        spans=[
+            LayoutSpan(kind="text", content="dk first and ", bbox=Rect.of([50, 100, 140, 112])),
+            LayoutSpan(kind="text", content="dk.", bbox=Rect.of([145, 100, 170, 112])),
+        ],
+    )
+    body_like_fn = LayoutBlock(order=0, type=BlockType.TEXT, bbox=same_word_line.bbox, lines=[same_word_line])
+    blocks = [
+        body_like_fn,
+        LayoutBlock(order=1, type=BlockType.FOOTNOTE, bbox=same_word_line.bbox, lines=[same_word_line]),
+        LayoutBlock(order=2, type=BlockType.FOOTNOTE, bbox=fn1.bbox, lines=[fn1]),
+        LayoutBlock(order=3, type=BlockType.FOOTNOTE, bbox=fn2.bbox, lines=[fn2]),
+    ]
+    page = LayoutPage(index=0, width=300, height=800, blocks=blocks)
+    result, report = relocate(LayoutResult(parser="synthetic", pages=[page]))
+    assert [b.order for b in result.pages[0].blocks] == [0, 1, 2, 3]
+    assert len(result.pages[0].blocks[0].lines[0].spans) == 2
+    assert report.deduped_blocks == 0
+
+
+def test_dedupe_page_blocks_handles_footnotes_by_type() -> None:
+    box = Rect.of([50, 700, 300, 712])
+    span = Span(text="4 Variance d<sub>k</sub>.", bbox=box, size=9)
+    fn_main = Block(
+        id="p0-b1",
+        order=1,
+        page=0,
+        type=BlockType.FOOTNOTE,
+        bbox=box,
+        spans=[span],
+        style=BlockStyle(font_size=9),
+        translatable=True,
+    )
+    fn_dup = fn_main.model_copy(update={"id": "p0-b2", "order": 2})
+    text_same_box = fn_main.model_copy(update={"id": "p0-b0", "order": 0, "type": BlockType.TEXT})
+    assert dedupe_page_blocks([fn_main, fn_dup, text_same_box]) == [fn_main, text_same_box]

@@ -11,15 +11,17 @@ import difflib
 import re
 import statistics
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import groupby, pairwise
+from math import ceil
 
 from pdftr.domain.chars import Char
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
-from pdftr.domain.text import RICH_ATOM, RICH_TAG
+from pdftr.domain.text import RICH_ATOM, RICH_TAG, is_pua
 from pdftr.fusion.text_fix import chars_in, main_metrics, script_glyph, text_of
 
 _FORMULA = re.compile(r"\$\$?([^$]+?)\$\$?")
@@ -654,7 +656,36 @@ _GRAZED_COMMON_WORDS = frozenset({
     "if", "of", "in", "to", "as", "by", "at", "for", "the", "with", "from", "when", "where", "then", "than", "that",
 })  # fmt: skip
 _LEADING_DOT = re.compile(r"^\s*\\dot(?![A-Za-z])\s*\{")
-_DOT_GLYPHS = frozenset("\u0307\u02d9˙·\u22c5•")
+_DOT_GLYPHS = frozenset("\u0307\u02d9˙")
+_BAR_GLYPHS = frozenset("\u0304\u0305\u00af\u02c9¯ˉ\u203e")
+_PRIME_GLYPHS = frozenset("'\u2032\u2033\u2034′″‴`´’‘")
+_SPACING_BACKSLASH_CMD = re.compile(r"(?<!\\)\\[ \t]+([:;,!])")
+_RELATION_NEIGHBOR_LEFT = re.compile(
+    r"(?:\\(?:leq|le|geq|ge|approx|equiv|neq|ne|in|notin|subset|subseteq|to|mapsto)(?![A-Za-z])|[=<>≤≥≠≈])$"
+)
+_RELATION_NEIGHBOR_RIGHT = re.compile(
+    r"^(?:\\(?:leq|le|geq|ge|approx|equiv|neq|ne|in|notin|subset|subseteq|to|mapsto)(?![A-Za-z])|[=<>≤≥≠≈])"
+)
+_FAKE_STACKREL_EQ = re.compile(r"\\stackrel\s*\{\s*\\cdot\s*\}\s*\{\s*=\s*\}")
+_REDUNDANT_MATHBF_BLACKBOARD = re.compile(r"\\mathbf\s*\{\s*(\\mathbb\s*\{[^{}]+\}|\\mathbb\s+[A-Z])\s*\}")
+_SPURIOUS_PRIME = re.compile(r"\s*\^\s*(?:\{\s*\\prime\s*\}|\\prime(?![A-Za-z]))")
+_SPLIT_MATH_OPS = tuple(
+    (
+        op,
+        re.compile(rf"(?<![A-Za-z\\]){r'\s+'.join(op)}(?=\s*(?:[_^(]|\\left\s*\())"),
+    )
+    for op in ("log", "exp", "sin", "cos", "max", "min")
+)
+_TRAILING_CITATION_BRACKET = re.compile(
+    r"\s*(?:\\left\s*)?\[\s*(\d(?:\s*\d)*(?:\s*[,;\-–—]\s*\d(?:\s*\d)*)*)\s*(?:\\right\s*)?\]$"
+)
+_NON_CITABLE_LATEX_TAIL = re.compile(
+    r"(?:\\(?:in|notin|subset|subseteq|to|mapsto|sim)(?![A-Za-z])|[=,+*/(\[{^_-])$"
+)
+_UNDERSCORE_LEFT_IDENT = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9]{1,24})_\s*$")
+_UNDERSCORE_RIGHT_IDENT = re.compile(
+    r"^\s*(?:[.,_]\s*)?([A-Za-z](?:\s*[A-Za-z0-9]){1,24})(?=\s*(?:[=<>≤≥!]|\\[A-Za-z]|$))"
+)
 
 
 def _nearest_center(centers: Sequence[float], y: float) -> int:
@@ -683,6 +714,226 @@ def _is_strict_superscript(ch: Char, body_size: float, baseline: float | None, r
     if baseline is not None and ch.origin_y is not None:
         return baseline - ch.origin_y >= 0.15 * body_size
     return row_cy - ch.bbox.center[1] >= 0.12 * body_size
+
+
+def _has_unknown_accent_glyph(chars: Sequence[Char]) -> bool:
+    return any(
+        is_pua(c.c) or any(unicodedata.category(ch) in {"Mn", "Sk"} for ch in unicodedata.normalize("NFD", c.c))
+        for c in chars
+    )
+
+
+def _has_overhead_mark(
+    chars: Sequence[Char],
+    *,
+    max_height_ratio: float = 0.45,
+    min_lift_ratio: float = 0.20,
+    allowed_chars: frozenset[str] | None = None,
+) -> bool:
+    max_size = max(c.size for c in chars)
+    main = [c for c in chars if c.bbox.height > 0.45 * max_size]
+    if not main:
+        return False
+    return any(
+        c is not m
+        and (allowed_chars is None or c.c in allowed_chars)
+        and c.bbox.height <= max_height_ratio * m.size
+        and c.bbox.center[1] < m.bbox.center[1] - min_lift_ratio * m.size
+        and m.bbox.x0 - 2.0 <= c.bbox.center[0] <= m.bbox.x1 + 2.0
+        for m in main
+        for c in chars
+    )
+
+
+def _has_native_dot_accent(chars: Sequence[Char]) -> bool:
+    return bool(
+        chars
+        and (
+            any(
+                c.c in _DOT_GLYPHS
+                or "\u0307" in unicodedata.normalize("NFD", c.c)
+                or is_pua(c.c)
+                for c in chars
+            )
+            or _has_overhead_mark(chars)
+        )
+    )
+
+
+def _has_native_bar_accent(chars: Sequence[Char]) -> bool:
+    return bool(
+        chars
+        and (
+            any(
+                c.c in _BAR_GLYPHS
+                or any(ch in "\u0304\u0305" for ch in unicodedata.normalize("NFD", c.c))
+                for c in chars
+            )
+            or _has_unknown_accent_glyph(chars)
+            or _has_overhead_mark(chars, allowed_chars=frozenset("-−–—_¯ˉ"))
+        )
+    )
+
+
+def _has_native_prime(chars: Sequence[Char]) -> bool:
+    if not chars:
+        return False
+    if any(c.c in _PRIME_GLYPHS or is_pua(c.c) for c in chars):
+        return True
+    size, baseline = main_metrics(chars)
+    row_cy = statistics.median(c.bbox.center[1] for c in chars)
+    return any(
+        _is_strict_superscript(c, size, baseline, row_cy)
+        and (bool(re.search(r"CMSY", c.font, re.I)) or not (c.c.isalnum() or c.c in "+-−()[]{},."))
+        for c in chars
+    )
+
+
+def _native_chars_cover_formula(latex: str, visible: Sequence[Char]) -> bool:
+    """确认公式框内提取到的原生 PDF 字符基本覆盖公式主体，避免因缺字残缺误删重音。"""
+    stripped = re.sub(r"\\(?:begin|end)\{[^{}]+\}|\\[A-Za-z]+", " ", latex)
+    expected = [ch for ch in stripped if ch.isascii() and ch.isalnum()]
+    if not expected:
+        return bool(visible)
+    native_alnum = [
+        ch
+        for c in visible
+        for ch in unicodedata.normalize("NFKC", c.c)
+        if ch.isalnum()
+    ]
+    if len(native_alnum) < max(1, ceil(len(expected) * 0.75)):
+        return False
+    if len(expected) >= 2 and len(native_alnum) < 2:
+        return False
+    native_ascii = [ch for ch in native_alnum if ch.isascii()]
+    matched = sum((Counter(expected) & Counter(native_ascii)).values())
+    return matched >= ceil(len(expected) * 0.6)
+
+
+def _unwrap_latex_cmd(latex: str, cmd: str, *, leading_only: bool = False) -> str:
+    """安全剥离无原生依据的单参数 LaTeX 修饰命令（如 \\dot{...}、\\bar{...}），保留括号平衡。"""
+    prefix = r"^\s*" if leading_only else ""
+    pattern = re.compile(rf"{prefix}\\{cmd}(?![A-Za-z])\s*\{{")
+    unmatched = _delimiters(latex)[1]
+    cur = latex
+    pos = 0
+    while True:
+        match = pattern.search(cur, pos)
+        if match is None:
+            return cur
+        open_idx = match.end() - 1
+        depth = 1
+        scan = open_idx + 1
+        while scan < len(cur) and depth > 0:
+            if cur[scan] == "\\" and scan + 1 < len(cur):
+                scan += 2
+                continue
+            if cur[scan] == "{":
+                depth += 1
+            elif cur[scan] == "}":
+                depth -= 1
+            scan += 1
+        if depth != 0:
+            if leading_only:
+                return cur
+            pos = match.end()
+            continue
+        before = cur[: match.start()]
+        inner = cur[open_idx + 1 : scan - 1].strip()
+        after = cur[scan:]
+        sep = " " if inner and inner[0].isalpha() and re.search(r"\\[A-Za-z]+$", before) else ""
+        candidate = f"{before}{sep}{inner}{after}".strip()
+        if candidate and _delimiters(candidate)[1] == unmatched:
+            cur = candidate
+            if leading_only:
+                return cur
+            pos = max(0, match.start())
+        else:
+            if leading_only:
+                return cur
+            pos = match.end()
+
+
+def _try_latex_update(cur: str, candidate: str, unmatched: list[tuple[int, str]]) -> str:
+    stripped = candidate.strip()
+    if stripped and _delimiters(stripped)[1] == unmatched:
+        return stripped
+    return cur
+
+
+def _fix_split_spacing_commands(latex: str, visible: Sequence[Char]) -> str:
+    native_chars = {c.c for c in visible}
+
+    def replace(match: re.Match[str]) -> str:
+        mark = match.group(1)
+        if mark in native_chars:
+            return match.group(0)
+        if mark == ":":
+            left = latex[: match.start()].rstrip()
+            right = latex[match.end() :].lstrip()
+            if _RELATION_NEIGHBOR_LEFT.search(left) or _RELATION_NEIGHBOR_RIGHT.match(right):
+                return " "
+        return f"\\{mark}"
+
+    return _SPACING_BACKSLASH_CMD.sub(replace, latex)
+
+
+def _sanitize_native_formula_latex(latex: str, formula_chars: Sequence[Char]) -> str:
+    """结合公式框内原生 PDF 字符，清除没有字形证据的虚假重音、撇号、\\stackrel{\\cdot}{=}、拆散间距与函数名。"""
+    visible = [c for c in formula_chars if c.c.strip()]
+    if not visible or not latex.strip() or not _native_chars_cover_formula(latex, visible):
+        return latex
+    unmatched = _delimiters(latex)[1]
+    cur = latex.strip()
+    changed = False
+
+    def apply(candidate: str) -> None:
+        nonlocal cur, changed
+        updated = _try_latex_update(cur, candidate, unmatched)
+        if updated != cur:
+            cur = updated
+            changed = True
+
+    apply(_fix_split_spacing_commands(cur, visible))
+
+    has_dot = _has_native_dot_accent(visible)
+    if not has_dot and any(c.c == "=" for c in visible):
+        apply(_FAKE_STACKREL_EQ.sub(" = ", cur))
+
+    if not has_dot:
+        apply(_unwrap_latex_cmd(cur, "dot"))
+
+    if not _has_native_bar_accent(visible):
+        unwrapped = _unwrap_latex_cmd(cur, "bar")
+        if unwrapped != cur:
+            unwrapped = _REDUNDANT_MATHBF_BLACKBOARD.sub(r"\1", unwrapped)
+            apply(unwrapped)
+
+    if not _has_native_prime(visible):
+        apply(_SPURIOUS_PRIME.sub("", cur))
+
+    native_compact = "".join(unicodedata.normalize("NFKC", c.c) for c in visible)
+    for op, pattern in _SPLIT_MATH_OPS:
+        if op in native_compact and pattern.search(cur):
+            apply(pattern.sub(rf"\\{op}", cur))
+
+    return re.sub(r"[ \t]{2,}", " ", cur).strip() if changed else latex
+
+
+def _sanitize_native_formula_spans(line: LayoutLine, chars: Sequence[Char]) -> LayoutLine:
+    if not any(s.kind == "inline_formula" and s.located for s in line.spans):
+        return line
+    spans = line.spans.copy()
+    changed = False
+    for i, span in enumerate(spans):
+        if span.kind != "inline_formula" or not span.located or not span.content.strip():
+            continue
+        f_chars = [c for c in chars_in(chars, span.bbox, tol=0.5) if c.c.strip()]
+        cleaned = _sanitize_native_formula_latex(span.content, f_chars)
+        if cleaned != span.content:
+            spans[i] = span.model_copy(update={"content": cleaned})
+            changed = True
+    return line.model_copy(update={"spans": spans}) if changed else line
 
 
 def exclude_formula_chars(
@@ -1122,46 +1373,9 @@ def _restore_native_mapping_arrow(line: LayoutLine, chars: Sequence[Char]) -> La
 
 def _strip_spurious_leading_dot(latex: str, inner_chars: Sequence[Char]) -> str:
     """公式左缘擦伤修复后，若开头存在原生无对应点重音的虚假 \\dot{...}，安全剥离外层。"""
-    match = _LEADING_DOT.match(latex)
-    if match is None or not inner_chars:
+    if _LEADING_DOT.match(latex) is None or not inner_chars or _has_native_dot_accent(inner_chars):
         return latex
-    if any(
-        c.c in _DOT_GLYPHS or any(unicodedata.category(ch) == "Mn" for ch in unicodedata.normalize("NFD", c.c))
-        for c in inner_chars
-    ):
-        return latex
-    max_size = max(c.size for c in inner_chars)
-    main_chars = [c for c in inner_chars if c.bbox.height > 0.45 * max_size]
-    if main_chars:
-        first_main = min(main_chars, key=lambda c: c.bbox.x0)
-        if any(
-            c is not first_main
-            and c.bbox.height <= 0.45 * first_main.size
-            and c.bbox.center[1] < first_main.bbox.center[1] - 0.2 * first_main.size
-            and first_main.bbox.x0 - 2.0 <= c.bbox.center[0] <= first_main.bbox.x1 + 2.0
-            for c in inner_chars
-        ):
-            return latex
-    open_idx = match.end() - 1
-    depth = 1
-    pos = open_idx + 1
-    while pos < len(latex) and depth > 0:
-        if latex[pos] == "\\" and pos + 1 < len(latex):
-            pos += 2
-            continue
-        if latex[pos] == "{":
-            depth += 1
-        elif latex[pos] == "}":
-            depth -= 1
-        pos += 1
-    if depth != 0:
-        return latex
-    inner_body = latex[open_idx + 1 : pos - 1].strip()
-    rest = latex[pos:]
-    candidate = f"{inner_body}{rest}".strip()
-    if not candidate or _delimiters(candidate)[1] != _delimiters(latex)[1]:
-        return latex
-    return candidate
+    return _unwrap_latex_cmd(latex, "dot", leading_only=True)
 
 
 def _recover_left_grazed_word(line: LayoutLine, chars: Sequence[Char]) -> LayoutLine:
@@ -1514,6 +1728,132 @@ def _trim_trailing_prose_punct(line: LayoutLine, row: Sequence[Char]) -> LayoutL
     return line.model_copy(update={"spans": spans})
 
 
+def _trim_trailing_citation_brackets(line: LayoutLine, row: Sequence[Char]) -> LayoutLine:
+    """将公式右缘吞入的普通正文字体文献引用 [N] / [N, M] 裁回右侧正文并收紧公式右边界。"""
+    if not row or not any(s.kind == "inline_formula" and s.located for s in line.spans):
+        return line
+    prose = [c for c in row if c.c.isalpha() and not c.italic and not _is_math_glyph(c)]
+    size, baseline = main_metrics(prose or row)
+    spans = line.spans.copy()
+    changed = False
+    for i in reversed(range(len(spans))):
+        span = spans[i]
+        if span.kind != "inline_formula" or not span.located:
+            continue
+        latex = span.content.rstrip()
+        cite_match = _TRAILING_CITATION_BRACKET.search(latex)
+        if cite_match is None:
+            continue
+        new_latex = latex[: cite_match.start()].rstrip()
+        if not new_latex or _delimiters(new_latex)[1]:
+            continue
+        tail_expr = re.sub(r"(?:\\right\s*|\\bigr?\s*)$", "", new_latex).rstrip()
+        if _NON_CITABLE_LATEX_TAIL.search(tail_expr):
+            continue
+        owned = [c for c in chars_in(row, span.bbox, tol=0.5) if c.c.strip()]
+        open_pos = next((k for k in range(len(owned) - 1, -1, -1) if owned[k].c == "["), None)
+        if open_pos is None or open_pos == 0 or owned[-1].c != "]":
+            continue
+        head_chars, cite_chars = owned[:open_pos], owned[open_pos:]
+        expected_cite = "[" + re.sub(r"\s+", "", cite_match.group(1)) + "]"
+        if unicodedata.normalize("NFKC", "".join(c.c for c in cite_chars)) != expected_cite:
+            continue
+        if any(_is_math_glyph(c) or c.italic or script_glyph(c, size, baseline) for c in cite_chars):
+            continue
+        if cite_chars[0].bbox.x0 - head_chars[-1].bbox.x1 < 0.12 * size:
+            continue
+        prev_x1 = max(c.bbox.x1 for c in head_chars)
+        crop_limit = cite_chars[0].bbox.x0 - 0.35
+        x1 = min(prev_x1 + 0.2, crop_limit) if crop_limit >= prev_x1 else min(cite_chars[0].bbox.x0, prev_x1)
+        if x1 <= span.bbox.x0:
+            continue
+        spans[i] = span.model_copy(update={"bbox": span.bbox.model_copy(update={"x1": x1}), "content": new_latex})
+        cite_text = text_of(cite_chars)
+        cite_box = _box(cite_chars)
+        if i + 1 < len(spans) and spans[i + 1].kind == "text":
+            after = spans[i + 1]
+            after_plain = RICH_TAG.sub("", after.content).lstrip()
+            if not after_plain.startswith(cite_text):
+                sep = "" if not after_plain or after_plain[0] in ".,;:!?)" else " "
+                new_after = f"{cite_text}{sep}{after.content.lstrip()}"
+            else:
+                new_after = after.content
+            spans[i + 1] = after.model_copy(update={"content": new_after, "bbox": _union_box(after.bbox, cite_box)})
+        else:
+            spans.insert(i + 1, LayoutSpan(kind="text", content=cite_text, bbox=cite_box))
+        changed = True
+    return line.model_copy(update={"spans": spans}) if changed else line
+
+
+def _recover_left_underscore_identifier(line: LayoutLine, row: Sequence[Char]) -> LayoutLine:
+    """将从下划线处劈裂的正文与公式（如 warmup_ + .steps = 4000）按无缝原生字形拼回完整公式。"""
+    if not row or len(line.spans) < 2 or not any(s.kind == "inline_formula" and s.located for s in line.spans):
+        return line
+    vis = [c for c in row if c.c.strip()]
+    if not vis:
+        return line
+    size, _ = main_metrics(vis)
+    spans = line.spans.copy()
+    changed = False
+    i = 0
+    while i + 1 < len(spans):
+        prev, formula = spans[i], spans[i + 1]
+        if prev.kind != "text" or formula.kind != "inline_formula" or not formula.located:
+            i += 1
+            continue
+        plain_prev = RICH_TAG.sub("", prev.content)
+        pm = _UNDERSCORE_LEFT_IDENT.search(plain_prev)
+        fm = _UNDERSCORE_RIGHT_IDENT.match(formula.content)
+        if pm is None or fm is None:
+            i += 1
+            continue
+        prefix = pm.group(1)
+        tail_compact = re.sub(r"\s+", "", fm.group(1))
+        candidates = [
+            idx
+            for idx, ch in enumerate(vis)
+            if ch.c == "_"
+            and abs(ch.bbox.center[0] - formula.bbox.x0) <= 0.8 * size
+            and idx >= len(prefix)
+            and idx + len(tail_compact) < len(vis)
+        ]
+        matched_slice: tuple[list[Char], Char] | None = None
+        for idx in sorted(candidates, key=lambda k: abs(vis[k].bbox.center[0] - formula.bbox.x0)):
+            if idx - len(prefix) > 0:
+                before = vis[idx - len(prefix) - 1]
+                first_p = vis[idx - len(prefix)]
+                if before.c.isalnum() and first_p.bbox.x0 - before.bbox.x1 <= 0.18 * size:
+                    continue
+            p_chars = vis[idx - len(prefix) : idx]
+            us_char = vis[idx]
+            t_chars = vis[idx + 1 : idx + 1 + len(tail_compact)]
+            if (
+                unicodedata.normalize("NFKC", "".join(c.c for c in p_chars)) == prefix
+                and unicodedata.normalize("NFKC", "".join(c.c for c in t_chars)) == tail_compact
+                and all(b.bbox.x0 - a.bbox.x1 <= 0.18 * size for a, b in pairwise([*p_chars, us_char, *t_chars]))
+                and all(_is_math_glyph(c) or c.italic for c in (*p_chars, *t_chars))
+            ):
+                matched_slice = (p_chars, us_char)
+                break
+        if matched_slice is None:
+            i += 1
+            continue
+        p_chars, us_char = matched_slice
+        new_latex = rf"\mathit{{{prefix}}}\_\mathit{{{tail_compact}}}" + formula.content[fm.end() :]
+        new_formula_box = _union_box(formula.bbox, _box([*p_chars, us_char]))
+        spans[i + 1] = formula.model_copy(update={"content": new_latex, "bbox": new_formula_box})
+        new_prev_content = _rich_slice(prev.content, 0, pm.start())
+        if not RICH_TAG.sub("", new_prev_content).strip():
+            spans.pop(i)
+        else:
+            new_x1 = min(prev.bbox.x1, p_chars[0].bbox.x0)
+            new_prev_box = prev.bbox.model_copy(update={"x1": new_x1}) if new_x1 > prev.bbox.x0 else prev.bbox
+            spans[i] = prev.model_copy(update={"content": new_prev_content, "bbox": new_prev_box})
+        changed = True
+        i += 1
+    return line.model_copy(update={"spans": spans}) if changed else line
+
+
 def _clamp_line_formulas(
     line: LayoutLine,
     chars: Sequence[Char],
@@ -1699,6 +2039,9 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
             line = _recover_left_grazed_word(line, chars)
             line = _expand_math_token_bounds(line, row)
             line = _trim_trailing_prose_punct(line, row)
+            line = _recover_left_underscore_identifier(line, row)
+            line = _trim_trailing_citation_brackets(line, row)
+            line = _sanitize_native_formula_spans(line, chars)
         if not any(span.kind == "inline_formula" for span in line.spans) or any(
             span.kind == "text" and "$" in span.content for span in line.spans
         ):

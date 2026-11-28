@@ -708,3 +708,277 @@ def test_native_space_requires_a_relation_or_raised_exponent(
     block = _row_block([LayoutSpan(kind="text", content="(" + raw + ")", bbox=Rect.of([10, 0, 50, 10]))])
     spans = promote_native_math_spans(block, chars).lines[0].spans
     assert [s.content for s in spans if s.kind == "inline_formula"] == ([expected] if expected else [])
+
+
+def _math_chars(text: str, *, fonts: dict[int, tuple[str, bool]] | None = None, size: float = 10.0) -> list[Char]:
+    out = _chars([text], size=size)
+    for i, c in enumerate(out):
+        c.origin_y = 8.0
+        if fonts and i in fonts:
+            c.font, c.italic = fonts[i]
+        else:
+            c.font = "CMMI10" if c.c.isalpha() else "CMR10"
+            c.italic = c.c.isalpha()
+    return out
+
+
+def test_sanitize_native_formula_removes_spurious_accents_primes_spacing_and_ops() -> None:
+    # 1. 含中置乘点的虚假 \dot{O(k \cdot n \cdot d + n \cdot d^2)} 应剥离外层 \dot
+    chars_cdot = _math_chars("O(k·n·d+n·d2)")
+    chars_cdot[3].font = chars_cdot[7].font = chars_cdot[11].font = "CMSY10"
+    chars_cdot[-2].size = 7.0
+    box_cdot = Rect.of([10, 0, chars_cdot[-1].bbox.x1, 10])
+    out_cdot = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(
+                    kind="inline_formula",
+                    content=r"\dot { O ( k \cdot n \cdot d + n \cdot d ^ { 2 } ) }",
+                    bbox=box_cdot,
+                )
+            ]
+        ),
+        chars_cdot,
+    )
+    assert out_cdot.lines[0].spans[0].content == r"O ( k \cdot n \cdot d + n \cdot d ^ { 2 } )"
+
+    # 2. 虚假 \stackrel{\cdot}{=} 与 \dot{6} 剥离
+    chars_dot_eq = _math_chars("d=64")
+    box_dot_eq = Rect.of([10, 0, chars_dot_eq[-1].bbox.x1, 10])
+    out_dot_eq = clean_formula_lines(
+        _row_block(
+            [LayoutSpan(kind="inline_formula", content=r"d \stackrel { \cdot } { = } \dot { 6 } 4", bbox=box_dot_eq)]
+        ),
+        chars_dot_eq,
+    )
+    assert out_dot_eq.lines[0].spans[0].content == "d = 6 4"
+
+    # 3. 拆散间距 h \ : = \ : 8 清洗为 h = 8
+    chars_eq = _math_chars("h=8")
+    box_eq = Rect.of([10, 0, chars_eq[-1].bbox.x1, 10])
+    out_eq = clean_formula_lines(
+        _row_block([LayoutSpan(kind="inline_formula", content=r"h \ : = \ : 8", bbox=box_eq)]),
+        chars_eq,
+    )
+    assert out_eq.lines[0].spans[0].content == "h = 8"
+
+    # 4. 虚假 \bar{h}, \bar{P}, \mathbf{\bar{\mathbb{R}}}^d 剥离
+    chars_bar = _math_chars("x∈Rd")
+    chars_bar[1].font = "CMSY10"
+    chars_bar[2].font = "MSBM10"
+    chars_bar[2].italic = False
+    chars_bar[2].bbox = chars_bar[2].bbox.model_copy(update={"y1": 5.0})
+    out_bar = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(
+                    kind="inline_formula",
+                    content=r"x \in \mathbf { \bar { \mathbb { R } } } ^ { d }",
+                    bbox=Rect.of([10, 0, chars_bar[-1].bbox.x1, 10]),
+                )
+            ]
+        ),
+        chars_bar,
+    )
+    assert out_bar.lines[0].spans[0].content == r"x \in \mathbb { R } ^ { d }"
+
+    chars_pbar = _math_chars("P=0.1")
+    out_pbar = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(
+                    kind="inline_formula",
+                    content=r"\bar { P } = 0 . 1",
+                    bbox=Rect.of([10, 0, chars_pbar[-1].bbox.x1, 10]),
+                )
+            ]
+        ),
+        chars_pbar,
+    )
+    assert out_pbar.lines[0].spans[0].content == "P = 0 . 1"
+
+    # 5. 虚假 ( x^{\prime} + Sublayer(x) ) 剥离 ^{\prime}
+    chars_prime = _math_chars("(x+Sublayer(x))")
+    out_prime = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(
+                    kind="inline_formula",
+                    content=r"( x ^ { \prime } + { \mathrm { S u b l a y e r } } ( x ) )",
+                    bbox=Rect.of([10, 0, chars_prime[-1].bbox.x1, 10]),
+                )
+            ]
+        ),
+        chars_prime,
+    )
+    assert out_prime.lines[0].spans[0].content == r"( x + { \mathrm { S u b l a y e r } } ( x ) )"
+
+    # 6. 离散函数名 O(l o g_k(n)) 归一为 O(\log_k(n))
+    chars_log = _math_chars("O(logk(n))")
+    out_log = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(
+                    kind="inline_formula",
+                    content=r"O ( l o g _ { k } ( n ) )",
+                    bbox=Rect.of([10, 0, chars_log[-1].bbox.x1, 10]),
+                )
+            ]
+        ),
+        chars_log,
+    )
+    assert out_log.lines[0].spans[0].content == r"O ( \log _ { k } ( n ) )"
+
+
+def test_sanitize_native_formula_preserves_legitimate_accents_primes_tilde_hat_overline_and_incomplete_chars() -> None:
+    # 1. 原生含真实顶部点重音或上方小点时保留 \dot{x}
+    chars_real_dot = _math_chars("˙x")
+    chars_real_dot[0].size = 6.0
+    chars_real_dot[0].bbox = Rect.of([15, -2, 18, 1])
+    out_dot = clean_formula_lines(
+        _row_block([LayoutSpan(kind="inline_formula", content=r"\dot{x}", bbox=Rect.of([15, -2, 21, 10]))]),
+        chars_real_dot,
+    )
+    assert out_dot.lines[0].spans[0].content == r"\dot{x}"
+
+    # 2. 原生含横线重音或上横线时保留 \bar{x}
+    chars_real_bar = _math_chars("¯x")
+    chars_real_bar[0].size = 6.0
+    chars_real_bar[0].bbox = Rect.of([15, -2, 19, 0])
+    out_bar = clean_formula_lines(
+        _row_block([LayoutSpan(kind="inline_formula", content=r"\bar{x}", bbox=Rect.of([15, -2, 21, 10]))]),
+        chars_real_bar,
+    )
+    assert out_bar.lines[0].spans[0].content == r"\bar{x}"
+
+    # 3. \overline, \tilde, \hat 绝不剥离
+    chars_plain = _math_chars("x")
+    box_x = Rect.of([10, 0, 16, 10])
+    for cmd in (r"\overline{x}", r"\tilde{x}", r"\hat{x}"):
+        out_keep = clean_formula_lines(
+            _row_block([LayoutSpan(kind="inline_formula", content=cmd, bbox=box_x)]), chars_plain
+        )
+        assert out_keep.lines[0].spans[0].content == cmd
+
+    # 4. 原生含真实撇号或 CMSY 上标时保留 x^{\prime}
+    chars_real_prime = _math_chars("x′")
+    chars_real_prime[1].font = "CMSY10"
+    chars_real_prime[1].size = 7.0
+    chars_real_prime[1].origin_y = 5.0
+    out_prime = clean_formula_lines(
+        _row_block([LayoutSpan(kind="inline_formula", content=r"x^{\prime}", bbox=Rect.of([10, 0, 21, 10]))]),
+        chars_real_prime,
+    )
+    assert out_prime.lines[0].spans[0].content == r"x^{\prime}"
+
+    # 5. 原生含真冒号 f : X \to Y 不误删
+    chars_colon = _math_chars("f:X→Y")
+    chars_colon[1].font = "Times"
+    chars_colon[1].italic = False
+    out_colon = clean_formula_lines(
+        _row_block([LayoutSpan(kind="inline_formula", content=r"f : X \to Y", bbox=Rect.of([10, 0, 36, 10]))]),
+        chars_colon,
+    )
+    assert out_colon.lines[0].spans[0].content == r"f : X \to Y"
+
+    # 6. 原生字符提取残缺（如仅 1 个 char 对应 3 个公式实体）时保守不剥离 \dot
+    out_incomplete = clean_formula_lines(
+        _row_block([LayoutSpan(kind="inline_formula", content=r"\dot{F} \geq X^2", bbox=Rect.of([10, 0, 16, 10]))]),
+        _math_chars("F"),
+    )
+    assert out_incomplete.lines[0].spans[0].content == r"\dot{F} \geq X^2"
+
+
+def test_trailing_citation_brackets_and_left_underscore_identifier() -> None:
+    # 1. 右缘正文字体引用 [30] 裁回正文并收紧公式框；与 A[1]、x \in [0, 1] 负例对照
+    chars = _chars(["a=0.1 [30]."])
+    for i in range(5):
+        chars[i].font = "CMMI10" if chars[i].c in "a." else "CMR10"
+        chars[i].italic = chars[i].c == "a"
+    for c in chars[5:]:
+        c.font = "NimbusRomNo9L-Regu"
+        c.italic = False
+    box_formula = Rect.of([10, 0, chars[-2].bbox.x1 + 0.5, 10])
+    box_after = Rect.of([chars[-2].bbox.x1, 0, chars[-1].bbox.x1, 10])
+    out = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(kind="inline_formula", content="a = 0 . 1 [ 3 0 ]", bbox=box_formula),
+                LayoutSpan(kind="text", content=".", bbox=box_after),
+            ]
+        ),
+        chars,
+    )
+    formula_span, text_span = out.lines[0].spans
+    assert formula_span.content == "a = 0 . 1"
+    assert formula_span.bbox.x1 < chars[6].bbox.x0
+    assert text_span.content == "[30]."
+
+    # 负例：紧贴索引 A[1] 与集合区间 x \in [0, 1] 不裁剪
+    chars_idx = _chars(["A[1]"])
+    chars_idx[0].font, chars_idx[0].italic = "CMMI10", True
+    out_idx = clean_formula_lines(
+        _row_block(
+            [LayoutSpan(kind="inline_formula", content="A [ 1 ]", bbox=Rect.of([10, 0, chars_idx[-1].bbox.x1, 10]))]
+        ),
+        chars_idx,
+    )
+    assert out_idx.lines[0].spans[0].content == "A [ 1 ]"
+
+    chars_int = _math_chars("x∈[0,1]")
+    out_int = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(
+                    kind="inline_formula",
+                    content=r"x \in [ 0 , 1 ]",
+                    bbox=Rect.of([10, 0, chars_int[-1].bbox.x1, 10]),
+                )
+            ]
+        ),
+        chars_int,
+    )
+    assert out_int.lines[0].spans[0].content == r"x \in [ 0 , 1 ]"
+
+    # 2. 左缘下划线标识符劈裂 merge & 非斜体正文负例不合并
+    chars_wu = _chars(["first warmup_steps=4000"])
+    for i in range(6, len(chars_wu)):
+        c = chars_wu[i]
+        if c.c == "_":
+            c.font, c.italic = "NimbusRomNo9L-Regu", False
+        elif c.c.isalpha():
+            c.font, c.italic = "CMMI10", True
+        else:
+            c.font, c.italic = "CMR10", False
+    prev_box = Rect.of([10, 0, chars_wu[12].bbox.x1 + 1.0, 10])
+    eq_box = Rect.of([chars_wu[12].bbox.x1 - 1.0, 0, chars_wu[-1].bbox.x1, 10])
+    out_wu = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(kind="text", content="first warmup_", bbox=prev_box),
+                LayoutSpan(kind="inline_formula", content=". s t e p s = 4 0 0 0", bbox=eq_box),
+            ]
+        ),
+        chars_wu,
+    )
+    assert [(s.kind, s.content) for s in out_wu.lines[0].spans] == [
+        ("text", "first "),
+        ("inline_formula", r"\mathit{warmup}\_\mathit{steps} = 4 0 0 0"),
+    ]
+    assert out_wu.lines[0].spans[1].bbox.x0 == chars_wu[6].bbox.x0
+
+    # 负例：普通非斜体正文 foo_ + .bar 不合并
+    chars_prose = _chars(["foo_bar=1"])
+    out_prose = clean_formula_lines(
+        _row_block(
+            [
+                LayoutSpan(kind="text", content="foo_", bbox=Rect.of([10, 0, 30, 10])),
+                LayoutSpan(kind="inline_formula", content=". b a r = 1", bbox=Rect.of([30, 0, 60, 10])),
+            ]
+        ),
+        chars_prose,
+    )
+    assert [(s.kind, s.content) for s in out_prose.lines[0].spans] == [
+        ("text", "foo_"),
+        ("inline_formula", ". b a r = 1"),
+    ]
