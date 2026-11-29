@@ -35,6 +35,7 @@ from pdftr.translation.batching import (
     percentage_problems,
     placeholder_problems,
     prose_problems,
+    restore_parenthetical_citations,
     rich_text_problems,
     script_problems,
     script_value_problems,
@@ -659,16 +660,14 @@ async def translate(
             user_terms=user_hits,
         )
         active_terms = ctx.terms | user_hits if user_hits else ctx.terms
-        if (
-            use_cache
-            and (hit := cache.get(key))
-            and not _target_problems(
+        if use_cache and (hit := cache.get(key)):
+            hit = restore_parenthetical_citations(seg.source, hit)
+            if not _target_problems(
                 seg.source, hit, translated_terms=active_terms, formulas=seg.formulas, prev_context=prev_context
-            )
-        ):
-            seg.target, seg.status = normalize_cjk_spacing(hit), SegmentStatus.DONE
-            report.cached += 1
-            continue
+            ):
+                seg.target, seg.status = normalize_cjk_spacing(hit), SegmentStatus.DONE
+                report.cached += 1
+                continue
         unit = units.setdefault(
             key,
             _Unit(
@@ -823,8 +822,9 @@ async def translate(
             del got[next(reversed(got))]
         retry = []
         for n, u in enumerate(batch, start=1):
-            raw_target = got.get(n, "")
-            target = normalize_formula_placeholders(raw_target) if raw_target else ""
+            target = got.get(n, "")
+            if target:
+                target = restore_parenthetical_citations(u.source, normalize_formula_placeholders(target))
             active_terms = ctx.terms | u.user_terms if u.user_terms else ctx.terms
             errors = (
                 _target_problems(

@@ -6,7 +6,7 @@ import pytest
 from pdftr.domain.ir import BlockType, Segment, SegmentStatus
 from pdftr.domain.llm import ChatError, ChatOptions, ChatResult, ChatUsage
 from pdftr.translation import service
-from pdftr.translation.batching import citation_problems, normalize_cjk_spacing
+from pdftr.translation.batching import citation_problems, normalize_cjk_spacing, restore_parenthetical_citations
 from pdftr.translation.openai_compat import FallbackChat
 from pdftr.translation.prompt import DocContext
 from pdftr.translation.service import TranslateOptions, _target_problems, cache_key, translate
@@ -687,6 +687,23 @@ def test_accepted_model_output_is_normalized_before_cache_and_persistence():
     assert cached[0].target == expected and report.cached == 1
 
 
+def test_translate_restores_author_year_citations_for_new_and_cached_results() -> None:
+    seg = _seg(0, "See the analysis (Smith et al., 2020).")
+    localized = "可参照分析（Smith等，2020）。"
+    expected = "可参照分析(Smith et al., 2020)。"
+    chat, cache = RepeatedFailures(1, f"1|{localized}"), DictCache()
+
+    (fresh,), report = asyncio.run(translate([seg], chat=chat, cache=cache, ctx=DocContext()))
+    assert fresh.target == expected and report.requests == 1
+    key = cache_key(seg, chat.model, {}, "default")
+    assert cache.get(key) == expected
+
+    cache.put(key, localized)
+    (cached,), report = asyncio.run(translate([seg], chat=FakeChat(), cache=cache, ctx=DocContext()))
+    assert cached.target == expected and report.cached == 1 and report.requests == 0
+    assert cache.get(key) == localized
+
+
 _PREVIOUS = "NovaGrid recorded 47 samples during the initial calibration."
 _ELABORATION = (
     "这次测量持续了整个校准过程，研究人员逐项记录每轮读数，并独立核对设备状态，"
@@ -762,6 +779,61 @@ def test_translated_context_in_an_ordinary_length_paragraph() -> None:
     assert not _target_problems(source, clean + _ELABORATION, prev_context=context)
     assert not _target_problems(source, "该LUX-UV仪器的UV通道参与测量。" + clean, prev_context=context)
     assert any("吸纳了参考上文" in s for s in _target_problems(source, copied + clean, prev_context=context))
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "expected"),
+    [
+        (
+            "See (Chollet et al., 2015; Chollet, 2021) and (Kingma and Ba, 2014).",
+            "分别参见（Chollet等，2015；Chollet，2021）和（Kingma和Ba，2014）。",
+            "分别参见(Chollet et al., 2015; Chollet, 2021)和(Kingma and Ba, 2014)。",
+        ),
+        (
+            "Zhang et al.<sup>49</sup> and Smith et al. reviewed (Smith et al., 2020) [12] <m1/>.",
+            "Zhang等<sup>49</sup>和Smith等人表明（Smith等人，2020）[12]<m1/>。",
+            "Zhang等<sup>49</sup>和Smith等人表明(Smith et al., 2020)[12]<m1/>。",
+        ),
+        (
+            "(Eq. 1), (TP and TN), (Fig. 1), (2021) and (Johnson and Khoshgoftaar, 2019).",
+            "（式1）、（TP和TN）、（Fig. 1）、（2021）和（Johnson和Khoshgoftaar，2019）。",
+            "（式1）、（TP和TN）、（Fig. 1）、（2021）和(Johnson and Khoshgoftaar, 2019)。",
+        ),
+        (
+            "(Simion & Kelp, 2019; Irakulis-Loitxate et al., 2022a, b) and (Ocko et al., 2018).",
+            "参见（Simion 和 Kelp，２０１９；Irakulis-Loitxate等，２０２２a，b）和(Ocko et al., 2018)。",
+            "参见(Simion & Kelp, 2019; Irakulis-Loitxate et al., 2022a, b)和(Ocko et al., 2018)。",
+        ),
+        (
+            "(A et al., 2018; B, 2021) and (Smith et al., 2020).",
+            "见（A等，2018），或（参见Smith等，2020）与（例如Smith等，2020），以及（Smith等，2020。",
+            "见(A et al., 2018)，或（参见Smith et al., 2020）与（例如Smith et al., 2020），以及（Smith等，2020。",
+        ),
+        (
+            "(Machery, 2017, 2021), (O'Malley et al., 2019) and (IPCC, 2021).",
+            "见（Machery，2017，2021）、（O’Malley等，2019）、（IPCC，２０２１）和（O’Malley等，2019）。",
+            "见(Machery, 2017, 2021)、(O'Malley et al., 2019)、(IPCC, 2021)和(O'Malley et al., 2019)。",
+        ),
+        (
+            "Adam (an improved version of stochastic gradient descend algorithm; Kingma and Ba, 2014).",
+            "使用Adam（随机梯度下降算法的改进版本；Kingma和Ba，2014）作为优化器。",
+            "使用Adam（随机梯度下降算法的改进版本；Kingma and Ba, 2014）作为优化器。",
+        ),
+        (
+            "calculated from false positives and negatives (FPs and FNs; Johnson and Khoshgoftaar, 2019).",
+            "根据假阳性和假阴性（FP和FN）计算得出（Johnson和Khoshgoftaar，2019）。",
+            "根据假阳性和假阴性（FP和FN）计算得出(Johnson and Khoshgoftaar, 2019)。",
+        ),
+        (
+            "warming (81 times that of CO2 (IPCC, 2021)).",
+            "变暖（为CO2的81倍（IPCC，2021））。",
+            "变暖（为CO2的81倍(IPCC, 2021)）。",
+        ),
+    ],
+)
+def test_restore_parenthetical_citations(source: str, target: str, expected: str) -> None:
+    assert restore_parenthetical_citations(source, target) == expected
+    assert restore_parenthetical_citations(source, expected) == expected
 
 
 def test_citation_rejects_lost_separator_and_reordered_group() -> None:

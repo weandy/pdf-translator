@@ -5,7 +5,7 @@ S7：约 1500 token 一批，比逐段请求或小批次省约 64% 输入；“�
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 
@@ -270,6 +270,148 @@ def script_problems(source: str, target: str) -> list[str]:
 
 
 _FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_PARENTHESIS = re.compile(r"[()（）]")
+_OPEN_PARENS = {")": "(", "）": "（"}
+_AUTHOR_YEAR_PUNCTUATION = _FULLWIDTH_DIGITS | str.maketrans("，；：’", ",;:'")
+_LATIN_UPPER = "A-ZÀ-ÖØ-Þ"
+_LATIN_LETTERS = "A-Za-zÀ-ÖØ-öø-ÿ"
+_AUTHOR_NAME = rf"[{_LATIN_UPPER}][{_LATIN_LETTERS}]*(?:['-][{_LATIN_LETTERS}]+)*"
+_AUTHOR = rf"{_AUTHOR_NAME}(?: {_AUTHOR_NAME})*"
+_AUTHOR_YEAR = r"(?:19|20)[0-9]{2}[A-Za-z]?"
+_AUTHOR_YEAR_ITEM = (
+    rf"{_AUTHOR}(?:(?: and |,){_AUTHOR})*(?: et al\.)?[, :]"
+    rf"{_AUTHOR_YEAR}(?:,(?:{_AUTHOR_YEAR}|[A-Za-z]))*"
+)
+_AUTHOR_YEAR_GROUP = re.compile(rf"{_AUTHOR_YEAR_ITEM}(?:;{_AUTHOR_YEAR_ITEM})*")
+# 从原文括号内部切出单条引文。单字母年份后缀不能吃掉后面的单词，避免把 “, or” 收进去。
+_AUTHOR_YEAR_ITEM_RAW = re.compile(
+    rf"{_AUTHOR}(?:(?: and | & |,){_AUTHOR})*(?: et al\.)?\s*[,:]\s*"
+    rf"{_AUTHOR_YEAR}(?:,\s*(?:{_AUTHOR_YEAR}|[A-Za-z](?![A-Za-z])))*"
+)
+_LOCALIZED_ET_AL = re.compile(rf"(?<=[{_LATIN_LETTERS}])等(?:人)?")
+_AUTHOR_JOIN = re.compile(rf"(?<=[{_LATIN_LETTERS}]) *(?:和|&) *(?=[{_LATIN_UPPER}])")
+_CITATION_PUNCTUATION_SPACE = re.compile(r" *([,;:]) *")
+_ITEM_SPLIT = re.compile(
+    rf"^(?P<head>.*?)\s*[,:]\s*(?P<years>{_AUTHOR_YEAR}(?:,\s*(?:{_AUTHOR_YEAR}|[A-Za-z]))*)$"
+)
+
+
+def _parenthetical_spans(text: str) -> Iterator[tuple[int, int]]:
+    opens: list[tuple[str, int]] = []
+    for mark in _PARENTHESIS.finditer(text):
+        char = mark[0]
+        if char in "(（":
+            opens.append((char, mark.start()))
+        elif opens:
+            opener, start = opens.pop()
+            if opener == _OPEN_PARENS[char]:
+                yield start, mark.end()
+
+
+def _citation_body_key(content: str) -> str | None:
+    content = " ".join(content.translate(_AUTHOR_YEAR_PUNCTUATION).split())
+    content = _LOCALIZED_ET_AL.sub(" et al.", content)
+    content = _AUTHOR_JOIN.sub(" and ", content)
+    content = _CITATION_PUNCTUATION_SPACE.sub(r"\1", content)
+    if _AUTHOR_YEAR_GROUP.fullmatch(content):
+        return content
+    return None
+
+
+def _author_year_key(group: str) -> str | None:
+    return _citation_body_key(group[1:-1])
+
+
+def _name_pattern(name: str) -> str:
+    return re.sub(r"['’]", "['’]", re.escape(name))
+
+
+def _flexible_item_pattern(item: str) -> re.Pattern[str] | None:
+    """匹配同一条引文的中英文括号写法，不匹配更长的年份或紧随的单词。"""
+    split = _ITEM_SPLIT.fullmatch(item.strip())
+    if split is None:
+        return None
+    head, years = split["head"], split["years"]
+    et_al = head.endswith(" et al.")
+    if et_al:
+        head = head[:-7].rstrip()
+    authors = re.split(r" and | & ", head)
+    if not authors or any(not author for author in authors):
+        return None
+    name = r"\s*(?:and|&|和)\s*".join(_name_pattern(author) for author in authors)
+    if et_al:
+        name += r"\s*(?:et al\.|等(?:人)?)"
+    year = r"\s*[,，]\s*".join(re.escape(part) for part in re.split(r",\s*", years))
+    return re.compile(rf"(?<![A-Za-z]){name}\s*[,，:]\s*{year}(?![A-Za-z0-9])")
+
+
+def _restore_items_inside(inner: str, items: dict[str, str]) -> tuple[str, bool]:
+    patterns = [
+        (pattern, item)
+        for item in sorted(items.values(), key=len, reverse=True)
+        if (pattern := _flexible_item_pattern(item)) is not None
+    ]
+    found: list[tuple[int, int, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for pattern, item in patterns:
+        for match in pattern.finditer(inner):
+            span = match.span()
+            if any(start < span[1] and span[0] < end for start, end in occupied):
+                continue
+            occupied.append(span)
+            if match.group() != item:
+                found.append((span[0], span[1], item))
+    if not found:
+        return inner, False
+    parts: list[str] = []
+    offset = 0
+    for start, end, item in sorted(found):
+        parts.extend((inner[offset:start], item))
+        offset = end
+    parts.append(inner[offset:])
+    return "".join(parts), True
+
+
+def restore_parenthetical_citations(source: str, target: str) -> str:
+    """还原括号内的作者年份引用，不改写括号外的叙述，也不补回模型漏掉的另一条引文。"""
+    groups: dict[str, str] = {}
+    items: dict[str, str] = {}
+    for start, end in _parenthetical_spans(source):
+        group = source[start:end]
+        if key := _author_year_key(group):
+            groups.setdefault(key, group)
+        for match in _AUTHOR_YEAR_ITEM_RAW.finditer(group[1:-1]):
+            item = match.group()
+            if item_key := _citation_body_key(item):
+                items.setdefault(item_key, item)
+    if not groups and not items:
+        return target
+
+    parts: list[str] = []
+    offset = 0
+    for start, end in _parenthetical_spans(target):
+        group = target[start:end]
+        key = _author_year_key(group)
+        if key is not None and key in groups and group != groups[key]:
+            parts.extend((target[offset:start], groups[key]))
+            offset = end
+            continue
+        standalone = f"({items[key]})" if key is not None and key in items else ""
+        if standalone and group != standalone:
+            parts.extend((target[offset:start], standalone))
+            offset = end
+            continue
+        inner = group[1:-1]
+        if any(char in "()（）" for char in inner):
+            continue
+        replaced, changed = _restore_items_inside(inner, items)
+        if changed:
+            parts.extend((target[offset:start], group[0] + replaced + group[-1]))
+            offset = end
+    parts.append(target[offset:])
+    return "".join(parts)
+
+
 _URL = r"(?i:https?://|www\.)\S+"
 _URL_RE = re.compile(_URL)
 _CITATION_BOUNDARY = re.compile(rf"{_URL}|{_PLACEHOLDER.pattern}")
