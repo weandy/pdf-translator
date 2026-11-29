@@ -81,12 +81,53 @@ def test_short_named_citations_keep_grouped_and_repeated_links(tmp_path: Path) -
 
 @pytest.mark.parametrize(
     ("target", "expected"),
-    [("见表21。另见[21]", ("21", 0)), ("见表21", ("21", 0)), ("另见[21]", ("", 0))],
+    [
+        ("见表21。另见[21]", ("21", 0)),
+        ("见表21", ("21", 0)),
+        ("另见[21]", ("", 0)),
+        ("（见表21）", ("21", 0)),
+        ("(see Table 21)", ("21", 0)),
+        ("(see <i>Table</i> 21)", ("21", 0)),
+        ("[21]（见表21）", ("21", 1)),
+        ("(see Table 21 [21])", ("21", 0)),
+        ("（见图21）", ("21", 0)),
+        ("(see Fig. 21)", ("21", 0)),
+        ("（见第21节）", ("21", 0)),
+        ("（见公式21）", ("21", 0)),
+        ("（21 节）", ("21", 0)),
+        ("（见第21章）", ("21", 0)),
+        ("21 measurements, see Tables 21", ("21", 1)),
+        ("(stab 21, see<m1/><b>Tabs.</b> 21)", ("21", 1)),
+        ("(21)", ("", 0)),
+        ("（21）", ("", 0)),
+        ("(15, 21)", ("", 0)),
+        ("（例如：21）", ("", 0)),
+        ("（文献21）", ("", 0)),
+        ("(notable 21)", ("", 0)),
+        ("(stab 21)", ("", 0)),
+        ("(no<i>table</i> 21)", ("", 0)),
+        ("［21］", ("", 0)),
+        ("<sup>21</sup>", ("", 0)),
+        ("（参见[21]）", ("", 0)),
+        ("(Smith, 2021)", ("", 0)),
+        ("［见图21］（表<sup>21</sup>）（文献21节）", ("", 0)),
+        ("[see [1] and Table 21]", ("", 0)),
+        ("(see (details), 21)", ("", 0)),
+        ("共计21次", ("21", 0)),
+    ],
 )
 def test_short_named_table_link_uses_table_number(tmp_path: Path, target: str, expected: tuple[str, int]) -> None:
-    links = _short_named_links(tmp_path / "numbered-table.pdf", "See Table 21 for details.", ("21",))
+    links = _short_named_links(tmp_path / "numbered-table.pdf", "(see Table 21)", ("21",))
     assert [(link.anchor, link.kind, link.dest_page) for link in links] == [("21", "r21", 1)]
     assert _found(locate(links, {"b1": target})) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("kind", "target"), [("r21", "[21]"), ("cite", "仅见[12]"), ("page", "第21页"), ("Hfootnote", "正文21")]
+)
+def test_whole_link_respects_filtered_numbers(kind: str, target: str) -> None:
+    link = _link("21", kind=kind).model_copy(update={"whole": True})
+    assert _found(locate([link], {"b1": target})) == [("", 0)]
 
 
 def test_short_named_citation_uses_source_superscript(tmp_path: Path) -> None:

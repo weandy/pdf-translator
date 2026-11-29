@@ -37,6 +37,13 @@ _REF_LABELS = {
     "corollary cor": "推论{}",
 }
 _REF_NAMES = {name: label for names, label in _REF_LABELS.items() for name in names.split()}
+_REF_PREFIX = re.compile(
+    rf"(?:(?a:\b(?:{'|'.join(_REF_NAMES)})s?\.?)|图|表|节|式|方程|算法|附录|定理|引理|命题|定义|推论|章|例)\s*$",
+    re.I,
+)
+_REF_SUFFIX = re.compile(r"\s*[章节]")
+_SQUARE_BRACKETS = re.compile(r"[\[\]［］]")
+_PARENTHESES = re.compile(r"[()（）]")
 _REF_ANCHOR = re.compile(rf"({'|'.join(_REF_NAMES)})\.?(\d+(?:[.-]\d+)*[a-z]?|[A-Z](?:\.\d+)*)", re.I)
 _LABELS = "图表节式算法附录定理引理推论定义章例"  # 中文译文里图表、章节编号前面的字
 SKIP_DESTS = ("page",)  # 页码跳转：编号很短，译文里容易配错，不加
@@ -76,9 +83,11 @@ def compact(text: str) -> str:
     return _SPACE.sub("", _PLACEHOLDER.sub("", text))
 
 
-def _compact_with_sup(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """返回紧凑文本以及各 <sup>...</sup> 映射到紧凑文本上的 [lo, hi) 区间列表。"""
+def _prepare_text(text: str) -> tuple[str, list[tuple[int, int]], str, list[int]]:
+    """上标区间使用紧凑坐标；offsets 将紧凑坐标映射回保留词间空白的文本。"""
     out: list[str] = []
+    spaced: list[str] = []
+    offsets: list[int] = []
     sup_ranges: list[tuple[int, int]] = []
     depth = 0
     sup_start: int | None = None
@@ -96,13 +105,17 @@ def _compact_with_sup(text: str) -> tuple[str, list[tuple[int, int]]]:
                 if depth == 0:
                     sup_start = len(out)
                 depth += 1
-        elif (token.startswith("<") and token.endswith(">")) or token.isspace():
+        elif token.isspace() or token.startswith("<m"):
+            spaced.append(" ")
+        elif token.startswith("<") and token.endswith(">"):
             continue
         else:
+            offsets.append(len(spaced))
+            spaced.append(token)
             out.append(token)
     if depth > 0 and sup_start is not None and len(out) > sup_start:
         sup_ranges.append((sup_start, len(out)))
-    return "".join(out), sup_ranges
+    return "".join(out), sup_ranges, "".join(spaced), offsets
 
 
 _Box = tuple[float, float, float, float]
@@ -313,19 +326,19 @@ def _numbers(text: str, number: str) -> list[int]:
     return [m.start() for m in pat.finditer(text)]
 
 
-def _in_brackets(text: str, pos: int) -> bool:
-    """pos 是否在一对括号里：编号引用用方括号，作者-年份引用用圆括号（译文里可能是全角）。
+def _inside_delimiters(text: str, pos: int, marks: re.Pattern[str]) -> bool:
+    depth = 0
+    for mark in marks.finditer(text, 0, pos):
+        depth = depth + 1 if mark[0] in "[［(（" else max(0, depth - 1)
+    if depth:
+        return True
+    # 跨栏段落的左括号可能在上一块，只看到随后的右括号也算。
+    following = marks.search(text, pos)
+    return following is not None and following[0] in "]］)）"
 
-    跨栏段落拆成几块后，左括号可能在上一块里，所以只看到右括号（中间没有左括号）也算。
-    """
-    for opens, closes in (("[［", "]］"), ("(（", ")）")):
-        left = max(text.rfind(c, 0, pos) for c in opens)
-        if left >= 0 and max(text.rfind(c, 0, pos) for c in closes) < left:
-            return True
-        rights = [i for c in closes if (i := text.find(c, pos)) >= 0]
-        if left < 0 and rights and not any(text.find(c, pos, min(rights)) >= 0 for c in opens):
-            return True
-    return False
+
+def _in_brackets(text: str, pos: int) -> bool:
+    return _inside_delimiters(text, pos, _SQUARE_BRACKETS) or _inside_delimiters(text, pos, _PARENTHESES)
 
 
 def _in_sup(sup_ranges: Sequence[tuple[int, int]], pos: int, length: int) -> bool:
@@ -339,7 +352,17 @@ def _has_cite_prefix(text: str, pos: int) -> bool:
     return pos > 0 and _CITE_PREFIX.search(text, max(pos - 48, 0), pos) is not None
 
 
-def _literal_candidates(link: PdfLink, text: str, sup_ranges: Sequence[tuple[int, int]]) -> tuple[str, list[int]]:
+def _short_numbered_ref(kind: str, core: str) -> bool:
+    return core.isdecimal() and kind.casefold() == f"r{core}"
+
+
+def _literal_candidates(
+    link: PdfLink,
+    text: str,
+    sup_ranges: Sequence[tuple[int, int]],
+    spaced: str | None = None,
+    offsets: Sequence[int] = (),
+) -> tuple[str, list[int]]:
     """（要加链接的文字, 它在 text 里可能的位置）。"""
     if link.uri:  # 先找完整网址（链接文字可能被换行截断、带着脚注编号或句末标点），再找去掉协议的网址、链接文字
         for core in (link.uri, re.sub(r"^(?:https?://|mailto:)", "", link.uri), compact(link.anchor).rstrip(".,;)）")):
@@ -366,15 +389,24 @@ def _literal_candidates(link: PdfLink, text: str, sup_ranges: Sequence[tuple[int
                 for p in spots
                 if _in_brackets(text, p) or _in_sup(sup_ranges, p, len(core)) or _has_cite_prefix(text, p)
             ]
+        if _short_numbered_ref(link.kind, core):
+            words = text if spaced is None else spaced
+            labelled, outside = [], []
+            for p in spots:
+                start = offsets[p] if offsets else p
+                if _inside_delimiters(text, p, _SQUARE_BRACKETS) or _in_sup(sup_ranges, p, len(core)):
+                    continue
+                if _has_cite_prefix(words, start):
+                    continue
+                end = offsets[p + len(core) - 1] + 1 if offsets else p + len(core)
+                if _REF_PREFIX.search(words, 0, start) or _REF_SUFFIX.match(words, end):
+                    labelled.append(p)
+                elif not _inside_delimiters(text, p, _PARENTHESES):
+                    outside.append(p)
+            if labelled:
+                return core, labelled
+            spots = outside
         labelled = [p for p in spots if any(c in _LABELS for c in text[max(p - 3, 0) : p])]
-        if core.isdecimal() and link.kind.casefold() == f"r{core}":
-            # 方括号等引文位置也要从标签候选中排除，例如“见表另参[21]”。
-            plain = [
-                p
-                for p in spots
-                if not (_in_brackets(text, p) or _in_sup(sup_ranges, p, len(core)) or _has_cite_prefix(text, p))
-            ]
-            return core, [p for p in labelled if p in plain] or plain
         return core, labelled or spots
     if link.kind == "cite" and (sup_tail := re.fullmatch(r"[A-Za-z](\d{1,3})", core)):
         # APS/REVTeX 等 1pt 扁平上标链接框常擦到前一个词尾字母（如 s37、O2），仅在上标区间内回退匹配数字。
@@ -389,8 +421,14 @@ def _literal_candidates(link: PdfLink, text: str, sup_ranges: Sequence[tuple[int
     return core, spots
 
 
-def _candidates(link: PdfLink, text: str, sup_ranges: Sequence[tuple[int, int]]) -> list[tuple[int, str]]:
-    core, positions = _literal_candidates(link, text, sup_ranges)
+def _candidates(
+    link: PdfLink,
+    text: str,
+    sup_ranges: Sequence[tuple[int, int]],
+    spaced: str | None = None,
+    offsets: Sequence[int] = (),
+) -> list[tuple[int, str]]:
+    core, positions = _literal_candidates(link, text, sup_ranges, spaced, offsets)
     ref = _REF_ANCHOR.fullmatch(core) if not link.uri and link.kind != "cite" else None
     if not ref:
         return [(p, core) for p in positions]
@@ -414,12 +452,18 @@ def locate(
     out = [link.model_copy() for link in links]
     used: dict[str, set[tuple[int, int]]] = {}
     last: dict[str, int] = {}
-    prepared = {bid: _compact_with_sup(raw) for bid, raw in pieces.items()}
+    prepared = {bid: _prepare_text(raw) for bid, raw in pieces.items()}
 
     def take(link: PdfLink, block_id: str) -> bool:
-        text, sup_ranges = prepared.get(block_id, ("", []))
-        spots = _candidates(link, text, sup_ranges)
-        if not spots and link.whole and block_id == link.block_id and text:  # 整块链接（如译成中文的按钮）
+        if block_id not in prepared:
+            return False
+        text, sup_ranges, spaced, offsets = prepared[block_id]
+        spots = _candidates(link, text, sup_ranges, spaced, offsets)
+        if not spots and link.whole and block_id == link.block_id and text:
+            if link.kind == "cite" or link.kind in SKIP_DESTS or link.kind in _FOOTNOTE_DESTS:
+                return False
+            if _short_numbered_ref(link.kind, compact(link.anchor).strip(_EDGE)):
+                return False
             spots = [(0, text)]
         taken = used.setdefault(block_id, set())
         free = [(p, word) for p, word in spots if not any(a < p + len(word) and p < b for a, b in taken)]
