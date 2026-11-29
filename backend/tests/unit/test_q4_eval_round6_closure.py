@@ -45,9 +45,9 @@ from pdftr.translation.service import (
 
 def test_r6_versions_bumped_and_prompt_version_unchanged():
     assert VALIDATION_VERSION == 8
-    assert LINKS_VERSION == 7
-    assert EXPORT_CACHE_VERSION == 17
-    assert PROMPT_VERSION == "v7"
+    assert LINKS_VERSION == 8
+    assert EXPORT_CACHE_VERSION == 18
+    assert PROMPT_VERSION == "v8"
 
 
 # ---- R6-1: 命名内部跳转（LINK_NAMED）与直接跳转（LINK_GOTO）纵坐标一致性（含导出与书签） ----

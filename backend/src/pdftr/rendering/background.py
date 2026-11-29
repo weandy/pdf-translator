@@ -4,9 +4,10 @@
 图片、表格线、独立公式、页眉页码都保留。阅读器在背景页上叠加译文。
 """
 
-from collections import defaultdict
-from collections.abc import Iterable
+from collections import defaultdict, deque
+from collections.abc import Iterable, Sequence
 from itertools import chain
+from math import ceil, floor
 from pathlib import Path
 from statistics import median
 
@@ -47,17 +48,12 @@ def paper_color(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[float, float, f
     return (r / 255, g / 255, b / 255)
 
 
-def _glyph_rows_with_text(
-    page: pymupdf.Page, clip: pymupdf.Rect | None = None
-) -> Iterable[list[tuple[Rect, str]]]:
+def _glyph_rows_with_text(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> Iterable[list[tuple[Rect, str]]]:
     text = page.get_textpage(clip=clip, flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
     for block in text.extractRAWDICT()["blocks"]:
         for line in block.get("lines", []):
             items = [
-                (Rect.of(ch["bbox"]), ch["c"])
-                for span in line["spans"]
-                for ch in span["chars"]
-                if ch["c"].strip()
+                (Rect.of(ch["bbox"]), ch["c"]) for span in line["spans"] for ch in span["chars"] if ch["c"].strip()
             ]
             if items:
                 if abs(line["dir"][1]) < 0.01:
@@ -134,10 +130,7 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
                     f.located
                     and f.bbox.area > 0
                     and (
-                        f.bbox.x0 < shrunk.x0
-                        or f.bbox.y0 < shrunk.y0
-                        or f.bbox.x1 > shrunk.x1
-                        or f.bbox.y1 > shrunk.y1
+                        f.bbox.x0 < shrunk.x0 or f.bbox.y0 < shrunk.y0 or f.bbox.x1 > shrunk.x1 or f.bbox.y1 > shrunk.y1
                     )
                 ):
                     overflows[b.page].append(f.bbox)
@@ -266,6 +259,144 @@ def _trim_formula_edges(pix: pymupdf.Pixmap, zoom: float) -> pymupdf.Pixmap:
     return pymupdf.Pixmap(pymupdf.csRGB, pix.width, height - top, kept + bytes(bottom * stride), True)
 
 
+def _strip_neighbor_ink(
+    pix: pymupdf.Pixmap,
+    clip: pymupdf.Rect,
+    ext_glyphs: Sequence[tuple[str, pymupdf.Rect]],
+    zoom: float,
+) -> pymupdf.Pixmap:
+    """按 2D 外部邻字侵入区域清除贴边连通残墨分量，保留公式主体与独立小笔画。"""
+    w, h = pix.width, pix.height
+    if not ext_glyphs or w <= 2 or h <= 2 or clip.width <= 0 or clip.height <= 0:
+        return pix
+    data, stride = pix.samples, pix.stride
+    sx, sy = w / clip.width, h / clip.height
+    pad = 0.6
+    side_boxes: dict[str, list[tuple[int, int, int, int]]] = {"top": [], "bottom": [], "left": [], "right": []}
+    for side, rect in ext_glyphs:
+        if side == "top" and rect.y1 < clip.y0 - 0.8:
+            continue
+        if side == "bottom" and rect.y0 > clip.y1 + 0.8:
+            continue
+        if side == "left" and rect.x1 < clip.x0 - 0.8:
+            continue
+        if side == "right" and rect.x0 > clip.x1 + 0.8:
+            continue
+        gx0 = floor((rect.x0 - pad - clip.x0) * sx)
+        gx1 = ceil((rect.x1 + pad - clip.x0) * sx) - 1
+        gy0 = floor((rect.y0 - pad - clip.y0) * sy)
+        gy1 = ceil((rect.y1 + pad - clip.y0) * sy) - 1
+        if gx1 < 0 or gx0 >= w or gy1 < 0 or gy0 >= h:
+            continue
+        side_boxes[side].append((max(0, gx0), max(0, gy0), min(w - 1, gx1), min(h - 1, gy1)))
+    if not any(side_boxes.values()):
+        return pix
+
+    def is_ink(x: int, y: int) -> bool:
+        idx = y * stride + x * 4
+        r, g, b, a = data[idx], data[idx + 1], data[idx + 2], data[idx + 3]
+        return a >= 12 and a - min(r, g, b) >= 12
+
+    v_depth = min(max(4, round(1.8 * zoom)), max(1, int(0.35 * h)))
+    h_depth = min(max(5, round(1.6 * zoom)), max(1, int(0.25 * w)))
+    cleared: set[tuple[int, int]] = set()
+    neighbors = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))
+
+    for side in ("top", "bottom", "left", "right"):
+        boxes = side_boxes[side]
+        if not boxes:
+            continue
+        seen: set[tuple[int, int]] = set()
+        if side in ("top", "bottom"):
+            by = 0 if side == "top" else h - 1
+            seeds = [
+                (x, by)
+                for x in range(w)
+                if (x, by) not in cleared
+                and is_ink(x, by)
+                and any(bx0 <= x <= bx1 and by0 <= by <= by1 for bx0, by0, bx1, by1 in boxes)
+            ]
+        else:
+            bx = 0 if side == "left" else w - 1
+            seeds = [
+                (bx, y)
+                for y in range(h)
+                if (bx, y) not in cleared
+                and is_ink(bx, y)
+                and any(bx0 <= bx <= bx1 and by0 <= y <= by1 for bx0, by0, bx1, by1 in boxes)
+            ]
+        for seed in seeds:
+            if seed in seen:
+                continue
+            comp: list[tuple[int, int]] = []
+            queue = deque([seed])
+            seen.add(seed)
+            cx0 = cx1 = seed[0]
+            cy0 = cy1 = seed[1]
+            while queue:
+                px, py = queue.popleft()
+                comp.append((px, py))
+                cx0, cx1 = min(cx0, px), max(cx1, px)
+                cy0, cy1 = min(cy0, py), max(cy1, py)
+                for dx, dy in neighbors:
+                    nx, ny = px + dx, py + dy
+                    if (
+                        0 <= nx < w
+                        and 0 <= ny < h
+                        and (nx, ny) not in seen
+                        and (nx, ny) not in cleared
+                        and is_ink(nx, ny)
+                    ):
+                        seen.add((nx, ny))
+                        queue.append((nx, ny))
+            if side == "top":
+                safe = cy1 < v_depth and all(
+                    any(bx0 - 1 <= px <= bx1 + 1 for bx0, _, bx1, _ in boxes) for px, _ in comp
+                )
+            elif side == "bottom":
+                safe = (h - 1 - cy0) < v_depth and all(
+                    any(bx0 - 1 <= px <= bx1 + 1 for bx0, _, bx1, _ in boxes) for px, _ in comp
+                )
+            elif side == "left":
+                safe = cx1 < h_depth and all(
+                    any(by0 - 1 <= py <= by1 + 1 for _, by0, _, by1 in boxes) for _, py in comp
+                )
+            else:
+                safe = (w - 1 - cx0) < h_depth and all(
+                    any(by0 - 1 <= py <= by1 + 1 for _, by0, _, by1 in boxes) for _, py in comp
+                )
+            if safe:
+                cleared.update(comp)
+
+    if not cleared:
+        return pix
+    buf = bytearray(data)
+    for px, py in cleared:
+        idx = py * stride + px * 4
+        buf[idx : idx + 4] = b"\x00\x00\x00\x00"
+    if stride == w * 4:
+        return pymupdf.Pixmap(pymupdf.csRGB, w, h, bytes(buf), True)
+    packed = b"".join(buf[y * stride : y * stride + w * 4] for y in range(h))
+    return pymupdf.Pixmap(pymupdf.csRGB, w, h, packed, True)
+
+
+def _formula_pixmap(
+    page: pymupdf.Page, clip: pymupdf.Rect, zoom: float, redactions: list[pymupdf.Rect]
+) -> pymupdf.Pixmap:
+    matrix = pymupdf.Matrix(zoom, zoom)
+    page_no = page.number
+    if not redactions or page_no is None:
+        return page.get_pixmap(matrix=matrix, clip=clip, colorspace=pymupdf.csRGB, alpha=True)
+    # 邻字与公式笔画相接时，单凭位图无法拆开。用框外字形部分定位，在临时页上移除整字。
+    with pymupdf.open() as copy:
+        copy.insert_pdf(page.parent, from_page=page_no, to_page=page_no, links=False, annots=False, widgets=False)
+        clean = copy[0]
+        for rect in redactions:
+            clean.add_redact_annot(rect, fill=(), cross_out=False)
+        clean.apply_redactions(images=_IMAGE_NONE, graphics=_LINE_ART_NONE, text=_TEXT_REMOVE)
+        return clean.get_pixmap(matrix=matrix, clip=clip, colorspace=pymupdf.csRGB, alpha=True)
+
+
 def crop_formula(page: pymupdf.Page, bbox: Rect, zoom: float = 4.0) -> tuple[bytes, float, float] | None:
     """裁图及其实际宽高（pt），给边缘抗锯齿留水平 0.3pt、垂直 0.25pt。"""
     clip = pymupdf.Rect(bbox.x0 - 0.3, bbox.y0 - 0.25, bbox.x1 + 0.3, bbox.y1 + 0.25) & page.rect
@@ -274,19 +405,41 @@ def crop_formula(page: pymupdf.Page, bbox: Rect, zoom: float = 4.0) -> tuple[byt
     # 只需检查同一行附近的字，查询框多留出字高，确保紧邻的完整字框可提取。
     margin = max(16.0, bbox.height)
     search = pymupdf.Rect(clip.x0 - margin, clip.y0 - margin, clip.x1 + margin, clip.y1 + margin)
+    ext_glyphs: list[tuple[str, pymupdf.Rect]] = []
+    redaction_candidates: list[pymupdf.Rect] = []
+    protected: list[pymupdf.Rect] = []
     for ch in chain.from_iterable(_glyph_rows(page, search)):
         x, y = ch.center
+        glyph_box = pymupdf.Rect(ch.x0, ch.y0, ch.x1, ch.y1)
+        if bbox.contains_point(x, y):
+            protected.append(glyph_box)
         if ch.y0 < bbox.y1 and ch.y1 > bbox.y0:
             if x < bbox.x0:
                 clip.x0 = max(clip.x0, min(ch.x1, bbox.x0))
+                ext_glyphs.append(("left", glyph_box))
+                if ch.x1 > bbox.x0 + 0.5:
+                    redaction_candidates.append(pymupdf.Rect(ch.x0, ch.y0, x, ch.y1))
             elif x > bbox.x1:
                 clip.x1 = min(clip.x1, max(ch.x0, bbox.x1))
+                ext_glyphs.append(("right", glyph_box))
+                if ch.x0 < bbox.x1 - 0.5:
+                    redaction_candidates.append(pymupdf.Rect(x, ch.y0, ch.x1, ch.y1))
         if ch.x0 < bbox.x1 and ch.x1 > bbox.x0:
-            if y < bbox.y0 and ch.y1 <= bbox.y0 + 0.5:
-                clip.y0 = max(clip.y0, min(ch.y1 + 0.2, bbox.y0))
-            elif y > bbox.y1 and ch.y0 >= bbox.y1 - 0.5:
-                clip.y1 = min(clip.y1, max(ch.y0 - 0.2, bbox.y1))
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csRGB, alpha=True)
+            if y < bbox.y0:
+                if ch.y1 <= bbox.y0 + 0.5:
+                    clip.y0 = max(clip.y0, min(ch.y1 + 0.2, bbox.y0))
+                    ext_glyphs.append(("top", glyph_box))
+                else:
+                    redaction_candidates.append(pymupdf.Rect(ch.x0, ch.y0, ch.x1, y))
+            elif y > bbox.y1:
+                if ch.y0 >= bbox.y1 - 0.5:
+                    clip.y1 = min(clip.y1, max(ch.y0 - 0.2, bbox.y1))
+                    ext_glyphs.append(("bottom", glyph_box))
+                else:
+                    redaction_candidates.append(pymupdf.Rect(ch.x0, y, ch.x1, ch.y1))
+    redactions = [rect for rect in redaction_candidates if not any(rect.intersects(box) for box in protected)]
+    pix = _formula_pixmap(page, clip, zoom, redactions)
+    pix = _strip_neighbor_ink(pix, clip, ext_glyphs, zoom)
     pix = _trim_formula_edges(pix, zoom)
     return pix.tobytes("png"), pix.width / zoom, pix.height / zoom
 

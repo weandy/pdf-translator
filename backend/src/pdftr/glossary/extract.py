@@ -61,6 +61,10 @@ _GENERIC_UNIGRAM_WORDS = frozenset({
     "model", "models", "network", "networks", "net", "nets", "layer", "layers", "deep", "deeper", "depth",
     "training", "learning", "problem", "problems", "error", "errors", "accuracy",
     "complexity", "plain", "optimize", "optimization", "performance", "communication", "dataset", "datasets",
+    "input", "inputs", "output", "outputs", "value", "values", "step", "steps", "time", "times",
+    "size", "sizes", "rate", "rates", "cost", "costs", "score", "scores", "number", "numbers",
+    "case", "cases", "type", "types", "level", "levels", "way", "ways", "part", "parts",
+    "task", "tasks", "point", "points",
 })  # fmt: skip
 
 PROMPT = """阅读下面的论文信息，按顺序输出：
@@ -72,6 +76,11 @@ PROMPT = """阅读下面的论文信息，按顺序输出：
 3. 之后抽取需要全文统一译法的专业术语，最多 45 个，每行「英文=中文」：
    - 收入概念、方法、指标，以及本文高频出现、有多种译法的核心领域对象词（如 job、instance、operation、agent、node）。
      不收章节名和与本文领域无关的普通词汇。
+   - 不把通用程度或评价修饰短语（如 state-of-the-art、large-scale、high-performance）固化为冗长名词串
+     （如「当前最优水平」），以免作定语时造成叠词；确需统一时用可自然修饰名词的简练译法或省略。
+   - 文中反复出现的核心技术机制、实验对照变体与子单位名称（含带连字符或拼写变体，如正则化方法、切分单位、
+     对照模型配置名），须统一给出一条规范译法；学界通行保留英文原词的技术名（如 dropout、softmax）
+     输出「英文=英文」，避免正文混译。
    - 按术语在摘要或正文中的写法输出，避免沿用标题的大写格式。
    - 模型、架构（如 Transformer、BERT、ResNet）及应保留原文的方法和数据集名，输出「英文=英文」。
    - 仅在操作系统/Linux 权限语境下保留 root、sudo、系统调用名与命令行标识符原文

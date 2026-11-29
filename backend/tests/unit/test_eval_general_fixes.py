@@ -1,0 +1,220 @@
+"""通用性修复回归测试：公式 2D 邻字残墨清除、单语失效链接清理、术语泛词过滤与提示词 v8 规则。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pymupdf
+
+from pdftr.domain.geometry import Rect
+from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page, PageKind, Segment, SegmentStatus, Span
+from pdftr.glossary.extract import PROMPT as EXTRACT_PROMPT
+from pdftr.glossary.extract import frequent_candidates
+from pdftr.pipeline.usecases import EXPORT_CACHE_VERSION
+from pdftr.rendering.background import _strip_neighbor_ink, crop_formula, make_background
+from pdftr.rendering.export import export_pdf_to_path
+from pdftr.translation.prompt import PROMPT_VERSION, RULES
+
+
+def _ink_pixmap(width: int, height: int, boxes: list[tuple[int, int, int, int]]) -> pymupdf.Pixmap:
+    buf = bytearray(width * height * 4)
+    for bx0, by0, bx1, by1 in boxes:
+        for y in range(max(0, by0), min(height, by1)):
+            for x in range(max(0, bx0), min(width, bx1)):
+                idx = (y * width + x) * 4
+                buf[idx : idx + 4] = b"\x18\x18\x18\xff"
+    return pymupdf.Pixmap(pymupdf.csRGB, width, height, bytes(buf), True)
+
+
+def _row_inks(pix: pymupdf.Pixmap) -> list[int]:
+    data, stride = pix.samples, pix.stride
+    return [
+        sum(
+            1
+            for x in range(pix.width)
+            if data[y * stride + x * 4 + 3] >= 12
+            and data[y * stride + x * 4 + 3] - min(data[y * stride + x * 4 : y * stride + x * 4 + 3]) >= 12
+        )
+        for y in range(pix.height)
+    ]
+
+
+def _col_inks(pix: pymupdf.Pixmap) -> list[int]:
+    data, stride = pix.samples, pix.stride
+    return [
+        sum(
+            1
+            for y in range(pix.height)
+            if data[y * stride + x * 4 + 3] >= 12
+            and data[y * stride + x * 4 + 3] - min(data[y * stride + x * 4 : y * stride + x * 4 + 3]) >= 12
+        )
+        for x in range(pix.width)
+    ]
+
+
+def test_strip_neighbor_ink_clears_2d_edge_specks_while_protecting_formula_strokes() -> None:
+    clip = pymupdf.Rect(100.0, 200.0, 140.0, 212.0)  # 40x12 pt -> 160x48 px @ 4x
+    ext_glyphs = [
+        ("top", pymupdf.Rect(108.0, 190.0, 114.0, 200.2)),  # x:[32..56], y:[0..1]
+        ("left", pymupdf.Rect(94.0, 202.0, 100.3, 210.0)),  # x:[0..1], y:[8..40]
+    ]
+    # 左边第 0-1px 残墨、顶边 x=[36..44] 仅 1px 残墨、右上方 y=[2..18] 独立公式上标 + 中央公式主体
+    pix = _ink_pixmap(
+        160,
+        48,
+        [
+            (0, 16, 2, 24),
+            (36, 0, 44, 1),
+            (120, 2, 134, 18),
+            (14, 10, 110, 40),
+        ],
+    )
+    cleaned = _strip_neighbor_ink(pix, clip, ext_glyphs, zoom=4.0)
+    rows = _row_inks(cleaned)
+    cols = _col_inks(cleaned)
+    assert rows[0] == 0
+    assert cols[0] == 0 and cols[1] == 0
+    assert all(rows[2:18])
+    assert all(cols[14:110])
+
+    # 没有对应外邻字覆盖时原样保留边缘笔画；超出深度门槛的主体连通笔画也不误删。
+    assert _row_inks(_strip_neighbor_ink(pix, clip, [], zoom=4.0))[0] > 0
+    deep_pix = _ink_pixmap(160, 48, [(36, 0, 48, 22), (14, 10, 110, 40)])
+    assert _row_inks(_strip_neighbor_ink(deep_pix, clip, ext_glyphs, zoom=4.0))[0] > 0
+
+
+def test_crop_formula_removes_top_and_left_neighbor_specks_on_real_pdf(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "neighbor_speck.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=300)
+        page.insert_text((100, 101.0), "yyyyyyyyyyyy", fontsize=10)
+        page.insert_text((92.6, 110.5), "m", fontsize=10)
+        page.insert_text((100.0, 110.5), "(x + 2)", fontsize=10)
+        pdf.save(pdf_path)
+
+    with pymupdf.open(pdf_path) as pdf:
+        page = pdf[0]
+        raw = page.get_textpage(flags=pymupdf.TEXT_PRESERVE_WHITESPACE).extractRAWDICT()
+        chars = [
+            (ch["c"], Rect.of(ch["bbox"]))
+            for b in raw["blocks"]
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            for ch in sp.get("chars", [])
+            if ch["c"].strip()
+        ]
+        lp = next(box for ch, box in chars if ch == "(" and box.y1 > 105)
+        rp = next(box for ch, box in chars if ch == ")" and box.y1 > 105)
+        formula_box = Rect(x0=lp.x0, y0=lp.y0, x1=rp.x1, y1=rp.y1)
+        clip = pymupdf.Rect(formula_box.x0, formula_box.y0, formula_box.x1, formula_box.y1)
+        raw_crop = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(4, 4), alpha=True)
+        assert _row_inks(raw_crop)[0] and _col_inks(raw_crop)[0]
+        cropped = crop_formula(page, formula_box, zoom=4.0)
+        assert cropped is not None
+        pix = pymupdf.Pixmap(cropped[0])
+        rows = _row_inks(pix)
+        cols = _col_inks(pix)
+        assert rows[0] == 0
+        assert cols[0] == 0
+        assert sum(rows) > 0
+        with pymupdf.open() as clean:
+            clean_page = clean.new_page(width=400, height=300)
+            clean_page.insert_text((100.0, 110.5), "(x + 2)", fontsize=10)
+            baseline = crop_formula(clean_page, formula_box, zoom=4.0)
+            assert baseline is not None
+            assert sum(pix.samples[3::4]) == sum(pymupdf.Pixmap(baseline[0]).samples[3::4])
+
+
+def test_mono_export_strips_broken_named_links_and_keeps_valid_links(tmp_path: Path) -> None:
+    assert EXPORT_CACHE_VERSION == 18
+    orig_pdf = tmp_path / "orig.pdf"
+    bg_pdf = tmp_path / "bg.pdf"
+    out_mono = tmp_path / "mono.pdf"
+
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=400, height=300)
+        pdf.new_page(width=400, height=300)
+        p0, p1 = pdf[0], pdf[1]
+        p0.insert_text((40, 80), "Body paragraph [1].", fontsize=10)
+        p0.insert_text((40, 180), "Table cell [missing] and site.", fontsize=10)
+        p1.insert_text((40, 60), "[1] Valid reference.", fontsize=10)
+        # 块内有效链接（p0 -> p1）
+        (source_anchor,) = p0.search_for("[1]")
+        p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": source_anchor, "page": 1, "to": pymupdf.Point(40, 60)})
+        # 块外合法 URI 链接
+        p0.insert_link(
+            {"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(160, 170, 210, 185), "uri": "https://example.org"}
+        )
+        # 块外无命名目标坏链（与原稿表格中无法解析的 cite.* 命名链接同构）
+        bad_xref = pdf.get_new_xref()
+        pdf.update_object(bad_xref, "<< /Type /Annot /Subtype /Link /Rect [95 115 145 130] /Dest (cite.missing) >>")
+        annots_raw = pdf.xref_get_key(p0.xref, "Annots")[1]
+        inner = annots_raw.strip()[1:-1].strip()
+        pdf.xref_set_key(p0.xref, "Annots", f"[{inner} {bad_xref} 0 R]")
+        pdf.save(orig_pdf)
+
+    blk = Block(
+        id="p0-b0",
+        page=0,
+        type=BlockType.TEXT,
+        bbox=Rect(x0=35.0, y0=65.0, x1=320.0, y1=95.0),
+        order=0,
+        spans=[Span(text="Body paragraph [1].", bbox=Rect(x0=35.0, y0=65.0, x1=320.0, y1=95.0), size=10.0)],
+        style=BlockStyle(font_size=10.0),
+        translatable=True,
+    )
+    doc = Document(
+        job_id="links-check",
+        pages=[
+            Page(index=0, width=400, height=300, kind=PageKind.NATIVE, blocks=[blk]),
+            Page(index=1, width=400, height=300, kind=PageKind.NATIVE, blocks=[]),
+        ],
+    )
+    seg = Segment(
+        id="s0",
+        job_id="links-check",
+        block_ids=["p0-b0"],
+        source="Body paragraph [1].",
+        target="正文段落[1]。",
+        status=SegmentStatus.DONE,
+    )
+    make_background(orig_pdf, [blk], bg_pdf)
+    overflow = export_pdf_to_path(orig_pdf, bg_pdf, doc, [seg], mode="mono", out=out_mono)
+    assert overflow == []
+
+    with pymupdf.open(out_mono) as mono:
+        page = mono[0]
+        links = page.get_links()
+        assert all(lk.get("nameddest") != "cite.missing" for lk in links)
+        assert any(lk.get("kind") == pymupdf.LINK_URI and lk.get("uri") == "https://example.org" for lk in links)
+        (goto,) = [lk for lk in links if lk.get("kind") == pymupdf.LINK_GOTO]
+        (translated_anchor,) = page.search_for("[1]")
+        assert goto["page"] == 1
+        assert goto["from"].intersects(translated_anchor)
+
+
+def test_frequent_candidates_filters_cross_discipline_generic_words_without_dropping_domain_terms() -> None:
+    generics = (
+        "input. output. value. cost. score. step. time. size. rate. number. case. type. level. way. part. task. point."
+    )
+    texts = (
+        [generics] * 10
+        + ["input sequence and training cost drive dropout regularization."] * 5
+        + ["quantum field. gauge group. state. kernel. ring. Field. Group. State. Kernel. Ring."] * 5
+    )
+    got = frequent_candidates(texts)
+    for generic in ("input", "output", "value", "cost", "score", "step", "size", "rate", "number", "task", "point"):
+        assert generic not in got
+    assert "dropout" in got
+    assert "input sequence" in got and "training cost" in got
+    for domain_word in ("field", "group", "state", "kernel", "ring"):
+        assert domain_word in got
+
+
+def test_prompt_v8_and_extract_prompt_include_general_fidelity_rules() -> None:
+    assert PROMPT_VERSION == "v8"
+    assert "长句衔接" in RULES and "显式补出主语" in RULES
+    assert "by a factor of k" in RULES and "magnitude" in RULES
+    assert "避重与避撞车" in RULES and "动宾结构自然化" in RULES
+    assert "state-of-the-art" in EXTRACT_PROMPT
+    assert "学界通行保留英文原词的技术名" in EXTRACT_PROMPT

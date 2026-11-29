@@ -1,4 +1,4 @@
-"""批次 D 生产入口守护测试：确认未达标前生产仍严守 v7 默认行为、缓存语义与双入口一致。"""
+"""批次 D 生产入口守护测试：确认生产严守当前提示词与缓存基线、双入口一致。"""
 
 from __future__ import annotations
 
@@ -24,20 +24,20 @@ from pdftr.translation.batching import VALIDATION_VERSION
 from pdftr.translation.prompt import PROMPT_VERSION, RULES
 from pdftr.translation.service import TranslateReport, cache_key
 
-_BASELINE_EXTRACT_SHA = "ee4f67a94676b2eab3fc34e9bfdea5df34c7142ece9e9d9289c6bed1f3821550"
-_BASELINE_RULES_SHA = "eb9a1afc2aa1f9c4c2011b9be366270538b656d7e14e22a3a30e28d5c9609556"
+_BASELINE_EXTRACT_SHA = "24a4c75e67474585b1e4fe1ca3fea48a2130369c5d3d535b2091c0e8554bef53"
+_BASELINE_RULES_SHA = "237832de70939740188d3a57dce54939511fcab4477d32d77cc3eca9145e83f2"
 _BASELINE_CACHE_GOLD = "14c5408c8783c2b4e7d0910dc43749963374a40cedb5e155981e9f496cda6f3d"
 
 
-def test_production_keeps_v7_prompts_and_invalidates_the_baseline_cache() -> None:
-    assert PROMPT_VERSION == "v7"
+def test_production_keeps_v8_prompts_and_invalidates_the_baseline_cache() -> None:
+    assert PROMPT_VERSION == "v8"
     assert VALIDATION_VERSION == 8
     assert hashlib.sha256(EXTRACT_PROMPT.encode("utf-8")).hexdigest() == _BASELINE_EXTRACT_SHA
     assert hashlib.sha256(RULES.encode("utf-8")).hexdigest() == _BASELINE_RULES_SHA
     gold_seg = Segment(id="s0", job_id="j0", block_ids=["p0-b0"], source="Inspect the sample.")
-    assert cache_key(gold_seg, "synthetic-model", {}, "default", validation_version=7) == _BASELINE_CACHE_GOLD
     current_key = cache_key(gold_seg, "synthetic-model", {}, "default")
     assert current_key == cache_key(gold_seg, "synthetic-model", {}, "default", validation_version=8)
+    assert current_key != cache_key(gold_seg, "synthetic-model", {}, "default", validation_version=7)
     assert current_key != _BASELINE_CACHE_GOLD
 
 

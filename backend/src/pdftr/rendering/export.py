@@ -581,11 +581,14 @@ def _merged_bounds(prev: Block, nxt: Block, bounds: Rect, members: set[str], nei
     return union
 
 
+def _segment_parts(seg: Segment) -> list[SegmentPart]:
+    return seg.parts or [SegmentPart(block_id=bid, chars=len(seg.source)) for bid in seg.block_ids[:1]]
+
+
 def _merge_render_parts(seg: Segment, blocks: dict[str, Block], by_page: dict[int, list[Block]]) -> list[_RenderGroup]:
-    parts = seg.parts or [SegmentPart(block_id=bid, chars=len(seg.source)) for bid in seg.block_ids[:1]]
     groups: list[_RenderGroup] = []
     prev = None
-    for part in parts:
+    for part in _segment_parts(seg):
         block = blocks.get(part.block_id)
         group = groups[-1] if groups else None
         if prev is not None and block is not None and group is not None and group.block is not None:
@@ -804,7 +807,7 @@ def _resolved_translated_rects(
 
 def page_links(original: Path, doc: Document, segments: list[Segment]) -> list[PdfLink]:
     """原文的全部链接（尚未在译文里定位）：译文块里的链接要在译文里重新定位。"""
-    return extract_links(original, doc, {part.block_id for seg in segments for part in seg.parts})
+    return extract_links(original, doc, {part.block_id for seg in segments for part in _segment_parts(seg)})
 
 
 def place_links(
@@ -868,11 +871,15 @@ def _export[T](
         placed, placed_images, overflow_pages = _typeset_all(src, translated, doc, segments, font_dir)
         translated.subset_fonts()  # 中文字体只保留用到的字形
         if mode == "mono":
-            # 去字时有些 PDF 里译文块内的旧链接没被删掉，停在原位置、下面已是别的译文：先删掉，再按译文位置补上
+            # 清除译文块内未被去字删掉的旧链接，以及原稿遗留的无有效目标坏链，再按译文位置补回有效链接
             stale = {(x.page, round(x.rect.x0), round(x.rect.y0)) for x in raw if x.block_id is not None}
             for page in translated:
                 for old in page.get_links():
-                    if (page.number, round(old["from"].x0), round(old["from"].y0)) in stale:
+                    target = old.get("page")
+                    broken_goto = old["kind"] in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED) and (
+                        target is None or not 0 <= target < len(translated)
+                    )
+                    if broken_goto or (page.number, round(old["from"].x0), round(old["from"].y0)) in stale:
                         page.delete_link(old)
             for link in links:  # 译文块外的链接在背景页里本来就在，只补块内的
                 if link.block_id is not None:
