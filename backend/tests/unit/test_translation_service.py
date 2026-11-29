@@ -829,11 +829,28 @@ def test_translated_context_in_an_ordinary_length_paragraph() -> None:
             "变暖（为CO2的81倍（IPCC，2021））。",
             "变暖（为CO2的81倍(IPCC, 2021)）。",
         ),
+        (
+            "Smith et al. discussed （Smith et al., 2020） and (Jones, 2021).",
+            "Smith等人讨论了(Smith et al., 2020)。",
+            "Smith等人讨论了（Smith et al., 2020）。",
+        ),
+        ("See (Smith et al., 2020).", "参见（Smith 等，2020）。", "参见(Smith et al., 2020)。"),
+        ("See (Smith et al. 2020).", "参见（Smith 等 2020）。", "参见(Smith et al. 2020)。"),
+        ("See （Smith et al., 2020; Jones, 2021）.", "参见（Smith 等，2020）。", "参见(Smith et al., 2020)。"),
+        (
+            "See （Smith et al., 2020） and (Jones, 2021).",
+            "见（综述(Smith 等，2020)与（Jones，2021）的结论）。",
+            "见（综述（Smith et al., 2020）与(Jones, 2021)的结论）。",
+        ),
+        ("See （Smith and Jones, 2020）.", "见(SmithandJones，2020)。", "见（Smith and Jones, 2020）。"),
+        ("See (Smith and Jones, 2020; Lee, 2021).", "见（SmithandJones，2020）。", "见(Smith and Jones, 2020)。"),
     ],
 )
 def test_restore_parenthetical_citations(source: str, target: str, expected: str) -> None:
-    assert restore_parenthetical_citations(source, target) == expected
-    assert restore_parenthetical_citations(source, expected) == expected
+    once = restore_parenthetical_citations(source, target)
+    twice = restore_parenthetical_citations(source, once)
+    thrice = restore_parenthetical_citations(source, twice)
+    assert once == twice == thrice == expected
 
 
 def test_citation_rejects_lost_separator_and_reordered_group() -> None:

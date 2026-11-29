@@ -288,7 +288,7 @@ _AUTHOR_YEAR_ITEM_RAW = re.compile(
     rf"{_AUTHOR}(?:(?: and | & |,){_AUTHOR})*(?: et al\.)?\s*[,:]\s*"
     rf"{_AUTHOR_YEAR}(?:,\s*(?:{_AUTHOR_YEAR}|[A-Za-z](?![A-Za-z])))*"
 )
-_LOCALIZED_ET_AL = re.compile(rf"(?<=[{_LATIN_LETTERS}])等(?:人)?")
+_LOCALIZED_ET_AL = re.compile(rf"(?<=[{_LATIN_LETTERS}]) *等(?:人)?")
 _AUTHOR_JOIN = re.compile(rf"(?<=[{_LATIN_LETTERS}]) *(?:和|&) *(?=[{_LATIN_UPPER}])")
 _CITATION_PUNCTUATION_SPACE = re.compile(r" *([,;:]) *")
 _ITEM_SPLIT = re.compile(
@@ -387,26 +387,31 @@ def restore_parenthetical_citations(source: str, target: str) -> str:
     if not groups and not items:
         return target
 
+    def original_citation(body: str) -> str | None:
+        key = _citation_body_key(body)
+        if key is not None and key in groups:
+            return groups[key]
+        if key is not None and key in items:
+            return f"({items[key]})"
+        return None
+
     parts: list[str] = []
     offset = 0
     for start, end in _parenthetical_spans(target):
+        if start < offset:
+            continue
         group = target[start:end]
-        key = _author_year_key(group)
-        if key is not None and key in groups and group != groups[key]:
-            parts.extend((target[offset:start], groups[key]))
-            offset = end
-            continue
-        standalone = f"({items[key]})" if key is not None and key in items else ""
-        if standalone and group != standalone:
-            parts.extend((target[offset:start], standalone))
-            offset = end
-            continue
         inner = group[1:-1]
+        if original := original_citation(inner):
+            parts.extend((target[offset:start], original))
+            offset = end
+            continue
         if any(char in "()（）" for char in inner):
             continue
         replaced, changed = _restore_items_inside(inner, items)
         if changed:
-            parts.extend((target[offset:start], group[0] + replaced + group[-1]))
+            restored = original_citation(replaced) or group[0] + replaced + group[-1]
+            parts.extend((target[offset:start], restored))
             offset = end
     parts.append(target[offset:])
     return "".join(parts)
