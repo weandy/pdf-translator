@@ -5,8 +5,8 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 
 from pdftr.domain.text import RICH_TAG, normalize_term_key
-from pdftr.glossary.filters import is_lazy_english_self_map
-from pdftr.glossary.matcher import mask_term_boundaries, term_windows
+from pdftr.glossary.filters import ORDINARY_WORD_MIN_COUNT, is_lazy_english_self_map
+from pdftr.glossary.matcher import TERM_TOKEN, mask_term_boundaries, term_windows
 
 _SECTION_ONLY = frozenset({
     "abstract", "acknowledgment", "acknowledgments", "appendix", "background", "conclusion", "conclusions",
@@ -53,4 +53,23 @@ def normalize_terms(terms: dict[str, str], body: str | Sequence[str], headings: 
         if is_lazy_english_self_map(term, target, written=written):
             continue
         out[written] = written if target.casefold() == term.strip().casefold() else target
-    return out
+    # 仅已通过归一化的多词术语能抑制它的成分词。
+    selected = {term: normalize_term_key(term) for term in out}
+    phrases = {key for key in selected.values() if len(key.split()) > 1}
+    unigrams = set(selected.values()) - phrases
+    if not phrases or not unigrams:
+        return out
+
+    covered: Counter[str] = Counter()
+    for paragraph in body:
+        visible = mask_term_boundaries(RICH_TAG.sub("", paragraph))
+        covered_until = 0
+        # 同一起点先见到长词窗，重叠短语内的成分只排除一次。
+        for _, end, written in term_windows(visible, max_words):
+            key = normalize_term_key(written)
+            if key in phrases:
+                covered_until = max(covered_until, end)
+            elif key in unigrams and end <= covered_until and TERM_TOKEN.fullmatch(written):
+                covered[key] += 1
+    redundant = {key for key, count in covered.items() if entries[key].total() - count < ORDINARY_WORD_MIN_COUNT}
+    return {term: target for term, target in out.items() if selected[term] not in redundant}

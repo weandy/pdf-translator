@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from pdftr.domain.llm import ChatError, ChatModel, ChatOptions, ChatResult, ChatUsage, Thinking
 from pdftr.domain.text import RICH_TAG, normalize_term_key
-from pdftr.glossary.filters import is_lazy_english_self_map
+from pdftr.glossary.filters import ORDINARY_WORD_MIN_COUNT, is_lazy_english_self_map
 from pdftr.glossary.matcher import HORIZONTAL_SPACE, TERM_TOKEN, mask_term_boundaries
 
 log = logging.getLogger(__name__)
@@ -166,7 +166,7 @@ def _candidate_group(keys: tuple[str, ...], written: str, count: int) -> str | N
         return "rare" if strong else None
     if written.lower() in _GENERIC_UNIGRAM_WORDS or key.removeprefix("word:") in _GENERIC_UNIGRAM_WORDS:
         return None
-    return "word" if count >= 5 else None
+    return "word" if count >= ORDINARY_WORD_MIN_COUNT else None
 
 
 _DEF_MINOR_WORDS = frozenset({

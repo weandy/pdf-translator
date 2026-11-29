@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document
 
-VERSION = 8  # 无 parts 的旧段落也按排版时的块归属提取链接
+VERSION = 9  # 用原文括号组或上标识别简短命名目标的数字引文
 _PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
 _COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
 _SPACE = re.compile(r"\s+")
@@ -42,6 +42,8 @@ _LABELS = "图表节式算法附录定理引理推论定义章例"  # 中文译�
 SKIP_DESTS = ("page",)  # 页码跳转：编号很短，译文里容易配错，不加
 _FOOTNOTE_DESTS = frozenset({"Hfootnote", "footnote"})  # 脚注仅在 <sup> 上标区间内精准匹配 1-2 位编号
 _CITE_DEST = re.compile(r"^(?:cite|cit|bib|ref)", re.I)  # LaTeX 的 cite.xxx，出版社排版的 CIT0032、bib12 等
+_CITE_NUMBERS = r"\s*\d+(?:\s*[,，、]\s*\d+)*\s*"
+_SOURCE_CITE_GROUP = re.compile(rf"\[{_CITE_NUMBERS}\]|\({_CITE_NUMBERS}\)|［{_CITE_NUMBERS}］|（{_CITE_NUMBERS}）")
 _CITE_PREFIX = re.compile(
     r"(?:参考文献|文献(?:第)?|(?<![A-Za-z])refs?\.?)"
     r"[\s:：#]*"
@@ -104,7 +106,7 @@ def _compact_with_sup(text: str) -> tuple[str, list[tuple[int, int]]]:
 
 
 _Box = tuple[float, float, float, float]
-_TextLine = tuple[_Box, list[tuple[_Box, str]]]
+_TextLine = tuple[_Box, list[tuple[_Box, str, bool]]]
 
 
 def _overlaps(a: _Box, b: _Box) -> bool:
@@ -142,15 +144,19 @@ def _text_lines(textpage: pymupdf.TextPage) -> list[_TextLine]:
         if block["type"] != 0:
             continue
         for line in block["lines"]:
-            chars = [(char["bbox"], char["c"]) for span in line["spans"] for char in span["chars"]]
+            chars = [
+                (char["bbox"], char["c"], bool(span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT))
+                for span in line["spans"]
+                for char in span["chars"]
+            ]
             if not chars:
                 continue
             # 用实际字符框的并集过滤，避免行框与字形框略有差异时漏掉边缘字符。
             bounds = (
-                min(box[0] for box, _ in chars),
-                min(box[1] for box, _ in chars),
-                max(box[2] for box, _ in chars),
-                max(box[3] for box, _ in chars),
+                min(box[0] for box, _, _ in chars),
+                min(box[1] for box, _, _ in chars),
+                max(box[2] for box, _, _ in chars),
+                max(box[3] for box, _, _ in chars),
             )
             lines.append((bounds, chars))
     return lines
@@ -165,7 +171,7 @@ def _link_anchor(lines: list[_TextLine], rect: pymupdf.Rect) -> str:
         if not _overlaps(area, bounds):
             continue
         hits: list[tuple[_Box, str, float, float]] = []
-        for box, ch in chars:
+        for box, ch, _ in chars:
             ok, ratio, v_ov = _char_overlap(area, box)
             if ok:
                 hits.append((box, ch, ratio, v_ov))
@@ -220,6 +226,25 @@ def _link_anchor(lines: list[_TextLine], rect: pymupdf.Rect) -> str:
     return "\n".join(item[0] for group in chosen for item in group).strip()
 
 
+def _short_named_citation(lines: list[_TextLine], rect: pymupdf.Rect, number: str) -> bool:
+    """只用注释框实际覆盖的数字判断，括号和逗号可以在框外。"""
+    area = (rect.x0, rect.y0, rect.x1, rect.y1)
+    for bounds, chars in lines:
+        if not _overlaps(area, bounds):
+            continue
+        text = "".join(ch for _, ch, _ in chars)
+        for start in _numbers(text, number):
+            end = start + len(number)
+            digits = chars[start:end]
+            if not all(_char_overlap(area, box)[0] for box, _, _ in digits):
+                continue
+            if all(sup for _, _, sup in digits) or any(
+                match.start() < start and end < match.end() for match in _SOURCE_CITE_GROUP.finditer(text)
+            ):
+                return True
+    return False
+
+
 def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[PdfLink]:
     """读出原文 PDF 的全部链接；translated：被替换成译文的块 id（这些块里的链接要在译文里重新定位）。"""
     ids = set(translated)
@@ -239,9 +264,14 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                     lines = _text_lines(page.get_textpage())
                 r = raw["from"]
                 kind = (raw.get("nameddest") or "").split(".")[0]
-                kind = "cite" if _CITE_DEST.match(kind) else kind
+                anchor = _link_anchor(lines, r)
+                core = compact(anchor).strip(_EDGE)
+                if _CITE_DEST.match(kind) or (
+                    core.isdecimal() and kind.casefold() == f"r{core}" and _short_named_citation(lines, r, core)
+                ):
+                    kind = "cite"
                 link = PdfLink(page=page_no, rect=Rect(x0=r.x0, y0=r.y0, x1=r.x1, y1=r.y1),
-                               anchor=_link_anchor(lines, r), kind=kind)  # fmt: skip
+                               anchor=anchor, kind=kind)  # fmt: skip
                 if raw["kind"] == pymupdf.LINK_URI:
                     link.uri = raw.get("uri") or ""
                 else:
@@ -330,13 +360,21 @@ def _literal_candidates(link: PdfLink, text: str, sup_ranges: Sequence[tuple[int
         core = core[:-1]
     if _NUMBER.fullmatch(core):
         spots = _numbers(text, core)
-        if link.kind == "cite":  # 引用编号、年份只在括号、上标或显式引文前缀后找，不配到正文里的数字
+        if link.kind == "cite":
             return core, [
                 p
                 for p in spots
                 if _in_brackets(text, p) or _in_sup(sup_ranges, p, len(core)) or _has_cite_prefix(text, p)
             ]
         labelled = [p for p in spots if any(c in _LABELS for c in text[max(p - 3, 0) : p])]
+        if core.isdecimal() and link.kind.casefold() == f"r{core}":
+            # 方括号等引文位置也要从标签候选中排除，例如“见表另参[21]”。
+            plain = [
+                p
+                for p in spots
+                if not (_in_brackets(text, p) or _in_sup(sup_ranges, p, len(core)) or _has_cite_prefix(text, p))
+            ]
+            return core, [p for p in labelled if p in plain] or plain
         return core, labelled or spots
     if link.kind == "cite" and (sup_tail := re.fullmatch(r"[A-Za-z](\d{1,3})", core)):
         # APS/REVTeX 等 1pt 扁平上标链接框常擦到前一个词尾字母（如 s37、O2），仅在上标区间内回退匹配数字。

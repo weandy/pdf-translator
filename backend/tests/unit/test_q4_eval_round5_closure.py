@@ -281,8 +281,8 @@ def test_r5_1c_recover_left_grazed_word_tightens_bbox_and_strips_spurious_dot():
 # ---- R5-2: Prompt v7 关系符结尾衔接规则 ----
 
 
-def test_r5_2_prompt_v7_contains_trailing_relation_attachment_rule():
-    assert PROMPT_VERSION == "v8"
+def test_r5_2_prompt_contains_trailing_relation_attachment_rule():
+    assert PROMPT_VERSION == "v9"
     assert "以比较符或关系符结尾" in RULES
     assert "与右操作数直接衔接" in RULES
     assert "禁止写成“<m2/>在……处的临界值”" in RULES
@@ -292,7 +292,7 @@ def test_r5_2_prompt_v7_contains_trailing_relation_attachment_rule():
 
 
 def test_r5_3a_footnote_links_match_superscripts_only():
-    assert LINKS_VERSION == 8
+    assert LINKS_VERSION == 9
 
     def fn(anchor: str, x: float, kind: str = "Hfootnote") -> PdfLink:
         return PdfLink(
@@ -328,7 +328,7 @@ def test_r5_3a_footnote_links_match_superscripts_only():
 
 
 def test_r5_3b_formula_internal_links_mapped_in_mono_and_dual_exports(tmp_path: Path):
-    assert EXPORT_CACHE_VERSION == 18
+    assert EXPORT_CACHE_VERSION == 20
 
     orig_pdf = tmp_path / "orig.pdf"
     bg_pdf = tmp_path / "bg.pdf"

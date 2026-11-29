@@ -64,7 +64,7 @@ _COLUMN_TOP_BLOCKERS = {BlockType.TEXT, BlockType.TITLE, BlockType.FOOTNOTE, Blo
 _SENTENCE_END = re.compile(r"""[.?!:;。？！：；](?:\s*['"’”»）)\]}])*$""")
 _CONTINUATION_START = re.compile(r"^[a-z,;:)\]，、；：）]")
 _UNFINISHED = re.compile(
-    r"\b(?:a|an|the|to|of|for|in|on|at|by|with|without|from|under|into|via|between|than|and|or|as|that|which|whose|its|their|our)$",
+    r"\b(?:a|an|the|to|of|for|in|on|at|by|with|without|from|under|over|into|via|between|than|and|or|as|that|which|whose|its|their|our)$",
     re.I,
 )
 _UNFINISHED_MODIFIER = re.compile(

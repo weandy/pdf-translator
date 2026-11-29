@@ -4,6 +4,8 @@ import re
 
 from pdftr.domain.text import normalize_term_key
 
+ORDINARY_WORD_MIN_COUNT = 5
+
 # 允许保持全小写自映射的常见协议、系统组件与命令行工具名。
 _SELF_MAP_ALLOWLIST = frozenset({
     "atlas", "blas", "cgroups", "emacs", "https", "iptables", "keras", "kubernetes",

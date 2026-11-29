@@ -1,4 +1,4 @@
-"""通用性修复回归测试：公式 2D 邻字残墨清除、单语失效链接清理、术语泛词过滤与提示词 v8 规则。"""
+"""通用性修复回归测试：公式 2D 邻字残墨清除、单语失效链接清理、术语泛词过滤与提示词 v9 规则。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page, PageKind, Segment, SegmentStatus, Span
 from pdftr.glossary.extract import PROMPT as EXTRACT_PROMPT
 from pdftr.glossary.extract import frequent_candidates
+from pdftr.glossary.normalize import normalize_terms
 from pdftr.pipeline.usecases import EXPORT_CACHE_VERSION
 from pdftr.rendering.background import _strip_neighbor_ink, crop_formula, make_background
 from pdftr.rendering.export import export_pdf_to_path
@@ -126,7 +127,7 @@ def test_crop_formula_removes_top_and_left_neighbor_specks_on_real_pdf(tmp_path:
 
 
 def test_mono_export_strips_broken_named_links_and_keeps_valid_links(tmp_path: Path) -> None:
-    assert EXPORT_CACHE_VERSION == 18
+    assert EXPORT_CACHE_VERSION == 20
     orig_pdf = tmp_path / "orig.pdf"
     bg_pdf = tmp_path / "bg.pdf"
     out_mono = tmp_path / "mono.pdf"
@@ -211,10 +212,22 @@ def test_frequent_candidates_filters_cross_discipline_generic_words_without_drop
         assert domain_word in got
 
 
-def test_prompt_v8_and_extract_prompt_include_general_fidelity_rules() -> None:
-    assert PROMPT_VERSION == "v8"
+def test_normalize_terms_counts_component_words_only_outside_selected_phrases() -> None:
+    terms = {"output gap": "产出缺口", "gap estimate": "缺口估值", "gap": "差距", "field": "域"}
+    body = ["Output gaps. The output gap estimate differs."] * 5 + ["A gap remains."] * 4 + ["A field."]
+    expected = {"Output gaps": "产出缺口", "gap estimate": "缺口估值", "field": "域"}
+    assert normalize_terms(terms, body) == expected
+    assert normalize_terms(terms, [*body, "Gaps remain."]) == {**expected, "gap": "差距"}
+    assert normalize_terms({"gap": "差距"}, body) == {"gap": "差距"}
+
+
+def test_prompt_v9_and_extract_prompt_include_general_fidelity_rules() -> None:
+    assert PROMPT_VERSION == "v9"
     assert "长句衔接" in RULES and "显式补出主语" in RULES
     assert "by a factor of k" in RULES and "magnitude" in RULES
     assert "避重与避撞车" in RULES and "动宾结构自然化" in RULES
+    assert "并列不定式" in RULES and "接受者是这些动作的主语" in RULES
+    assert "over 与 on" in RULES and "区分两种关系" in RULES
+    assert "段末停在 of、over、on" in RULES and "推断或编造补语" in RULES
     assert "state-of-the-art" in EXTRACT_PROMPT
     assert "学界通行保留英文原词的技术名" in EXTRACT_PROMPT

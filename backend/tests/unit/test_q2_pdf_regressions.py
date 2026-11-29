@@ -111,6 +111,16 @@ def test_cross_page_join_over_figure(tmp_path, tail, head, linked):
     assert doc.pages[1].blocks[1].continues_from == ("p0-b0" if linked else None)
 
 
+@pytest.mark.parametrize("preposition", ["of", "over", "on"])
+def test_production_joins_preposition_with_next_text_block(tmp_path, preposition):
+    original = tmp_path / "preposition.pdf"
+    tail = f"The measurements were taken {preposition}"
+    head = "Lake Example during the winter."
+    layout = _synthetic(original, [[(TEXT, 50, 500, tail), (TEXT, 50, 520, head)]])
+    doc, _ = fuse("synthetic", layout, extract(original), used_cloud=False)
+    assert [s.source for s in segment(doc)] == [f"{tail} {head}"]
+
+
 def test_left_column_continuation_uses_its_own_margin(tmp_path):
     original = tmp_path / "wide.pdf"
     layout = _synthetic(

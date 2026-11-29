@@ -31,6 +31,70 @@ def test_citation_numbers_only_inside_brackets():
     )
 
 
+def _short_named_links(pdf: Path, source: str, anchors: tuple[str, ...], *, superscript: str = "") -> list[PdfLink]:
+    with pymupdf.open() as src:
+        src.new_page(width=300, height=200)
+        src.new_page(width=300, height=200)
+        page = src[0]
+        page.insert_text((20, 40), source)
+        if superscript:
+            page.insert_text((20 + pymupdf.get_text_length(source), 36), superscript, fontsize=7)
+        src.xref_set_key(
+            src.pdf_catalog(), "Names", f"<< /Dests << /Names [(r21) [{src.page_xref(1)} 0 R /XYZ 20 160 0]] >> >>"
+        )
+        annotations = []
+        for text in anchors:
+            (rect,) = page.search_for(text)
+            box = rect * ~pymupdf.Matrix(page.transformation_matrix)
+            xref = src.get_new_xref()
+            src.update_object(
+                xref,
+                f"<< /Type /Annot /Subtype /Link /Rect [{box.x0} {box.y0} {box.x1} {box.y1}] "
+                "/A << /S /GoTo /D (r21) >> >>",
+            )
+            annotations.append(f"{xref} 0 R")
+        src.xref_set_key(page.xref, "Annots", f"[{' '.join(annotations)}]")
+        src.save(pdf)
+
+    block = Block(
+        id="b1",
+        page=0,
+        type=BlockType.TEXT,
+        bbox=Rect.of((18, 25, 220, 50)),
+        order=0,
+        style=BlockStyle(font_size=11),
+        translatable=True,
+    )
+    doc = Document(job_id="synthetic", pages=[Page(index=0, width=300, height=200, blocks=[block])])
+    return extract_links(pdf, doc, [block.id])
+
+
+def test_short_named_citations_keep_grouped_and_repeated_links(tmp_path: Path) -> None:
+    links = _short_named_links(
+        tmp_path / "numbered-references.pdf", "See [15, 21, 41] and stability [21].", ("21,", "[21]")
+    )
+    assert [link.anchor for link in links] == ["21,", "[21]"]
+    assert all(link.dest_page == 1 for link in links)
+    target = "见表21。参见[15, 21, 41]和稳定性[21]。"
+    assert _found(locate(links, {"b1": target})) == [("21", 1), ("21", 2)]
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("见表21。另见[21]", ("21", 0)), ("见表21", ("21", 0)), ("另见[21]", ("", 0))],
+)
+def test_short_named_table_link_uses_table_number(tmp_path: Path, target: str, expected: tuple[str, int]) -> None:
+    links = _short_named_links(tmp_path / "numbered-table.pdf", "See Table 21 for details.", ("21",))
+    assert [(link.anchor, link.kind, link.dest_page) for link in links] == [("21", "r21", 1)]
+    assert _found(locate(links, {"b1": target})) == [expected]
+
+
+def test_short_named_citation_uses_source_superscript(tmp_path: Path) -> None:
+    links = _short_named_links(tmp_path / "superscript.pdf", "See earlier work.", ("21",), superscript="21")
+    assert [link.anchor for link in links] == ["21"]
+    assert _found(locate(links, {"b1": "见表21。另见<sup>21</sup>"})) == [("21", 1)]
+
+
 def test_author_year_split_links_and_hyphenation():
     pieces = {"b1": "与以往工作（Peters et al., 2018a; Radford et al., 2018）不同"}
     got = locate([_link("Peters et al.", x=0), _link("2018a;", x=10), _link("Rad-", x=20), _link("ford et al.,", y=10),
