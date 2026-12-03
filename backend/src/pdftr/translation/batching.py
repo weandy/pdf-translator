@@ -291,9 +291,7 @@ _AUTHOR_YEAR_ITEM_RAW = re.compile(
 _LOCALIZED_ET_AL = re.compile(rf"(?<=[{_LATIN_LETTERS}]) *等(?:人)?")
 _AUTHOR_JOIN = re.compile(rf"(?<=[{_LATIN_LETTERS}]) *(?:和|&) *(?=[{_LATIN_UPPER}])")
 _CITATION_PUNCTUATION_SPACE = re.compile(r" *([,;:]) *")
-_ITEM_SPLIT = re.compile(
-    rf"^(?P<head>.*?)\s*[,:]\s*(?P<years>{_AUTHOR_YEAR}(?:,\s*(?:{_AUTHOR_YEAR}|[A-Za-z]))*)$"
-)
+_ITEM_SPLIT = re.compile(rf"^(?P<head>.*?)\s*[,:]\s*(?P<years>{_AUTHOR_YEAR}(?:,\s*(?:{_AUTHOR_YEAR}|[A-Za-z]))*)$")
 
 
 def _parenthetical_spans(text: str) -> Iterator[tuple[int, int]]:

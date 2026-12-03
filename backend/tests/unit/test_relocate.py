@@ -221,10 +221,7 @@ def test_overlapping_footnote_fragments_empty_shell_and_duplicate_line_spans_are
         LayoutBlock(order=12, type=BlockType.FOOTNOTE, bbox=Rect.of([490, 712, 501, 721]), lines=[]),
     ]
     page = LayoutPage(index=0, width=612, height=792, blocks=blocks)
-    chars = (
-        _native_chars([125, 250, 380, 480], y=705)
-        + _native_chars([110, 220, 335, 365, 390, 495], y=716)
-    )
+    chars = _native_chars([125, 250, 380, 480], y=705) + _native_chars([110, 220, 335, 365, 390, 495], y=716)
     cp = CharPage(index=0, width=612, height=792, chars=chars)
     result, report = relocate(LayoutResult(parser="synthetic", pages=[page]), [cp])
     assert [b.order for b in result.pages[0].blocks] == [11]

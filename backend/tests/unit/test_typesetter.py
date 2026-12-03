@@ -330,12 +330,7 @@ def test_centered_title_stops_above_horizontal_rule_without_crossing():
         rule_y = 129.15
         page.draw_line(pymupdf.Point(108, rule_y), pymupdf.Point(504, rule_y), color=(0, 0, 0), width=0.5)
         assert not _place(TS, page, title, tokens, False, {}, neighbors=[title])
-        spans = [
-            s
-            for b in page.get_textpage().extractDICT()["blocks"]
-            for line in b["lines"]
-            for s in line["spans"]
-        ]
+        spans = [s for b in page.get_textpage().extractDICT()["blocks"] for line in b["lines"] for s in line["spans"]]
     assert spans
     assert len({round(s["origin"][1], 1) for s in spans}) == 1
     assert max(s["bbox"][3] for s in spans) < rule_y

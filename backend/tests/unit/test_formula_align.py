@@ -1021,19 +1021,23 @@ def test_recover_omitted_native_math_spans_and_negative_guards() -> None:
             Char(c="1", bbox=Rect(x0=sum_x + 8.2, y0=718.6, x1=sum_x + 11.9, y1=723.9), font="CMR6", size=6.0, line=1),
         ]
     )
-    tail_chars = [
-        (" ", "CMMI9", 9.0, 713.8, 724.5),
-        ("q", "CMMI9", 9.0, 713.8, 721.7),
-        ("i", "CMMI6", 6.0, 716.8, 722.2),
-        ("k", "CMMI9", 9.0, 713.8, 721.7),
-        ("i", "CMMI6", 6.0, 716.8, 722.2),
-        (",", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
-        (" ", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
-    ] + [(ch, "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9) for ch in "has variance "] + [
-        ("d", "CMMI9", 9.0, 713.8, 721.7),
-        ("k", "CMMI6", 6.0, 716.8, 722.2),
-        (".", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
-    ]
+    tail_chars = (
+        [
+            (" ", "CMMI9", 9.0, 713.8, 724.5),
+            ("q", "CMMI9", 9.0, 713.8, 721.7),
+            ("i", "CMMI6", 6.0, 716.8, 722.2),
+            ("k", "CMMI9", 9.0, 713.8, 721.7),
+            ("i", "CMMI6", 6.0, 716.8, 722.2),
+            (",", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
+            (" ", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
+        ]
+        + [(ch, "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9) for ch in "has variance "]
+        + [
+            ("d", "CMMI9", 9.0, 713.8, 721.7),
+            ("k", "CMMI6", 6.0, 716.8, 722.2),
+            (".", "NimbusRomNo9L-Regu", 9.0, 713.9, 721.9),
+        ]
+    )
     x = sum_x + 12.0
     for ch, font, size, y0, y1 in tail_chars:
         w = 2.2 if ch == " " else 4.2
@@ -1197,4 +1201,3 @@ def test_clean_formula_lines_preserves_overhanging_sqrt_radical() -> None:
     assert f.located is True
     assert f.bbox.x0 <= sqrt_char.bbox.x0 + 0.1
     assert f.bbox.height <= 14.0
-

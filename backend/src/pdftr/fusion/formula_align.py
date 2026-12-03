@@ -685,9 +685,7 @@ _SPLIT_MATH_OPS = tuple(
 _TRAILING_CITATION_BRACKET = re.compile(
     r"\s*(?:\\left\s*)?\[\s*(\d(?:\s*\d)*(?:\s*[,;\-–—]\s*\d(?:\s*\d)*)*)\s*(?:\\right\s*)?\]$"
 )
-_NON_CITABLE_LATEX_TAIL = re.compile(
-    r"(?:\\(?:in|notin|subset|subseteq|to|mapsto|sim)(?![A-Za-z])|[=,+*/(\[{^_-])$"
-)
+_NON_CITABLE_LATEX_TAIL = re.compile(r"(?:\\(?:in|notin|subset|subseteq|to|mapsto|sim)(?![A-Za-z])|[=,+*/(\[{^_-])$")
 _UNDERSCORE_LEFT_IDENT = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9]{1,24})_\s*$")
 _UNDERSCORE_RIGHT_IDENT = re.compile(
     r"^\s*(?:[.,_]\s*)?([A-Za-z](?:\s*[A-Za-z0-9]){1,24})(?=\s*(?:[=<>≤≥!]|\\[A-Za-z]|$))"
@@ -755,12 +753,7 @@ def _has_native_dot_accent(chars: Sequence[Char]) -> bool:
     return bool(
         chars
         and (
-            any(
-                c.c in _DOT_GLYPHS
-                or "\u0307" in unicodedata.normalize("NFD", c.c)
-                or is_pua(c.c)
-                for c in chars
-            )
+            any(c.c in _DOT_GLYPHS or "\u0307" in unicodedata.normalize("NFD", c.c) or is_pua(c.c) for c in chars)
             or _has_overhead_mark(chars)
         )
     )
@@ -771,8 +764,7 @@ def _has_native_bar_accent(chars: Sequence[Char]) -> bool:
         chars
         and (
             any(
-                c.c in _BAR_GLYPHS
-                or any(ch in "\u0304\u0305" for ch in unicodedata.normalize("NFD", c.c))
+                c.c in _BAR_GLYPHS or any(ch in "\u0304\u0305" for ch in unicodedata.normalize("NFD", c.c))
                 for c in chars
             )
             or _has_unknown_accent_glyph(chars)
@@ -801,12 +793,7 @@ def _native_chars_cover_formula(latex: str, visible: Sequence[Char]) -> bool:
     expected = [ch for ch in stripped if ch.isascii() and ch.isalnum()]
     if not expected:
         return bool(visible)
-    native_alnum = [
-        ch
-        for c in visible
-        for ch in unicodedata.normalize("NFKC", c.c)
-        if ch.isalnum()
-    ]
+    native_alnum = [ch for c in visible for ch in unicodedata.normalize("NFKC", c.c) if ch.isalnum()]
     if len(native_alnum) < max(1, ceil(len(expected) * 0.75)):
         return False
     if len(expected) >= 2 and len(native_alnum) < 2:
