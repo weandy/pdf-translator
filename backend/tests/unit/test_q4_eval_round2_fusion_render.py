@@ -622,7 +622,7 @@ def test_footnote_does_not_break_cross_page_continuation_while_title_still_block
 
 def test_cite_links_match_explicit_chinese_and_english_prefixes_only():
     assert LINKS_VERSION == 9
-    assert EXPORT_CACHE_VERSION == 21
+    assert EXPORT_CACHE_VERSION == 22
 
     def cite(anchor: str, x: float) -> PdfLink:
         return PdfLink(

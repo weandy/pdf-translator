@@ -12,7 +12,7 @@ from pdftr.glossary.extract import PROMPT as EXTRACT_PROMPT
 from pdftr.glossary.extract import frequent_candidates
 from pdftr.glossary.normalize import normalize_terms
 from pdftr.pipeline.usecases import EXPORT_CACHE_VERSION
-from pdftr.rendering.background import _strip_neighbor_ink, crop_formula, make_background
+from pdftr.rendering.background import _glyph_rows_with_text, _strip_neighbor_ink, crop_formula, make_background
 from pdftr.rendering.export import export_pdf_to_path
 from pdftr.translation.prompt import PROMPT_VERSION, RULES
 
@@ -84,6 +84,86 @@ def test_strip_neighbor_ink_clears_2d_edge_specks_while_protecting_formula_strok
     assert _row_inks(_strip_neighbor_ink(deep_pix, clip, ext_glyphs, zoom=4.0))[0] > 0
 
 
+def test_strip_neighbor_ink_uses_rounded_raster_origin() -> None:
+    # clip.x0 为 10.2pt，MuPDF 的第 0 列实际从 10.0pt 开始。
+    clip = pymupdf.Rect(10.2, 20, 20, 28)
+    ext = [("left", pymupdf.Rect(5, 21, 9.53, 24))]
+    body = (12, 8, 30, 24)
+    raw = _ink_pixmap(40, 32, [(0, 8, 1, 10), body])
+    assert _strip_neighbor_ink(raw, clip, ext, zoom=4.0).samples == _ink_pixmap(40, 32, [body]).samples
+
+
+def test_strip_neighbor_ink_protects_narrow_native_glyphs_on_both_sides() -> None:
+    clip = pymupdf.Rect(100, 200, 140, 212)
+    ext = [("left", pymupdf.Rect(92, 200, 100.1, 212)), ("right", pymupdf.Rect(139.9, 200, 148, 212))]
+    protected = [pymupdf.Rect(100, 202, 101, 206), pymupdf.Rect(139, 202, 140, 206)]
+    body = [(0, 8, 2, 24), (158, 8, 160, 24), (12, 8, 150, 40)]
+    raw = _ink_pixmap(160, 48, [*body, (0, 28, 2, 33), (158, 28, 160, 33)])
+    clean = _strip_neighbor_ink(raw, clip, ext, zoom=4.0, protected=protected)
+    assert clean.samples == _ink_pixmap(160, 48, body).samples
+
+
+def test_crop_formula_keeps_radical_with_font_box_above_its_native_row() -> None:
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=180, height=180)
+        page.insert_text((31, 105), "by", fontsize=12)
+        page.insert_text((45, 100), "r", fontsize=12)
+        page.insert_text((55, 105), "dk", fontsize=12)
+        # Type 3 字体让根号墨迹落在基线下方，字体框的中心却在基线上方。
+        radical = pdf.get_new_xref()
+        pdf.update_object(radical, "<<>>")
+        pdf.update_stream(radical, b"820 0 0 -800 820 0 d1 60 w 30 -410 m 130 -410 l 280 -730 l 780 -30 l S")
+        font = pdf.get_new_xref()
+        pdf.update_object(
+            font,
+            f"<< /Type /Font /Subtype /Type3 /FontBBox [0 -800 820 1600] /FontMatrix [.001 0 0 .001 0 0] "
+            f"/CharProcs << /radical {radical} 0 R >> /Encoding << /Type /Encoding /Differences [114 /radical] >> "
+            f"/FirstChar 114 /LastChar 114 /Widths [820] /Resources <<>> >>",
+        )
+        resources = int(pdf.xref_get_key(page.xref, "Resources")[1].split()[0])
+        pdf.xref_set_key(resources, "Font/Rad", f"{font} 0 R")
+        pdf.update_stream(page.get_contents()[1], b"BT /Rad 12 Tf 1 0 0 1 45 80 Tm (r) Tj ET")
+        (row,) = _glyph_rows_with_text(page)
+        glyphs = {text: box for box, text in row}
+        root, d, k = (glyphs[text] for text in "√dk")
+        bbox = Rect.of([root.x0, 99, k.x1, 110])
+        assert root.center[1] < bbox.y0 < d.center[1] and root.y1 > bbox.y0 + 0.5
+        matrix = pymupdf.Matrix(4, 4)
+        clip = pymupdf.Rect(bbox.x0 - 0.3, bbox.y0 - 0.25, bbox.x1 + 0.3, bbox.y1 + 0.25)
+        original = page.get_pixmap(matrix=matrix, clip=clip, alpha=True)
+        full_root = page.get_pixmap(matrix=matrix, clip=pymupdf.Rect(root.x0 - 0.3, 80, 54.9, 112), alpha=True)
+        cropped_root = page.get_pixmap(
+            matrix=matrix, clip=clip & pymupdf.Rect(root.x0 - 0.3, 80, 54.9, 112), alpha=True
+        )
+        assert sum(full_root.samples[3::4]) == sum(cropped_root.samples[3::4]) > 0
+        cropped = crop_formula(page, bbox)
+        assert cropped is not None
+        assert pymupdf.Pixmap(cropped[0]).samples == original.samples
+
+
+def test_crop_formula_keeps_left_parenthesis_in_same_text_operator_as_neighbor() -> None:
+    with pymupdf.open() as pdf, pymupdf.open() as clean:
+        page = pdf.new_page(width=180, height=180)
+        page.insert_text((40, 100), "rm(", fontname="tiro", fontsize=12)
+        # 同一条 TJ 中仅留 0.66pt 字距，左邻的墨迹仍落入裁剪框。
+        pdf.update_stream(page.get_contents()[0], rb"BT /tiro 12 Tf 1 0 0 1 40 80 Tm [(rm)-55(\050)] TJ ET")
+        left = next(box for row in _glyph_rows_with_text(page) for box, text in row if text == "(")
+        page.insert_text((left.x1, 100), "x + 2)", fontname="tiro", fontsize=12)
+        right = next(box for row in _glyph_rows_with_text(page) for box, text in row if text == ")")
+        bbox = Rect.of([left.x0 - 1.3, left.y0, right.x1, right.y1])
+        clip = pymupdf.Rect(bbox.x0, bbox.y0 - 0.25, bbox.x1 + 0.3, bbox.y1 + 0.25)
+        matrix = pymupdf.Matrix(4, 4)
+        clean_page = clean.new_page(width=180, height=180)
+        clean_page.insert_text((left.x0, 100), "(", fontname="tiro", fontsize=12)
+        clean_page.insert_text((left.x1, 100), "x + 2)", fontname="tiro", fontsize=12)
+        expected = clean_page.get_pixmap(matrix=matrix, clip=clip, alpha=True)
+        raw = page.get_pixmap(matrix=matrix, clip=clip, alpha=True)
+        assert sum(raw.samples[3::4]) > sum(expected.samples[3::4])
+        result = crop_formula(page, bbox)
+        assert result is not None
+        assert pymupdf.Pixmap(result[0]).samples == expected.samples
+
+
 def test_crop_formula_removes_top_and_left_neighbor_specks_on_real_pdf(tmp_path: Path) -> None:
     pdf_path = tmp_path / "neighbor_speck.pdf"
     with pymupdf.open() as pdf:
@@ -127,7 +207,7 @@ def test_crop_formula_removes_top_and_left_neighbor_specks_on_real_pdf(tmp_path:
 
 
 def test_mono_export_strips_broken_named_links_and_keeps_valid_links(tmp_path: Path) -> None:
-    assert EXPORT_CACHE_VERSION == 21
+    assert EXPORT_CACHE_VERSION == 22
     orig_pdf = tmp_path / "orig.pdf"
     bg_pdf = tmp_path / "bg.pdf"
     out_mono = tmp_path / "mono.pdf"
