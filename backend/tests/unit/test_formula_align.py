@@ -76,6 +76,51 @@ def test_native_closing_brace_completes_cropping_without_next_word() -> None:
     assert text.content == "next"
 
 
+@pytest.mark.parametrize(
+    ("group", "latex", "parsed_tail", "expected"),
+    [
+        ("[0, 1]", r"x \in [0", "<i>,</i> 1", r"x \in [0, 1]"),
+        ("{1, 2, 3}", r"x \in \{1, 2,", "3}", r"x \in \{1, 2, 3\}"),
+        ("[0, 1)", r"x \in \left[0,", "1)", r"x \in \left[0, 1\right)"),
+    ],
+)
+def test_fuse_completes_the_native_group_but_leaves_citation_and_prose(
+    group: str, latex: str, parsed_tail: str, expected: str
+) -> None:
+    prefix = "Deﬁned by "
+    native = f"{prefix}x∈{group}, see [16]."
+    row = _chars([native])
+    body = r"x \in "
+    written = latex.removeprefix(body).removeprefix(r"\left").replace(r"\{", "{")
+    end = len(prefix + "x∈" + written)
+    box = Rect.of((row[len(prefix)].bbox.x0, 0, row[end - 1].bbox.x1, 10))
+    after = Rect.of((row[end].bbox.x0, 0, row[-1].bbox.x1, 10))
+    block = _row_block(
+        [
+            LayoutSpan(kind="text", content="Defined by", bbox=Rect.of((10, 0, box.x0, 10))),
+            LayoutSpan(kind="inline_formula", content=latex, bbox=box),
+            LayoutSpan(kind="text", content=f"{parsed_tail}, see [16].", bbox=after),
+        ]
+    )
+    before, formula, prose = clean_formula_lines(block, row).lines[0].spans
+    assert before.content == "Defined by"
+    assert formula.content == expected
+    assert formula.bbox.x1 == row[len(prefix + group) + 1].bbox.x1 == prose.bbox.x0
+    assert prose.content == ", see [16]."
+
+
+def test_incomplete_interval_does_not_search_past_prose_for_a_closing_bracket() -> None:
+    native = "x∈[0; see [16]."
+    row = _chars([native])
+    block = _row_block(
+        [
+            LayoutSpan(kind="inline_formula", content=r"x \in [0", bbox=Rect.of((10, 0, 30, 10))),
+            LayoutSpan(kind="text", content="; see [16].", bbox=Rect.of((30, 0, row[-1].bbox.x1, 10))),
+        ]
+    )
+    assert clean_formula_lines(block, row).lines == block.lines
+
+
 def test_native_superscript_survives_neighbor_line_and_preserves_transpose() -> None:
     chars = _chars(["previous words", "A R eT then"])
     for c in chars:
@@ -1291,6 +1336,74 @@ def test_restore_partially_omitted_scripted_equation(native: str, parsed: str, e
 
     block.lines[0].spans[0].content += " Different prose."
     assert recover_omitted_native_math_spans(block, chars) is block
+
+
+@pytest.mark.parametrize(
+    ("symbol", "font", "arguments", "parsed", "expected"),
+    [
+        ("F", "CMSY10", "(t)", "<sub>k</sub>(t)", r"\mathcal{F}_{k} ( t )"),
+        ("ℱ", "Times", "(t)", "<sub>k</sub>(t)", r"\mathcal{F}_{k} ( t )"),
+        ("F", "CMSY10", "", "", r"\mathcal{F}_{k}"),
+        ("f", "CambriaMath", "(t)", "<sub>k</sub>(t)", "f_{k} ( t )"),
+    ],
+)
+def test_restore_math_letter_with_dropped_base_and_native_subscript(
+    symbol: str, font: str, arguments: str, parsed: str, expected: str
+) -> None:
+    prefix = "The variance "
+    row = _chars([prefix + symbol + "k" + arguments + " changes."])
+    for ch in row:
+        ch.origin_y = 9
+    base, script = row[len(prefix) : len(prefix) + 2]
+    base.font = font
+    script.size, script.origin_y = 7.5, 10.5
+    script.bbox = Rect.of((script.bbox.x0, 4, script.bbox.x1, 11))
+    box = Rect.of((10, 0, row[-1].bbox.x1, 11))
+    block = _row_block([LayoutSpan(kind="text", content=f"{prefix}{parsed} changes.", bbox=box)])
+    block.type = BlockType.FOOTNOTE
+    before, formula, after = recover_omitted_native_math_spans(block, row).lines[0].spans
+    assert (before.content, formula.kind, formula.content, after.content) == (
+        "The variance", "inline_formula", expected, "changes.",
+    )  # fmt: skip
+    assert formula.bbox == Rect.of((base.bbox.x0, 0, row[len(prefix) + 1 + len(arguments)].bbox.x1, 11))
+
+    script.size, script.origin_y = 10, 9
+    assert recover_omitted_native_math_spans(block, row) is block
+
+
+def test_restore_native_membership_interval_with_decimal_and_preserve_following_citation() -> None:
+    prefix, group, suffix = "The measured range ", "λ∈[1, 2.5]", " is sufficient [16]."
+    row = _chars([prefix + group + suffix])
+    row[len(prefix) + 1].font = "MTSYN"
+    box = Rect.of((10, 0, row[-1].bbox.x1, 10))
+    block = _row_block([LayoutSpan(kind="text", content=f"{prefix}λ 1, 2.5{suffix}", bbox=box)])
+    before, formula, after = recover_omitted_native_math_spans(block, row).lines[0].spans
+    assert before.content == prefix.rstrip()
+    assert formula.kind == "inline_formula" and formula.content == r"λ \in [1, 2.5]"
+    assert formula.bbox.x1 == row[len(prefix + group) - 1].bbox.x1
+    assert after.content == suffix.lstrip()
+
+
+def test_restore_stacked_accents_at_end_of_short_caption_line() -> None:
+    row = _chars(["other v"])
+    base = row[-1]
+    base.italic = True
+    x0, x1 = base.bbox.x0 + 1, base.bbox.x1 - 1
+    row.extend(
+        [
+            Char(c="˙", font="MTSYN", size=10, line=0, bbox=Rect.of((x0, -2, x1, 5))),
+            Char(c="¯", font="MTSYN", size=10, line=0, bbox=Rect.of((x0, 0, x1, 7))),
+        ]
+    )
+    box = Rect.of((10, -2, base.bbox.x1, 10))
+    block = _row_block([LayoutSpan(kind="text", content="other ˙v", bbox=box)])
+    block.type = BlockType.CAPTION
+    before, formula = recover_omitted_native_math_spans(block, row).lines[0].spans
+    assert before.content == "other"
+    assert formula.content == r"\dot{\bar{v}}" and formula.bbox.y0 == -2
+
+    block.lines[0].spans[0].content = "these ˙v"
+    assert recover_omitted_native_math_spans(block, row) is block
 
 
 def test_restore_math_accents_requires_original_overlap() -> None:

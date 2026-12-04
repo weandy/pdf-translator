@@ -1514,12 +1514,19 @@ def _line_row(line: LayoutLine, chars: Sequence[Char], centers: Sequence[float])
     return _nearest_center(centers, statistics.median(text_y) if text_y else line.bbox.center[1])
 
 
-def _trim_absorbed_text(span: LayoutSpan, taken: Sequence[Char], *, head: bool) -> LayoutSpan:
+def _trim_absorbed_text(span: LayoutSpan, taken: Sequence[Char], *, head: bool, group_tail: bool = False) -> LayoutSpan:
     if not taken or span.kind != "text":
         return span
     plain = RICH_TAG.sub("", span.content)
     normalized = unicodedata.normalize("NFKC", plain)
-    fragment = re.escape(_native_letters(taken))
+    text = _native_letters(taken)
+    fragment = re.escape(text)
+    if group_tail:
+        # 数字和逗号可能被文本解析分开，闭括号也可能只存在于原生字形中。
+        tokens = [re.escape(c) for c in text if not c.isspace()]
+        if text[-1] in ")]}":
+            tokens[-1] += "?"
+        fragment = r"\s*".join(tokens)
     match = re.search(r"^\s*" + fragment if head else fragment + r"\s*$", normalized)
     if match is None:
         return span
@@ -1544,7 +1551,9 @@ def _source_offset(text: str, normalized_pos: int) -> int:
     return len(text)
 
 
-def _trim_math_neighbors(spans: list[LayoutSpan], formula: int, taken: Sequence[Char], *, head: bool) -> None:
+def _trim_math_neighbors(
+    spans: list[LayoutSpan], formula: int, taken: Sequence[Char], *, head: bool, group_tail: bool = False
+) -> None:
     step = 1 if head else -1
     i = formula + step
     while taken and 0 <= i < len(spans) and spans[i].kind == "text":
@@ -1553,12 +1562,12 @@ def _trim_math_neighbors(spans: list[LayoutSpan], formula: int, taken: Sequence[
         if not span.bbox.x0 - 0.5 <= edge.bbox.center[0] <= span.bbox.x1 + 0.5:
             break
         count = len(taken)
-        trimmed = _trim_absorbed_text(span, taken, head=head)
+        trimmed = _trim_absorbed_text(span, taken, head=head, group_tail=group_tail)
         if trimmed is span:
             # 连续前缀也可能被解析器按字体拆在两个正文片段中。
             inside = [c for c in taken if span.bbox.x0 - 0.5 <= c.bbox.center[0] <= span.bbox.x1 + 0.5]
             count = len(inside)
-            trimmed = _trim_absorbed_text(span, inside, head=head)
+            trimmed = _trim_absorbed_text(span, inside, head=head, group_tail=group_tail)
         if trimmed is span:
             break
         spans[i] = trimmed
@@ -1788,6 +1797,11 @@ def _repair_native_formula_edges(line: LayoutLine, row: Sequence[Char]) -> Layou
 
 
 _SCALAR = r"[+\-−]?\d+(?:\.\d+)?"
+_GROUP_ELEMENT = rf"(?:{_SCALAR}|[+\-−]?∞|[^\W\d_])"
+_NATIVE_INTERVAL = rf"[\[(]{_GROUP_ELEMENT},{_GROUP_ELEMENT}[)\]]"
+_NATIVE_SET = rf"\{{{_GROUP_ELEMENT}(?:,{_GROUP_ELEMENT})*\}}"
+_NATIVE_GROUP = re.compile(rf"{_NATIVE_INTERVAL}|{_NATIVE_SET}")
+_GROUP_ESCAPE = str.maketrans({"{": r"\{", "}": r"\}", "∞": r"\infty", "−": "-", ",": ", "})
 _PARAMETER_LIST = re.compile(rf"\([A-Za-z]\s*=\s*{_SCALAR}(?:\s*,\s*{_SCALAR})+\s*\)")
 _PARAMETER_END = re.compile(rf"\s*{_SCALAR}\s*\)")
 _BROKEN_CITE_HEAD = re.compile(r"\[\d+(?:,\d+)*,")
@@ -1795,15 +1809,65 @@ _BROKEN_CITE_TEX = re.compile(r"(?:\^\{)?(\[\d+(?:,\d+)*,?)\}?")
 _BROKEN_CITE_TAIL = re.compile(r"\s*\d+(?:\s*,\s*\d+)*\s*\]")
 
 
+def _complete_native_group(
+    span: LayoutSpan, glyphs: Sequence[Char], surface: str, right_limit: float, size: float
+) -> tuple[LayoutSpan, Sequence[Char]] | None:
+    """公式内的开括号和成员须与同一原生组一致，才从右侧取余项和闭括号。"""
+    latex = span.content.rstrip()
+    _, unmatched = _delimiters(latex)
+    if len(unmatched) != 1 or unmatched[0][1] not in {"(", "[", r"\{"}:
+        return None
+    pos, opener = unmatched[0]
+    partial = "".join(latex[pos:].replace(r"\{", "{").replace(r"\infty", "∞").replace("~", "").split())
+    for match in _NATIVE_GROUP.finditer(surface):
+        start, end = match.span()
+        first, last = glyphs[start], glyphs[end - 1]
+        if (
+            not match[0].replace("−", "-").startswith(partial.replace("−", "-"))
+            or not span.bbox.contains_point(*first.bbox.center, 0.5)
+            or last.bbox.center[0] >= right_limit
+            or (opener != r"\{" and not _RECOVERY_MATH_FONT.search(first.font)
+                and not re.search(r"(?:\\(?:not)?in\b|[∈∉])", latex[:pos]))
+            or any(b.bbox.x0 - a.bbox.x1 > 0.8 * size for a, b in pairwise(glyphs[start:end]))
+        ):  # fmt: skip
+            continue
+        tail = glyphs[start + len(partial) : end]
+        if not tail:
+            continue
+        rest = match[0][len(partial) :]
+        right = r"\right" if re.search(r"\\left\s*$", latex[:pos]) else ""
+        suffix = rest[:-1].translate(_GROUP_ESCAPE) + right + rest[-1].translate(_GROUP_ESCAPE)
+        content = latex + (" " if latex.endswith(",") and len(rest) > 1 else "") + suffix
+        return span.model_copy(update={"bbox": _union_box(span.bbox, _box(tail)), "content": content}), tail
+    return None
+
+
 def _restore_split_numeric_groups(line: LayoutLine, row: Sequence[Char], next_line: LayoutLine | None) -> LayoutLine:
-    """将跨解析边界的数值列表或纯数字引用还给正文。"""
+    """按原生字形收齐数学区间和集合，并将分裂的参数列表及引用还给正文。"""
     spans = line.spans.copy()
     glyphs = [c for c in row if c.c.strip()]
-    surface = _native_letters(glyphs)
-    if len(surface) != len(glyphs):
+    if not glyphs:
         return line
+    surface = _native_letters(glyphs)
+    # 行内连字可能归一化为多个字符。此时用原始串匹配区间，保留逐字形索引。
+    group_surface = surface if len(surface) == len(glyphs) else "".join(c.c for c in glyphs)
+    size, _ = main_metrics(row)
     for i, formula in enumerate(spans):
         if formula.kind != "inline_formula" or not formula.located:
+            continue
+        right_limit = next(
+            (s.bbox.x0 for s in spans[i + 1 :] if s.kind == "inline_formula" and s.located), float("inf")
+        )
+        completed = (
+            _complete_native_group(formula, glyphs, group_surface, right_limit, size)
+            if len(group_surface) == len(glyphs)
+            else None
+        )
+        if completed:
+            spans[i], tail_glyphs = completed
+            _trim_math_neighbors(spans, i, tail_glyphs, head=True, group_tail=True)
+            continue
+        if len(surface) != len(glyphs):
             continue
         if i + 1 < len(spans) and (after := spans[i + 1]).kind == "text":
             unmatched = _delimiters(formula.content)[1]
@@ -1811,7 +1875,6 @@ def _restore_split_numeric_groups(line: LayoutLine, row: Sequence[Char], next_li
             if len(unmatched) != 1 or unmatched[0][1] != "(" or not (tail := _PARAMETER_END.match(plain)):
                 continue
             left = formula.content[: unmatched[0][0]].rstrip()
-            size, _ = main_metrics(row)
             for match in _PARAMETER_LIST.finditer(surface):
                 open_char = glyphs[match.start()]
                 if (
@@ -1854,7 +1917,7 @@ def _restore_split_numeric_groups(line: LayoutLine, row: Sequence[Char], next_li
             ):
                 continue
             spans[i] = LayoutSpan(kind="text", content=text_of(selected), bbox=_box(selected))
-    return line.model_copy(update={"spans": spans})
+    return line.model_copy(update={"spans": [s for s in spans if s.kind != "text" or s.content.strip()]})
 
 
 def _trim_trailing_prose_punct(line: LayoutLine, row: Sequence[Char]) -> LayoutLine:
@@ -2209,6 +2272,8 @@ _MATH_OPERAND = r"(?:[^\W\d_]|\d+(?:\.\d+)?)"
 _SCRIPTED_EQUATION = re.compile(
     rf"(?:∇|∂)?[^\W\d_][=<>≤≥≠≈≉≪≫](?:(?P<constant>const\.)|{_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*)"
 )
+_MEMBERSHIP_GROUP = re.compile(rf"[^\W\d_][∈∉](?:{_NATIVE_GROUP.pattern})")
+_FUNCTION_ARGS = re.compile(rf"\({_GROUP_ELEMENT}(?:,{_GROUP_ELEMENT})*\)")
 _CAPTION_EQUALITY = re.compile(r"([^\W\d_])=(\d+(?:\.\d+)?)")
 _RATE_UNIT = re.compile(rf"(?:{UNIT_SYMBOL})/(?:{UNIT_SYMBOL})(?![A-Za-z/])")
 _ACCENT_COMMANDS = {
@@ -2218,11 +2283,25 @@ _ACCENT_COMMANDS = {
 }
 
 
+def _calligraphic_letter(ch: Char) -> str | None:
+    if ch.c.isascii():
+        return ch.c if ch.c.isupper() and _CALLIGRAPHIC_FONT.fullmatch(ch.font) else None
+    if len(ch.c) == 1 and "SCRIPT" in unicodedata.name(ch.c, "").split():
+        letter = unicodedata.normalize("NFKC", ch.c)
+        if letter.isascii() and letter.isupper():
+            return letter
+    return None
+
+
+def _has_recovery_math_glyph(ch: Char) -> bool:
+    return bool(_RECOVERY_MATH_FONT.search(ch.font) or _is_math_glyph(ch) or _calligraphic_letter(ch))
+
+
 def _native_glyph_latex(ch: Char) -> str:
     if re.search(r"CMEX", ch.font, re.I) and ch.c in _CMEX_BIG_OPS:
         return _CMEX_BIG_OPS[ch.c]
-    if ch.c.isascii() and ch.c.isupper() and _CALLIGRAPHIC_FONT.fullmatch(ch.font):
-        return rf"\mathcal{{{ch.c}}}"
+    if letter := _calligraphic_letter(ch):
+        return rf"\mathcal{{{letter}}}"
     latex = _NATIVE_MATH_SYM.get(ch.c, unicodedata.normalize("NFKC", ch.c))
     return rf"\boldsymbol{{{latex}}}" if ch.bold and ch.c.isalnum() else latex
 
@@ -2292,7 +2371,7 @@ def _native_math_run_to_latex(glyphs: Sequence[Char], *, depth: int = 0) -> str:
 def _has_omitted_math_signal(run: Sequence[Char]) -> bool:
     if len(run) == 1:
         ch = run[0]
-        return ch.c.isascii() and ch.c.isupper() and _CALLIGRAPHIC_FONT.fullmatch(ch.font) is not None
+        return _calligraphic_letter(ch) is not None
     if len(run) < 3:
         return False
     return any(
@@ -2313,8 +2392,10 @@ def _replace_math_hole(
     punct = ""
     if suffix[:1] in {",", ";"} and not wanted.endswith(suffix):
         punct, suffix = suffix[0], suffix[1:]
+    # 两层经位置核实的重音足以识别短行末尾的变量，仍须对齐缺口外的正文。
+    stacked = accent and len({_ACCENT_COMMANDS[g.c] for g in glyphs[start:end] if g.c in _ACCENT_COMMANDS}) > 1
     if (
-        len(prefix) + len(suffix) < 8
+        len(prefix) + len(suffix) < (1 if stacked else 8)
         or len(prefix) + len(suffix) > len(wanted)
         or not wanted.startswith(prefix)
         or not wanted.endswith(suffix)
@@ -2370,6 +2451,42 @@ def _recover_partially_omitted_math(
         latex = _native_math_run_to_latex(glyphs[start:expr_end])
         if constant := equation["constant"]:
             latex += rf" \mathrm{{{constant}}}"
+        if parts := _replace_math_hole(span, glyphs, start, end, latex):
+            return parts
+
+    for match in _MEMBERSHIP_GROUP.finditer(text):
+        start, relation = base[match.start()], base[match.start() + 1]
+        end = base[match.end() - 1] + 1
+        if (
+            not _has_recovery_math_glyph(glyphs[relation])
+            or (start and glyphs[start - 1].c.isalnum() and not space_before[start])
+            or any(b.bbox.x0 - a.bbox.x1 > 0.8 * size for a, b in pairwise(glyphs[start:end]))
+        ):
+            continue
+        head = _native_math_run_to_latex(glyphs[start:relation])
+        operator = _SET_RELATIONS[glyphs[relation].c]
+        group = match[0][2:].translate(_GROUP_ESCAPE)
+        if parts := _replace_math_hole(span, glyphs, start, end, f"{head} {operator} {group}"):
+            return parts
+
+    for i, (start, end) in enumerate(pairwise(base)):
+        ch = glyphs[start]
+        if (
+            not ch.c.isalpha() or not _has_recovery_math_glyph(ch) or end == start + 1
+            or baseline is None or not all((c.origin_y or 0) > baseline for c in glyphs[start + 1 : end])
+            or space_before[start + 1] or (start and glyphs[start - 1].c.isalnum() and not space_before[start])
+        ):  # fmt: skip
+            continue
+        args = _FUNCTION_ARGS.match(text, i + 1)
+        if args and not space_before[end]:
+            end = base[args.end() - 1] + 1
+        elif not _calligraphic_letter(ch):
+            continue
+        if (end < len(glyphs) and glyphs[end].c.isalnum() and not space_before[end]) or any(
+            b.bbox.x0 - a.bbox.x1 > 0.5 * size for a, b in pairwise(glyphs[start:end])
+        ):
+            continue
+        latex = _native_math_run_to_latex(glyphs[start:end])
         if parts := _replace_math_hole(span, glyphs, start, end, latex):
             return parts
 
@@ -2634,7 +2751,7 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
     """从原生正文、脚注和图注中补回有字形证据的行内数学公式。"""
     if block.type not in (BlockType.TEXT, BlockType.FOOTNOTE, BlockType.CAPTION) or not block.lines:
         return block
-    if not any(_RECOVERY_MATH_FONT.search(c.font) for c in chars):
+    if not any(_has_recovery_math_glyph(c) for c in chars):
         return block
     rows = visual_lines(chars)
     centers = [statistics.median(c.bbox.center[1] for c in row) for row in rows]
@@ -2645,7 +2762,7 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
             continue
         idx = _line_row(line, chars, centers)
         row = rows[idx]
-        if not any(_RECOVERY_MATH_FONT.search(c.font) for c in row):
+        if not any(_has_recovery_math_glyph(c) for c in row):
             continue
         size, baseline = main_metrics(row)
         existing = [s.bbox for s in line.spans if s.kind == "inline_formula" and s.located]

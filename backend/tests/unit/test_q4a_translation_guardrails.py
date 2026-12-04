@@ -336,6 +336,21 @@ def test_invalid_c0_output_retries_before_stripping(control):
     assert list(cache.data.values()) == ["结果收敛。"]
 
 
+def test_replacement_character_retries_only_the_affected_segment():
+    samples = [_segment(0, "The method converges."), _segment(1, "The definition remains valid.")]
+    chat = _Chat(
+        ChatResult(text="1|方法收敛。\n2|该定\ufffd义仍成立。"),
+        ChatResult(text="1|该定义仍成立。"),
+    )
+    cache = _Cache()
+    translated, report = asyncio.run(translate(samples, chat=chat, cache=cache, ctx=DocContext()))
+    assert report.requests == 2
+    assert [s.target for s in translated] == ["方法收敛。", "该定义仍成立。"]
+    assert re.findall(r"^\d+\|(.+)", chat.calls[1][1], re.M) == [samples[1].source]
+    assert "U+FFFD" in chat.calls[1][1]
+    assert set(cache.data.values()) == {"方法收敛。", "该定义仍成立。"}
+
+
 def test_numbered_response_keeps_normal_layout_whitespace():
     assert parse_numbered("1|\t结果\r\n继续。", batch_size=1) == {1: "结果继续。"}
 
@@ -463,7 +478,7 @@ def test_cache_key_is_deterministic_and_covers_semantic_inputs():
     seg = _segment(1, "A paragraph.")
     version = cache_key(seg, "m", {"b": "乙", "a": "甲"}, "default", reference_terms={"y": "乙", "x": "甲"})
     assert version == cache_key(seg, "m", {"a": "甲", "b": "乙"}, "default", reference_terms={"x": "甲", "y": "乙"})
-    assert VALIDATION_VERSION == 12
+    assert VALIDATION_VERSION == 13
     default = cache_key(seg, "m", {}, "default")
     keys = [
         default,
