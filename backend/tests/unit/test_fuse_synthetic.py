@@ -599,3 +599,109 @@ def test_partial_fusion_ignores_omitted_pages_and_late_abstract_fallback(tmp_pat
     assert [page.index for page in doc.pages if page.missing_layout] == [10]
     full_doc, _ = fuse("0123456789abcdef", layout, inputs, used_cloud=True)
     assert len(full_doc.meta.abstract.split()) >= 60
+
+
+_TABLE_PROSE = (
+    "The samples were prepared under the same conditions, and the first group was stored in a dry chamber. "
+    "The other samples were left in the laboratory until the end of the observation period, "
+    "and only the measurements obtained before that point are discussed."
+)
+
+
+@pytest.mark.parametrize(
+    ("markup", "kind", "caption", "expected"),
+    [
+        ("<tr><td>{}</td></tr>", PageKind.SCANNED, False, BlockType.TEXT),
+        ("<tr><td>{}</td></tr>", PageKind.SCANNED, True, BlockType.TABLE),
+        ("<tr><td>{}</td></tr>", PageKind.NATIVE, False, BlockType.TABLE),
+        ("<tr><td>{}</td><td>42</td></tr>", PageKind.SCANNED, False, BlockType.TABLE),
+        ('<tr><td colspan="2">{}</td></tr>', PageKind.SCANNED, False, BlockType.TABLE),
+    ],
+)
+def test_mineru_table_markup_is_required_to_have_one_prose_cell_per_row(
+    markup: str, kind: PageKind, caption: bool, expected: BlockType
+) -> None:
+    coords = [50, 60, 550, 680]
+    html = "<html><body><table>" + markup.format(_TABLE_PROSE) + "</table></body></html>"
+    parsed = normalize(
+        {
+            "pdf_info": [
+                {
+                    "page_idx": 0,
+                    "page_size": [600, 800],
+                    "para_blocks": [
+                        {
+                            "type": "table",
+                            "blocks": [
+                                {
+                                    "type": "table_body",
+                                    "bbox": coords,
+                                    "lines": [{"bbox": coords, "spans": [{"type": "table", "html": html}]}],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    if caption:
+        title = layout_block(1, BlockType.CAPTION, [50, 30, 210, 50], "Table 1. Observations")
+        title.source_type = "table_caption"
+        parsed.pages[0].blocks.append(title)
+    page = CharPage(index=0, width=600, height=800, kind=kind)
+    doc, _ = fuse("synthetic", parsed, [page], used_cloud=True)
+    assert doc.pages[0].blocks[0].type is expected
+    body = [s for s in segment(doc) if "p0-b0" in s.block_ids]
+    assert [s.source for s in body] == ([_TABLE_PROSE] if expected is BlockType.TEXT else [])
+
+
+def test_missing_scan_table_html_uses_only_single_column_ocr_paragraphs(tmp_path: Path) -> None:
+    path = tmp_path / "scan.pdf"
+    row = "The observations were recorded and the equipment was inspected."
+    grid = "0.25                 18.0                 15.7"
+    with pymupdf.open() as pdf:
+        image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 50), 0)
+        image.clear_with(255)
+        for text in (row, grid):
+            page = pdf.new_page(width=600, height=800)
+            page.insert_image(page.rect, pixmap=image)
+            for y in (*(100 + 14 * i for i in range(8)), *(330 + 14 * i for i in range(8))):
+                page.insert_text((60, y), text, fontsize=10, fontname="cour", render_mode=3)
+            page.insert_text((240, 265), "a + b = c", fontsize=10, fontname="cour", render_mode=3)
+        pdf.save(path)
+
+    table = layout_block(0, BlockType.TABLE, [45, 70, 560, 705])
+    table.source_type = "table_body"
+    layout = single_page_layout(table)
+    layout.pages.append(layout.pages[0].model_copy(update={"index": 1}))
+    pages = extract(path)
+    assert all(p.kind is PageKind.SCANNED and not p.chars for p in pages)
+    doc, _ = fuse("synthetic", layout, pages, used_cloud=True)
+    assert [b.type for b in doc.pages[0].blocks] == [BlockType.TEXT, BlockType.TEXT]
+    assert doc.pages[1].blocks[0].type is BlockType.TABLE
+    segments = segment(doc)
+    assert len(segments) == 2 and all(s.source.count(row) == 8 for s in segments)
+    assert all("a + b = c" not in s.source for s in segments)
+
+
+def test_scan_symbol_definitions_recover_formula_spans_and_leave_code_unchanged() -> None:
+    definitions = (
+        "c, chord length.\nx, distance along the chord.\ny, distance normal to the surface.\nμ, viscosity of air."
+    )
+    code = 'def collect(values):\n    return {"first": values[0], "second": values[1]}'
+    block = layout_block(0, BlockType.CODE, [40, 40, 540, 540], definitions)
+    block.source_type = "code_body"
+    block.lines[0].spans.append(LayoutSpan(kind="inline_formula", content=r"\mu=a+b", bbox=block.bbox))
+    real = layout_block(1, BlockType.CODE, [40, 600, 540, 720], code)
+    real.source_type = "code_body"
+    doc, _ = fuse(
+        "synthetic",
+        single_page_layout(block, real),
+        [CharPage(index=0, width=600, height=800, kind=PageKind.SCANNED)],
+        used_cloud=True,
+    )
+    assert [b.type for b in doc.blocks()] == [BlockType.TEXT, BlockType.CODE]
+    (seg,) = segment(doc)
+    assert seg.formulas == {"m1": r"\mu=a+b"}
+    assert seg.source.startswith("c, chord length. x, distance along the chord.")

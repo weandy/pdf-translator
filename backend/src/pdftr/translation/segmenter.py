@@ -11,7 +11,17 @@ from collections.abc import Collection, Iterable
 
 from pdftr.domain.document_name import paper_title_blocks
 from pdftr.domain.ids import segment_id
-from pdftr.domain.ir import Block, BlockType, Document, FormulaRef, Segment, SegmentPart, SegmentStatus, Span
+from pdftr.domain.ir import (
+    Block,
+    BlockType,
+    Document,
+    FormulaRef,
+    Segment,
+    SegmentPart,
+    SegmentStatus,
+    Span,
+    can_continue,
+)
 from pdftr.domain.text import INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, UNIT_SYMBOL, visible_length
 
 # MinerU 会把序数词的上标（如 1^{st}、2^{nd}）识别成公式；模型会正确地把它译成“一阶”“二阶”，
@@ -392,11 +402,15 @@ def segment(
         skip.update(exclude_block_ids)
     candidates = [b for b in blocks if b.id not in skip and _wanted(b, include_references, include_figures)]
     inline_hyphenated, inline_joined = _inline_words(candidates)
-    selected = {b.id for b in candidates if page_set is None or b.page in page_set}
+    selected = {b.id: b for b in candidates if page_set is None or b.page in page_set}
+    page_of = {page.index: page for page in doc.pages}
     next_of = {
-        b.continues_from: b
+        prev.id: b
         for b in blocks
-        if b.continues_from is not None and b.continues_from in selected and b.id in selected
+        if b.id in selected
+        and b.continues_from is not None
+        and (prev := selected.get(b.continues_from)) is not None
+        and can_continue(prev, b, page_of)
     }
     segments: list[Segment] = []
     emitted_blocks: set[str] = set()

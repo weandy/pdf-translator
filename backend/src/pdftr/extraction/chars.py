@@ -2,6 +2,7 @@
 
 import re
 from pathlib import Path
+from statistics import median
 from typing import Any, cast
 
 import pymupdf
@@ -10,6 +11,7 @@ from pymupdf.mupdf import fz_unicode_from_glyph_name
 from pdftr.domain.chars import Char, CharPage
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import PageKind
+from pdftr.domain.layout import LayoutLine, LayoutSpan
 from pdftr.domain.text import ILLEGAL_CONTROL
 from pdftr.extraction.classify import classify, image_coverage, invisible_ratio
 
@@ -94,6 +96,64 @@ def _control_glyphs(page: pymupdf.Page, font: str) -> dict[str, str]:
     return {c: value for c, value in first.items() if all(m.get(c) == value for m in others)}
 
 
+def _scan_ocr_lines(chars: list[Char]) -> list[LayoutLine]:
+    """压缩扫描页的隐形文字，按基线归并被 OCR 拆开的单词，留下明显列间距。"""
+    horizontal = [ch for ch in chars if ch.upright]
+    if not (sizes := [ch.size for ch in horizontal if ch.c.strip()]):
+        return []
+    size = median(sizes)
+    tokens = re.findall(r"[A-Za-z]+", "".join(ch.c for ch in horizontal))
+    spaced_letters = 4 * sum(len(word) == 1 and word not in ("a", "A", "I") for word in tokens) > len(tokens)
+
+    def baseline(ch: Char) -> float:
+        return ch.origin_y if ch.origin_y is not None else ch.bbox.center[1]
+
+    rows: list[list[Char]] = []
+    for ch in sorted(horizontal, key=baseline):
+        if not rows or baseline(ch) - baseline(rows[-1][0]) > 0.48 * size:
+            rows.append([])
+        rows[-1].append(ch)
+    result = []
+    for row in rows:
+        spans: list[LayoutSpan] = []
+        run: list[Char] = []
+        text: list[str] = []
+        space = False
+        for ch in sorted(row, key=lambda c: c.bbox.x0):
+            if not ch.c.strip():
+                space = True
+                continue
+            if run:
+                prev = run[-1]
+                gap = ch.bbox.x0 - prev.bbox.x1
+                if gap > 2.75 * size:
+                    spans.append(_ocr_span(run, text))
+                    run, text = [], []
+                elif gap >= 0.45 * size or (not spaced_letters and (space or ch.line != prev.line)):
+                    text.append(" ")
+            run.append(ch)
+            text.append(ch.c)
+            space = False
+        if run:
+            spans.append(_ocr_span(run, text))
+        if spans:
+            result.append(LayoutLine(bbox=_bounds([span.bbox for span in spans]), spans=spans))
+    return result
+
+
+def _bounds(boxes: list[Rect]) -> Rect:
+    return Rect(
+        x0=min(box.x0 for box in boxes),
+        y0=min(box.y0 for box in boxes),
+        x1=max(box.x1 for box in boxes),
+        y1=max(box.y1 for box in boxes),
+    )
+
+
+def _ocr_span(chars: list[Char], text: list[str]) -> LayoutSpan:
+    return LayoutSpan(kind="text", content="".join(text), bbox=_bounds([ch.bbox for ch in chars]), located=False)
+
+
 def _page(page: pymupdf.Page) -> CharPage:
     chars: list[Char] = []
     control_maps: dict[str, dict[str, str]] = {}
@@ -142,7 +202,8 @@ def _page(page: pymupdf.Page) -> CharPage:
         rotation=page.rotation,
         kind=kind,
         has_images=coverage > 0,
-        chars=[] if kind is PageKind.SCANNED else chars,  # 扫描页的隐形 OCR 文字不可靠，一律用解析服务的识别结果
+        chars=[] if kind is PageKind.SCANNED else chars,
+        ocr_lines=_scan_ocr_lines(chars) if kind is PageKind.SCANNED else [],
         vector_swatches=_vector_swatches(page) if kind is PageKind.NATIVE else [],
     )
 

@@ -410,9 +410,10 @@ def test_restore_citation_superscripts_recovers_only_true_superscript_citations(
 # ---- 4. [P1-2] 跨栏/跨页/绕图与同栏相邻块续接增强 ----
 
 
-def test_continuation_over_large_floating_figure_and_unfinished_proper_nouns():
-    # 页面上半部被大图+图注占满（超过 0.35 * 800 = 280），下方左栏首个正文块应续接上页末尾，
-    # 且前块以 the/in/_ 结尾时，后块以大写专名/Table 2/全大写宏开头的长段也能续接。
+@pytest.mark.parametrize("table_spans_columns", [True, False])
+def test_continuation_respects_page_table_barrier_and_unfinished_proper_nouns(table_spans_columns: bool):
+    # 同页绕图和同栏续接照常进行，跨页只在目标正文栏没有大块表格阻隔时续接。
+    table_x, table_width = (50, 500) if table_spans_columns else (320, 230)
     p0_blocks = [
         _layout_block(0, BlockType.TEXT, 50, 650, "achieves lower top-5 error on the"),
         _layout_block(1, BlockType.FIGURE, 320, 40, "", w=230, h=340),
@@ -428,8 +429,8 @@ def test_continuation_over_large_floating_figure_and_unfinished_proper_nouns():
         _layout_block(4, BlockType.TEXT, 320, 680, "results are summarized and shown in", w=230),
     ]
     p1_blocks = [
-        _layout_block(0, BlockType.TABLE, 50, 40, "", w=500, h=350),
-        _layout_block(1, BlockType.CAPTION, 50, 395, "Table 2. Detailed benchmark results.", w=500, h=18),
+        _layout_block(0, BlockType.TABLE, table_x, 40, "", w=table_width, h=350),
+        _layout_block(1, BlockType.CAPTION, table_x, 395, "Table 2. Detailed benchmark results.", w=table_width, h=18),
         _layout_block(
             2,
             BlockType.TEXT,
@@ -461,11 +462,11 @@ def test_continuation_over_large_floating_figure_and_unfinished_proper_nouns():
     ]
     doc, report = fuse("synthetic", layout, pages, used_cloud=False)
     assert doc.pages[0].blocks[3].continues_from == doc.pages[0].blocks[0].id
-    assert doc.pages[1].blocks[2].continues_from == doc.pages[0].blocks[4].id
+    assert doc.pages[1].blocks[2].continues_from == (None if table_spans_columns else doc.pages[0].blocks[4].id)
     assert doc.pages[1].blocks[4].continues_from == doc.pages[1].blocks[3].id
     assert doc.pages[1].blocks[6].continues_from is None
     assert doc.pages[1].blocks[8].continues_from is None
-    assert report.continuations == 3
+    assert report.continuations == (2 if table_spans_columns else 3)
 
 
 # ---- 5. [P2-3] 扫描页同栏短 TITLE 几何纠序 + Keywords. 独立拆块 ----
@@ -525,7 +526,7 @@ def test_split_layout_separates_non_first_keywords_line(kw_line: str):
 
 
 def test_heading_align_centers_symmetric_single_column_title_and_keeps_left_column_titles_left(tmp_path: Path):
-    assert EXPORT_CACHE_VERSION == 31
+    assert EXPORT_CACHE_VERSION == 32
 
     def title_block(bid: str, bbox: list[float], text: str) -> Block:
         r = Rect.of(bbox)

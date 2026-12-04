@@ -29,6 +29,7 @@ from pdftr.translation.batching import (
     control_character_problems,
     equation_reference_problems,
     estimate_tokens,
+    incomplete_prose_problems,
     italic_problems,
     make_batches,
     next_segment_problems,
@@ -328,6 +329,7 @@ def _target_problems(
     prev_context: str = "",
     next_source: str = "",
     next_target: str = "",
+    role: BlockType | None = None,
 ) -> list[str]:
     if problems := control_character_problems(target) or _protocol_tag_problems(source, target):
         return problems
@@ -359,6 +361,8 @@ def _target_problems(
         + _context_leakage_problems(source, target, prev_context)
         + next_segment_problems(source, target, next_source, next_target)
     )
+    if not anchors and role in (None, BlockType.TEXT):
+        anchors = incomplete_prose_problems(source, target)
     return anchors or prose_problems(source, target, translated_terms=translated_terms)
 
 
@@ -672,7 +676,12 @@ async def translate(
         if use_cache and (hit := cache.get(key)):
             hit = restore_parenthetical_citations(seg.source, hit)
             if not _target_problems(
-                seg.source, hit, translated_terms=active_terms, formulas=seg.formulas, prev_context=prev_context
+                seg.source,
+                hit,
+                translated_terms=active_terms,
+                formulas=seg.formulas,
+                prev_context=prev_context,
+                role=seg.role,
             ):
                 seg.target, seg.status = normalize_cjk_spacing(hit), SegmentStatus.DONE
                 report.cached += 1
@@ -844,6 +853,7 @@ async def translate(
                     prev_context=u.prev_context,
                     next_source=batch[n].source if n < len(batch) else "",
                     next_target=normalize_formula_placeholders(got.get(n + 1, "")),
+                    role=u.role,
                 )
                 if target
                 else []

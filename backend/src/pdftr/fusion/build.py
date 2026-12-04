@@ -26,6 +26,7 @@ from pdftr.domain.ir import (
     Page,
     PageKind,
     Span,
+    can_continue,
 )
 from pdftr.domain.layout import LayoutBlock, LayoutResult
 from pdftr.domain.text import ILLEGAL_CONTROL, INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, is_pua
@@ -44,6 +45,7 @@ from pdftr.fusion.formula_align import (
 )
 from pdftr.fusion.native_lines import footnote_fragments, json_block_orders, prose_in_code_block, restore_native_lines
 from pdftr.fusion.relocate import RelocationReport, dedupe_page_blocks, relocate
+from pdftr.fusion.scan_prose import recover_scan_prose
 from pdftr.fusion.structure import margin_marks, split_layout
 from pdftr.fusion.style import block_style
 from pdftr.fusion.text_fix import (
@@ -230,8 +232,13 @@ def _fuse_relocated(
         for lb, chars in sorted(zip(lp.blocks, per_block, strict=True), key=lambda pair: pair[0].order):
             if owners.get(lb.order) in restored_notes:
                 continue
+            scan_prose: list[LayoutBlock] = []
             if lb.order in json_orders:
                 lb = lb.model_copy(update={"type": BlockType.CODE})
+            elif cp.kind is PageKind.SCANNED:
+                scan_prose = recover_scan_prose(lb, cp, lp.blocks)
+                if scan_prose:
+                    lb = scan_prose[0]
             elif lb.order in restored_notes:
                 lb, chars = restored_notes[lb.order]
             elif cp.kind is PageKind.NATIVE:
@@ -253,6 +260,7 @@ def _fuse_relocated(
                 lb = restore_detached_integral_limits(lb, chars)
             first = len(blocks)
             pieces, matched = split_layout(lb, chars, marks, cp.width)
+            pieces.extend((piece, [], False) for piece in scan_prose[1:])
             if matched:
                 kept_on_background.update(matched)
                 marks = [mark for mark in marks if id(mark.chars[0]) not in matched]
@@ -288,9 +296,10 @@ def _fuse_relocated(
             Page(index=cp.index, width=cp.width, height=cp.height, rotation=cp.rotation, kind=cp.kind, blocks=blocks)
         )
 
+    page_of = {page.index: page for page in pages}
     for target, source in rel.links.items():
         nxt, prev = endpoints[target][0], endpoints[source][1]
-        if not nxt.list_item:
+        if not nxt.list_item and can_continue(prev, nxt, page_of):
             nxt.continues_from = prev.id
             report.continuations += 1
     for page in pages:
@@ -434,6 +443,7 @@ def _supplement_continuations(pages: list[Page]) -> int:
         across = prev.page != nxt.page or _column(prev, page_of[prev.page]) != _column(nxt, page_of[nxt.page])
         return (
             prev.id not in used
+            and can_continue(prev, nxt, page_of)
             and bool(text[prev.id])
             and not (prev.list_item and PUBLICATION_DATE.match(text[prev.id]))
             and not _SENTENCE_END.search(text[prev.id])
@@ -670,6 +680,10 @@ def _size_for_scan(lb: LayoutBlock) -> float:
         line_heights = [line.bbox.height for line in lb.lines if line.bbox.height > 0]
         if line_heights:
             return round(min(max(statistics.median(line_heights) * 0.95, 5.0), 24.0), 2)
+    if lb.type is BlockType.TEXT and lb.source_type == "table_body" and len(lb.lines) > 1:
+        # 隐形 OCR 补回的正文有逐行坐标，用行高避免长短不一的段落字号影响续接。
+        height = statistics.median(line.bbox.height for line in lb.lines)
+        return round(min(max(height / 1.25, 5.0), 24.0), 2)
     text = "".join(s.content for ln in lb.lines for s in ln.spans)
     width, height = lb.bbox.width, lb.bbox.height
     if not text or width <= 0 or height <= 0:

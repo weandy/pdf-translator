@@ -105,6 +105,15 @@ def _lines(raw: dict[str, Any]) -> tuple[list[LayoutLine], str | None]:
 
 def _block(raw: dict[str, Any], btype: BlockType, order: int, *, discarded: bool = False) -> LayoutBlock:
     lines, latex = _lines(raw)
+    table_html = None
+    if btype is BlockType.TABLE:
+        markup = [
+            span["html"]
+            for line in raw.get("lines", [])
+            for span in line.get("spans", [])
+            if isinstance(span.get("html"), str) and span["html"].strip()
+        ]
+        table_html = "".join(markup) or (raw["html"] if isinstance(raw.get("html"), str) else None)
     return LayoutBlock(
         type=btype,
         bbox=Rect.of(raw["bbox"]),
@@ -116,6 +125,7 @@ def _block(raw: dict[str, Any], btype: BlockType, order: int, *, discarded: bool
         placeholder=bool(raw.get("lines_deleted")) and not raw.get("lines"),
         discarded=discarded,
         source_type=raw.get("type", ""),
+        table_html=table_html,
     )
 
 

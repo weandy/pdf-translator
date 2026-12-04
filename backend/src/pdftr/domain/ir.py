@@ -4,6 +4,7 @@
 IR 在解析完成后不再改动；译文单独存放在段落（Segment）里。
 """
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
@@ -98,6 +99,26 @@ class Page(BaseModel):
     kind: PageKind = PageKind.NATIVE
     missing_layout: bool = False  # 任务选页中，有内容但没有版面解析结果
     blocks: list[Block] = Field(default_factory=list)
+
+
+def can_continue(prev: Block, nxt: Block, pages: Mapping[int, Page]) -> bool:
+    """跨页只接物理相邻页，同栏内横跨半栏的大块未译内容会截断续接。"""
+    if prev.page == nxt.page:
+        return True
+    if nxt.page != prev.page + 1:
+        return False
+    before, after = pages.get(prev.page), pages.get(nxt.page)
+    if before is None or after is None:
+        return False
+    for block, page, top, bottom in ((prev, before, prev.bbox.y1, before.height), (nxt, after, 0.0, nxt.bbox.y0)):
+        for other in page.blocks:
+            if other.id == block.id or other.translatable:
+                continue
+            height = min(bottom, other.bbox.y1) - max(top, other.bbox.y0)
+            width = min(block.bbox.x1, other.bbox.x1) - max(block.bbox.x0, other.bbox.x0)
+            if height >= 0.15 * page.height and width >= 0.5 * block.bbox.width:
+                return False
+    return True
 
 
 class DocMeta(BaseModel):

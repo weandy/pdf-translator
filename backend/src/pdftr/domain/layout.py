@@ -39,6 +39,7 @@ class LayoutBlock(BaseModel):
     # 块级解析器（如 PaddleOCR-VL）只给块坐标与内容，行内公式以 $LaTeX$ 标出、没有位置；
     # 此时 lines 为空，由融合阶段对照 PDF 字符拆成行与片段并推算公式位置（fusion/formula_align.py）
     content: str | None = None
+    table_html: str | None = None  # 表格的原始结构，用于区分网格和误标为表格的正文
 
 
 class LayoutPage(BaseModel):

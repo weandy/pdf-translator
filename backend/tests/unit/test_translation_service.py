@@ -1073,3 +1073,79 @@ def test_reduction_factor_guard_retries_only_the_segment_with_wrong_direction() 
     assert all(seg.status is SegmentStatus.DONE for seg in done)
     assert [seg.target for seg in done] == [fixed, "推理加速3倍。"]
     assert set(cache.data.values()) == {fixed, "推理加速3倍。"}
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("The shape changes by 5 percent of the chord.", "形状变化为弦长的5%。"),
+        ("The error is about 3 per cent of the chord.", "误差约为弦长的3％。"),
+        ("The 30-percent-chord station and the 20-per-cent station agree.", "弦长30%与20%处结果一致。"),
+        ("The model predicts 2.50 PER CENT and −.5 per‑cent.", "模型预测2.5%和-0.5%。"),
+        ("The samples contain 20 and 30 percent of the compound.", "样本的化合物含量分别为20%和30%。"),
+        ("The compound accounts for 20 to 30 per cent.", "化合物占20%-30%。"),
+        ("The compound accounts for 20%-30%.", "化合物占20%至30%。"),
+        ("The temperature changed by −3% to −2%.", "温度变化为-3%至-2%。"),
+        ("The estimates vary from 2 to 5 percent.", "估计值在百分之二至五之间。"),
+        ("The estimates vary from 2 to 5 percent.", "估计值在百分之二至百分之五之间。"),
+        ("The indicated pressure changes by thirty-seven percent.", "指示压力变化百分之三十七。"),
+        ("The indicated pressure increases by one hundred and eight percent.", "指示压力增加108%。"),
+        ("The reported value is 0.3 percent.", "报告值为百分之零点三。"),
+        ("The reported value is 0.3 percent.", "报告值为0.3 percent量级。"),
+        ("We compared the 2-, 5-, and 10-percent stations.", "我们比较了2、5和10百分站位。"),
+        ("We compared it with the 100-percent solid sample.", "我们将其与全固态样本进行了比较。"),
+    ],
+)
+def test_spelled_percentages_and_shared_units_use_the_same_fact_check(source: str, target: str) -> None:
+    assert _target_problems(source, target) == []
+    assert any("新增" in issue for issue in _target_problems(source, f"{target}另外达到47%。"))
+
+
+def test_percent_word_requires_a_unit_and_keeps_omission_check() -> None:
+    assert any("新增" in issue for issue in _target_problems("Select the 20th percentile.", "选择20%。"))
+    assert any("遗漏" in issue for issue in _target_problems("The rate was 20 to 30 percent.", "比率为30%。"))
+
+
+_LONG_FINDING = (
+    "We use the first group to establish the expected pattern in the new collection. "
+    "Although the second group is larger and the measurements were taken in a different laboratory, "
+    "both groups follow the same trend across the observation period. "
+    "The comparison of the monthly records is shown in Fig. 24."
+)
+_CUT_FINDING = "我们用第一组建立新数据的预期模式。尽管第二组规模更大，测量由不同实验室完"
+_FULL_FINDING = (
+    "我们用第一组建立新数据的预期模式。尽管第二组规模更大，测量由不同实验室完成，"
+    "两组在整个观测期间仍呈现相同趋势。每月记录的比较见图24。"
+)
+
+
+def test_incomplete_long_prose_requires_more_than_missing_punctuation() -> None:
+    assert any("截断" in issue for issue in _target_problems(_LONG_FINDING, _CUT_FINDING))
+    assert _target_problems(_LONG_FINDING, _FULL_FINDING.rstrip("。")) == []
+    assert _target_problems(_LONG_FINDING, f"“{_FULL_FINDING}”") == []
+    assert _target_problems(_LONG_FINDING, _CUT_FINDING, role=BlockType.CAPTION) == []
+    assert _target_problems(_LONG_FINDING, _CUT_FINDING, role=BlockType.TITLE) == []
+    assert _target_problems(_LONG_FINDING.removesuffix("."), _CUT_FINDING) == []
+    assert _target_problems(_LONG_FINDING.removesuffix("Fig. 24.") + "i.e.", _CUT_FINDING) == []
+    assert _target_problems("The new collection.", "新数据") == []
+
+
+def test_truncated_candidate_with_stop_finish_is_retried_as_one_segment() -> None:
+    class TruncatingChat(FakeChat):
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            self.calls.append((user, opts))
+            if len(self.calls) == 1:
+                return ChatResult(text=f"1|{_CUT_FINDING}\n2|计时准确。", finish_reason="stop")
+            assert "译文疑似截断" in user
+            assert "The timer is accurate." not in user
+            return ChatResult(text=f"1|{_FULL_FINDING}", finish_reason="stop")
+
+    cache = DictCache()
+    chat = TruncatingChat()
+    segs, report = asyncio.run(
+        translate([_seg(0, _LONG_FINDING), _seg(1, "The timer is accurate.")], chat=chat, cache=cache, ctx=DocContext())
+    )
+    assert [s.target for s in segs] == [_FULL_FINDING, "计时准确。"]
+    assert [s.status for s in segs] == [SegmentStatus.DONE, SegmentStatus.DONE]
+    assert report.attempts == {"j-s0": 2, "j-s1": 1}
+    assert _CUT_FINDING not in cache.data.values()

@@ -173,13 +173,14 @@ def test_relocate_splits_overlapping_cross_page_lines_and_chains_to_pi_plus_2():
     b3 = doc.block("p3-b0")
     assert b1 is not None and b2 is not None and b3 is not None
     assert b1.translatable and b2.translatable and b3.translatable
-    assert b2.continues_from == "p1-b5"
+    # 大图阻断前一页的续接，已归位正文仍可续接到下一页。
+    assert b2.continues_from is None
     assert b3.continues_from == "p2-b8"
     assert "studies.<sup>11–13</sup>" in b2.spans[0].text
     assert report.moved_lines == 4
 
 
-def test_relocate_crosses_figure_only_page_to_pi_plus_2_but_stops_at_unrelated_text_page():
+def test_relocate_keeps_text_after_figure_page_in_place_without_a_continuation():
     lead = LayoutBlock(
         type=BlockType.TEXT,
         bbox=Rect.of([50, 680, 290, 740]),
@@ -205,8 +206,10 @@ def test_relocate_crosses_figure_only_page_to_pi_plus_2_but_stops_at_unrelated_t
         ],
     )
     moved, rel = relocate(layout_fig)
-    assert rel.links == {(2, 0): (0, 0)}
+    assert rel.links == {}
     assert rel.moved_lines == 1 and not moved.pages[2].blocks[0].placeholder
+    assert moved.pages[0].blocks[0].lines == lead.lines[:1]
+    assert moved.pages[2].blocks[0].lines == lead.lines[1:]
 
     # 负例：pi+1 存在独立正文且未命中 pi+1 占位块时，不得跨页远距离误配到 pi+2
     p1_with_text = LayoutPage(
@@ -622,7 +625,7 @@ def test_footnote_does_not_break_cross_page_continuation_while_title_still_block
 
 def test_cite_links_match_explicit_chinese_and_english_prefixes_only():
     assert LINKS_VERSION == 12
-    assert EXPORT_CACHE_VERSION == 31
+    assert EXPORT_CACHE_VERSION == 32
 
     def cite(anchor: str, x: float) -> PdfLink:
         return PdfLink(

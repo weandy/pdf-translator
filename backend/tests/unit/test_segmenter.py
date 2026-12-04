@@ -330,3 +330,44 @@ def test_recover_numeric_references_and_units_without_touching_math_variables():
 )
 def test_textual_formula_recovers_spaced_mineru_text_only(latex, before, expected):
     assert textual_formula(latex, before) == expected
+
+
+@pytest.mark.parametrize(
+    ("barrier", "should_join"),
+    [
+        ("skipped_page", False),
+        ("before_head", False),
+        ("after_tail", False),
+        ("untranslated_text", False),
+        ("other_column", True),
+        ("none", True),
+    ],
+)
+def test_legacy_continuations_respect_physical_page_edges(barrier: str, should_join: bool) -> None:
+    next_page = 2 if barrier == "skipped_page" else 1
+    lead = _block("p0-b0", 0, BlockType.TEXT, [_text("The results are shown")])
+    lead.bbox = Rect.of([30, 500, 290, 540])
+    tail = _block(
+        f"p{next_page}-b1", next_page, BlockType.TEXT, [_text("in the following plot.")], continues_from=lead.id
+    )
+    tail.bbox = Rect.of([30, 240, 290, 280])
+    left = Page(index=0, width=600, height=800, blocks=[lead])
+    right = Page(index=next_page, width=600, height=800, blocks=[tail])
+    pages = [left, right]
+    if barrier == "skipped_page":
+        empty = _block("p1-b0", 1, BlockType.TABLE, [])
+        empty.bbox = Rect.of([30, 40, 580, 760])
+        pages.insert(1, Page(index=1, width=600, height=800, blocks=[empty]))
+    elif barrier in ("before_head", "other_column"):
+        table = _block("p1-b0", 1, BlockType.TABLE, [])
+        table.bbox = Rect.of([300, 40, 580, 220] if barrier == "other_column" else [30, 40, 580, 220])
+        right.blocks.insert(0, table)
+    elif barrier in ("after_tail", "untranslated_text"):
+        kind = BlockType.CODE if barrier == "after_tail" else BlockType.TEXT
+        skipped = _block("p0-b1", 0, kind, [], translatable=False)
+        skipped.bbox = Rect.of([30, 550, 290, 750])
+        left.blocks.append(skipped)
+
+    segments = segment(Document(job_id="synthetic", pages=pages))
+    assert [s.block_ids for s in segments] == ([[lead.id, tail.id]] if should_join else [[lead.id], [tail.id]])
+    assert " ".join(s.source for s in segments) == "The results are shown in the following plot."

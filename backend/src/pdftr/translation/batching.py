@@ -14,7 +14,7 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.text import ILLEGAL_CONTROL, RICH_TAG
 
 BATCH_TOKENS = 1500
-VALIDATION_VERSION = 13
+VALIDATION_VERSION = 14
 _PLACEHOLDER = re.compile(r"<m\d+/>")
 _SPACED_FORMULA_PLACEHOLDER = re.compile(r"<(m\d+)\s+/>")
 _RICH_TAG = re.compile(r"<(/?)(b|i|sup|sub)>")
@@ -805,14 +805,61 @@ def script_value_problems(source: str, target: str) -> list[str]:
     return problems
 
 
-_PCT_RANGE = re.compile(
-    r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:[-–—~～]|to|至|到)\s*(\d+(?:[.,]\d+)?)\s*[%％]",
+_PCT_NUMBER = r"[+-]?(?:\d+(?:[.,]\d+)?|\.\d+)"
+_PCT_VALUE = re.compile(_PCT_NUMBER)
+_PCT_HYPHEN = r"[-‐‑–]"
+_EN_PERCENT = r"per[\s\-‐‑–]*cent(?![A-Za-z0-9_])"
+_PCT_MARK = rf"\s*(?:[%％]|(?:{_PCT_HYPHEN}\s*)?{_EN_PERCENT}|百分(?![之点比率]))"
+_PCT_SERIES = re.compile(
+    rf"(?<![\d.])((?:{_PCT_NUMBER}\s*(?:{_PCT_HYPHEN}\s*,\s*(?:(?:and|or)\s+)?|[、和及或]\s*))+"
+    rf"{_PCT_NUMBER}){_PCT_MARK}",
     re.I,
 )
-_PCT_SINGLE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*[%％]")
-_PCT_ZH_RANGE = re.compile(r"百分之\s*(\d+(?:[.,]\d+)?)\s*(?:[-–—~～]|至|到)\s*(\d+(?:[.,]\d+)?)")
-_PCT_ZH_SINGLE = re.compile(r"百分之\s*(\d+(?:[.,]\d+)?)")
-_PCT_ZH_HUNDRED = re.compile(r"百分之百|百分百")
+_PCT_RANGE = re.compile(
+    rf"(?<![\d.])({_PCT_NUMBER})(?:{_PCT_MARK})?(?:\s*[-‐‑–—~～至到]\s*|\s+(?:and|or|to)\s+)"
+    rf"({_PCT_NUMBER}){_PCT_MARK}",
+    re.I,
+)
+_PCT_SINGLE = re.compile(rf"(?<![\d.])({_PCT_NUMBER}){_PCT_MARK}", re.I)
+_EN_SMALL = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+]
+_EN_TENS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+_EN_NUMBER_VALUES = dict(zip(_EN_TENS, range(20, 100, 10), strict=True)) | {
+    word: value for value, word in enumerate(_EN_SMALL)
+}
+_EN_ONES = "|".join(_EN_SMALL[1:10])
+_EN_TWO_DIGITS = rf"(?:(?:{'|'.join(_EN_TENS)})(?:[\s\-‐‑–]+(?:{_EN_ONES}))?|{'|'.join(_EN_SMALL)})"
+_EN_HUNDREDS = rf"(?:(?:a|{_EN_ONES})[\s\-‐‑–]+)?hundred(?:\s+(?:and\s+)?{_EN_TWO_DIGITS})?"
+_PCT_EN_WORD = re.compile(rf"\b({_EN_HUNDREDS}|{_EN_TWO_DIGITS}){_PCT_MARK}", re.I)
+_ZH_DIGITS = "零〇一二两三四五六七八九"
+_ZH_NUMBER = rf"(?:{_PCT_NUMBER}|[{_ZH_DIGITS}十百千]+(?:点[{_ZH_DIGITS}]+)?)"
+_PCT_ZH_RANGE = re.compile(rf"百分之\s*({_ZH_NUMBER})\s*(?:[-–—~～]|至|到)\s*(?:百分之\s*)?({_ZH_NUMBER})")
+_PCT_ZH_SINGLE = re.compile(rf"百分之\s*({_ZH_NUMBER})")
+_PCT_ZH_HUNDRED = re.compile(r"百分百")
+_PCT_TRANSLATION = _FULLWIDTH_DIGITS | str.maketrans("−－＋．", "--+.")
+_PCT_ZH_TRANSLATION = str.maketrans(_ZH_DIGITS, "001223456789")
+_TOTAL_PERCENT_MODIFIER = re.compile(rf"(?<![\d.])100\s*{_PCT_HYPHEN}\s*{_EN_PERCENT}(?=\s+[A-Za-z])", re.I)
+_ZH_TOTALITY = re.compile(r"(?:完全|全部|(?:^|[与和是为在，。；：（、])\s*(?:全|纯)[\u3400-\u9fff])")
 _DECIMAL_TOKEN = re.compile(r"(?<!\d)(\d+[.,]\d+|\.\d+)(?!\d)")
 _FORMULA_DIGIT_SPACE = re.compile(r"(?<=\d)\s+(?=\d)")
 _FORMULA_DEC_SPACE = re.compile(r"(?<=\d)\s*([.,])\s*(?=\d)")
@@ -825,16 +872,32 @@ def _parse_decimal(raw: str) -> Decimal | None:
         return None
     if "," in cleaned and "." not in cleaned:
         parts = cleaned.split(",")
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            cleaned = (
-                cleaned.replace(",", "") if len(parts[1]) == 3 and int(parts[0]) >= 1 else cleaned.replace(",", ".")
-            )
+        if len(parts) == 2 and parts[0].lstrip("+-").isdigit() and parts[1].isdigit():
+            grouped = len(parts[1]) == 3 and abs(int(parts[0])) >= 1
+            cleaned = cleaned.replace(",", "" if grouped else ".")
         else:
             return None
     try:
         return Decimal(cleaned)
     except InvalidOperation:
         return None
+
+
+def _parse_percent_number(raw: str) -> Decimal | None:
+    if raw[0] not in _ZH_DIGITS + "十百千":
+        return _parse_decimal(raw)
+    integer, point, fraction = raw.translate(_PCT_ZH_TRANSLATION).partition("点")
+    total = 0
+    for unit, scale in (("千", 1000), ("百", 100), ("十", 10)):
+        high, sep, rest = integer.partition(unit)
+        if sep:
+            if high and not high.isdecimal():
+                return None
+            total += int(high or "1") * scale
+            integer = rest
+    if integer and not integer.isdecimal():
+        return None
+    return Decimal(f"{total + int(integer or '0')}{'.' if point else ''}{fraction}")
 
 
 def _collapse_formula_numbers(latex: str) -> str:
@@ -845,29 +908,45 @@ def _collapse_formula_numbers(latex: str) -> str:
 
 
 def _extract_percentages(text: str) -> list[tuple[str, Decimal]]:
-    view = _URL_RE.sub(" ", RICH_TAG.sub("", _PLACEHOLDER.sub(" ", text))).translate(_FULLWIDTH_DIGITS)
+    view = _URL_RE.sub(" ", RICH_TAG.sub("", _PLACEHOLDER.sub(" ", text))).translate(_PCT_TRANSLATION)
     found: list[tuple[str, Decimal]] = []
     consumed: list[tuple[int, int]] = []
 
     def add(raw: str) -> None:
-        val = _parse_decimal(raw)
+        val = _parse_percent_number(raw)
         if val is not None:
             found.append((raw, val))
 
-    for pattern in (_PCT_RANGE, _PCT_ZH_RANGE):
-        for match in pattern.finditer(view):
-            add(match.group(1))
-            add(match.group(2))
-            consumed.append((match.start(), match.end()))
-
     def overlaps_consumed(start: int, end: int) -> bool:
         return any(a < end and start < b for a, b in consumed)
+
+    # 单位只写在末项时，也要记录前面的并列站位或范围端点。
+    for match in _PCT_SERIES.finditer(view):
+        for raw in _PCT_VALUE.findall(match[1]):
+            add(raw)
+        consumed.append(match.span())
+
+    for pattern in (_PCT_RANGE, _PCT_ZH_RANGE):
+        for match in pattern.finditer(view):
+            if not overlaps_consumed(*match.span()):
+                add(match[1])
+                add(match[2])
+                consumed.append(match.span())
 
     for pattern in (_PCT_SINGLE, _PCT_ZH_SINGLE):
         for match in pattern.finditer(view):
             if overlaps_consumed(match.start(), match.end()):
                 continue
             add(match.group(1))
+
+    for match in _PCT_EN_WORD.finditer(view):
+        value = 0
+        for word in re.findall(r"[a-z]+", match[1].lower()):
+            if word == "hundred":
+                value = (value or 1) * 100
+            else:
+                value += _EN_NUMBER_VALUES.get(word, 0)
+        found.append((str(value), Decimal(value)))
 
     for match in _PCT_ZH_HUNDRED.finditer(view):
         if not overlaps_consumed(match.start(), match.end()):
@@ -923,6 +1002,9 @@ def percentage_problems(source: str, target: str, *, formulas: Mapping[str, str]
         if val in tgt_pcts or val in reported_missing:
             continue
         if (val / hundred) in tgt_decimals:
+            continue
+        # 复合形容词里的 100-percent 可以对应中文全量修饰语。
+        if val == hundred and _TOTAL_PERCENT_MODIFIER.search(source) and _ZH_TOTALITY.search(target):
             continue
         reported_missing.add(val)
         problems.append(f"译文遗漏了原文百分数 {raw}%")
@@ -1059,6 +1141,13 @@ _EQUATION_REFERENCE = re.compile(
 _APPENDIX_REFERENCE = re.compile(r"(?:\b(?i:appendix)\s+|附录\s*)([A-Z]|\d+)(?![A-Za-z0-9])")
 _ENGLISH_CLAUSE = re.compile(r"\b[A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){5,}\b")
 _CODE_PROSE = re.compile(r"(?m)^\s*(?:[$#>]|(?:def|class|import|return|print)\s)|[{}_\x60\\]|==|:=|=>")
+_SENTENCE_TAIL = re.compile(r"""[.!?。！？．](?:\s*['"’”»）)\]】」』》}])*\s*$""")
+_ABBREVIATION_TAIL = re.compile(r"""\b(?:i\.e\.|e\.g\.|cf\.|(?:figs?|eqs?|refs?)\.)['"’”)\]]*\s*$""", re.I)
+_NUMBERED_REFERENCE = re.compile(
+    rf"\b(?:fig(?:ure)?s?|tables?|eq(?:uation)?s?)\.?\s*\(?({_REFERENCE_NUMBER})[a-z]?(?!\w|\.\d)",
+    re.I,
+)
+_PAIRED_PUNCTUATION = (("(", ")"), ("[", "]"), ("【", "】"), ("“", "”"), ("「", "」"), ("『", "』"))
 
 
 def _reference_text(text: str) -> str:
@@ -1075,6 +1164,34 @@ def equation_reference_problems(source: str, target: str) -> list[str]:
         return []
     present = set(_REFERENCE_VALUE.findall(_reference_text(target)))
     return [f"译文遗漏了原文编号 ({number})" for number in sorted(references - present)]
+
+
+def incomplete_prose_problems(source: str, target: str) -> list[str]:
+    """只对长英文完整句检查截断，避免将标点省略或正常续段判为漏译。"""
+    original = _plain_prose(source).strip()
+    if not _SENTENCE_TAIL.search(original) or _ABBREVIATION_TAIL.search(original):
+        return []
+    words = _ENGLISH_WORD.findall(original)
+    if len(words) < 35 or len(_PROSE_WORDS.intersection(original.lower().split())) < 2:
+        return []
+    translated = _plain_prose(target).strip()
+    if not _HAN.search(translated):
+        return []
+
+    ratio = len("".join(translated.split())) / len("".join(original.split()))
+    src, dst = map(_reference_text, (source, target))
+    dangling = any(dst.count(a) > dst.count(b) and src.count(a) <= src.count(b) for a, b in _PAIRED_PUNCTUATION)
+    # 只在编号本身消失时用作证据，允许译文写成「见图 2 和 3」等共享标签形式。
+    late_references = {m[1] for m in _NUMBERED_REFERENCE.finditer(src, len(src) // 2)}
+    missing_reference = bool(late_references - set(_REFERENCE_VALUE.findall(dst)))
+    unfinished = not _SENTENCE_TAIL.search(translated)
+    if (
+        ratio <= 0.12
+        or (unfinished and (ratio <= 0.22 or dangling or missing_reference))
+        or (dangling and (ratio <= 0.22 or missing_reference))
+    ):
+        return ["译文疑似截断或遗漏尾句，请完整翻译至原文结尾"]
+    return []
 
 
 def next_segment_problems(source: str, target: str, next_source: str, next_target: str) -> list[str]:

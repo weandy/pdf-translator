@@ -457,7 +457,7 @@ def purge_expired(
 
 
 # 导出 PDF 的生成方式（排版、字体、链接等）变了就加一，让已缓存的导出文件失效
-EXPORT_CACHE_VERSION = 31  # 恢复脚注行内词的位置和原生数学下标
+EXPORT_CACHE_VERSION = 32  # 恢复扫描正文并限制跨页续接
 _EXPORT_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 

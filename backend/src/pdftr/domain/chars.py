@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import PageKind
+from pdftr.domain.layout import LayoutLine
 
 
 class Char(BaseModel):
@@ -27,4 +28,5 @@ class CharPage(BaseModel):
     kind: PageKind = PageKind.NATIVE
     has_images: bool = False
     chars: list[Char] = Field(default_factory=list)
+    ocr_lines: list[LayoutLine] = Field(default_factory=list)  # 扫描页的隐形文字，仅供整页正文补救
     vector_swatches: list[Rect] = Field(default_factory=list)

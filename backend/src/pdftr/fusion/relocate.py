@@ -2,8 +2,8 @@
 
 MinerU 把同一段落的后续行并进前一块（这些行的坐标仍是它们实际所在的位置），
 原位置留下占位块。这里把块框之外的行按阅读顺序搬回占位块：
-先找同页、排在后面的占位块，再找下一页的占位块。
-搬回后，每个块的文字都位于自己的坐标范围内，并用 continues_from 串成链。
+先找同页、排在后面的占位块，再找后页的占位块。
+归位可以跨过浮动页找回原位置，续接链只连接同页与物理相邻页。
 """
 
 import difflib
@@ -432,7 +432,8 @@ def relocate(
                     stays.append(line)
                     continue
                 if not target.lines:
-                    report.links[(target_page, target.order)] = prev
+                    if target_page in (prev[0], prev[0] + 1):
+                        report.links[(target_page, target.order)] = prev
                     prev = (target_page, target.order)
                 target.lines.append(line)
                 report.moved_lines += 1

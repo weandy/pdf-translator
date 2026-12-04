@@ -31,7 +31,7 @@ _BASELINE_CACHE_GOLD = "14c5408c8783c2b4e7d0910dc43749963374a40cedb5e155981e9f49
 
 def test_production_uses_v10_prompts_and_invalidates_the_baseline_cache() -> None:
     assert PROMPT_VERSION == "v10"
-    assert VALIDATION_VERSION == 13
+    assert VALIDATION_VERSION == 14
     assert hashlib.sha256(EXTRACT_PROMPT.encode("utf-8")).hexdigest() == _BASELINE_EXTRACT_SHA
     assert hashlib.sha256(RULES.encode("utf-8")).hexdigest() == _V10_RULES_SHA
     gold_seg = Segment(id="s0", job_id="j0", block_ids=["p0-b0"], source="Inspect the sample.")
