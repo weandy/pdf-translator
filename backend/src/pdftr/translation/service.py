@@ -26,9 +26,11 @@ from pdftr.translation.batching import (
     NumberedResponseError,
     bold_problems,
     citation_problems,
+    equation_reference_problems,
     estimate_tokens,
     italic_problems,
     make_batches,
+    next_segment_problems,
     normalize_cjk_spacing,
     normalize_formula_placeholders,
     parse_numbered,
@@ -323,6 +325,8 @@ def _target_problems(
     translated_terms: dict[str, str] | None = None,
     formulas: Mapping[str, str] | None = None,
     prev_context: str = "",
+    next_source: str = "",
+    next_target: str = "",
 ) -> list[str]:
     if problems := _protocol_tag_problems(source, target):
         return problems
@@ -347,10 +351,12 @@ def _target_problems(
         return structure
     anchors = (
         citation_problems(source, target)
+        + equation_reference_problems(source, target)
         + script_value_problems(source, target)
         + percentage_problems(source, target, formulas=formulas)
         + reduction_factor_problems(source, target)
         + _context_leakage_problems(source, target, prev_context)
+        + next_segment_problems(source, target, next_source, next_target)
     )
     return anchors or prose_problems(source, target, translated_terms=translated_terms)
 
@@ -830,7 +836,13 @@ async def translate(
             active_terms = ctx.terms | u.user_terms if u.user_terms else ctx.terms
             errors = (
                 _target_problems(
-                    u.source, target, translated_terms=active_terms, formulas=u.formulas, prev_context=u.prev_context
+                    u.source,
+                    target,
+                    translated_terms=active_terms,
+                    formulas=u.formulas,
+                    prev_context=u.prev_context,
+                    next_source=batch[n].source if n < len(batch) else "",
+                    next_target=normalize_formula_placeholders(got.get(n + 1, "")),
                 )
                 if target
                 else []

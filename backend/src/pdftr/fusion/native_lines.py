@@ -23,26 +23,52 @@ _CODE_START = re.compile(
 )
 _ARITHMETIC_LINE = re.compile(r"[a-z0-9\s+*/×÷=−.,():<>≤≥-]+")
 _PROSE = re.compile(r"\b(?:is|are|was|were|can|could|has|have|would|will)\b[^.!?]*[.!?](?:\s|$)", re.I)
+_DIALOGUE_START = re.compile(r"^\s*(?:user|assistant|human|question|answer)\s*:\s*", re.I)
+_SPEAKER = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:\s*")
+_EXERCISE = re.compile(r"^(?:solve|find|derive|calculate|compute|evaluate|prove|determine|what|how|why)\b", re.I)
+_MONOSPACE = re.compile(r"mono|courier|typewriter|nimbusmon", re.I)
+
+
+def _prose_or_equation(line: str) -> bool:
+    return not _CODE_START.match(line) and (
+        len(_WORD.findall(line)) >= 4 or (_ARITHMETIC_LINE.fullmatch(line) is not None and "=" in line)
+    )
 
 
 def prose_in_code_block(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBlock:
     if block.type is not BlockType.CODE or block.source_type != "code_body" or not chars:
         return block
+    if any(_MONOSPACE.search(c.font) for c in chars):
+        return block
     text = "\n".join(span.content for line in block.lines for span in line.spans)
-    lines = [re.sub(r"^\s*\d+[.)]\s+", "", line).strip() for line in text.splitlines() if line.strip()]
-    if (
-        not _PROSE.search(text)
-        or any(re.search(r"mono|courier|typewriter", c.font, re.I) for c in chars)
-        or _CODE_MARK.search(text)
-        or any(
-            _CODE_START.match(line)
-            or (len(_WORD.findall(line)) < 4 and not (_ARITHMETIC_LINE.fullmatch(line) and "=" in line))
-            for line in lines
-        )
-    ):
+    dialogue = _DIALOGUE_START.match(text) is not None
+    if not dialogue and (not _PROSE.search(text) or _CODE_MARK.search(text)):
         return block
     rows = [row for row in visual_lines(chars) if any(c.c.strip() for c in row)]
-    if not _same_text(text, " ".join(map(text_of, rows))):
+    native = [text_of(row) for row in rows]
+    if not _same_text(text, " ".join(native)):
+        return block
+    if dialogue:
+        # 解析器可能把题干、角色标签和内联公式拆成独立片段。检查 PDF 的真实行。
+        if not _DIALOGUE_START.match(native[0]) or any(_CODE_MARK.search(line) for line in native):
+            return block
+        question, *steps = [_SPEAKER.sub("", line) for line in native]
+        if not (_EXERCISE.match(question) or _prose_or_equation(question)) or not all(
+            _prose_or_equation(line) for line in steps
+        ):
+            return block
+        if any(span.kind == "inline_formula" for line in block.lines for span in line.spans):
+            # 交给既有块级公式定位，保留题干中的原生公式与裁剪框。
+            content = "\n".join(
+                "".join(f" ${span.content}$ " if span.kind == "inline_formula" else span.content for span in line.spans)
+                for line in block.lines
+            )
+            return block.model_copy(update={"type": BlockType.TEXT, "content": content, "lines": []})
+    elif any(
+        not _prose_or_equation(re.sub(r"^\s*\d+[.)]\s+", "", line).strip())
+        for line in text.splitlines()
+        if line.strip()
+    ):
         return block
     return block.model_copy(update={"type": BlockType.TEXT, "lines": [_native_line(row) for row in rows]})
 

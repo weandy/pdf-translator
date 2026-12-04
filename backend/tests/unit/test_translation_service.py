@@ -649,6 +649,10 @@ def test_quality_faults_reject_cache_and_model_output(source, bad, good, reason)
         ("Transformer (big)", "Transformer (big)"),
         ("Analysis of Results for the Proposed Models", "Analysis of Results for the Proposed Models"),
         ("The Effect of Learning Rate on Model Performance", "The Effect of Learning Rate on Model Performance"),
+        ("National Institute of Standards", "NIS"),
+        ("(Jones et al., 2024) [12]", "(Jones et al., 2024) [12]"),
+        ("https://example.test/for/model/evaluation", "https://example.test/for/model/evaluation"),
+        ("return first_value and second_value", "result"),
         ("BLEU 28.3 / ROUGE 82.0", "BLEU 28.3 / ROUGE 82.0"),
         ("Let <m1/> be the input and <m2/> the output.", "令<m1/>为输入，<m2/>为输出。"),
         (
@@ -873,6 +877,99 @@ def test_citation_order_uses_only_confirmed_short_groups() -> None:
     assert citation_problems("See [1–16].", "见[16,1–15]。") == []
 
 
+@pytest.mark.parametrize("target", ["见(62)。", "见（６２）。", "见式 62。", "见方程62。"])
+def test_explicit_equation_number_allows_equivalent_notation(target: str) -> None:
+    assert not _target_problems("See <i>(62)</i>.", target.replace("62", "<i>62</i>").replace("６２", "<i>６２</i>"))
+
+
+def test_equation_number_requires_its_own_value_and_ignores_formula_placeholder() -> None:
+    assert "遗漏了原文编号 (62)" in _target_problems("Apply (62) to <m62/>.", "把 162 代入<m62/>。")[0]
+    assert "遗漏了原文编号 (62)" in _target_problems("Use Eq(62) to compare.", "使用该式比较。")[0]
+    assert not _target_problems("Use <m1/> to compare.", "用<m1/>比较。", formulas={"m1": "f(62)"})
+    assert not _target_problems("Evaluate f(62).", "求函数值。")
+
+
+@pytest.mark.parametrize(
+    ("source", "next_source", "bad", "adjacent", "fixed", "diagnostic"),
+    [
+        (
+            "Fit a model.",
+            "end",
+            "end",
+            "结束",
+            "拟合模型。",
+            "没有汉字",
+        ),
+        (
+            "The updated stiffness matrix",
+            "is obtained by solving the discrete equilibrium condition (72).",
+            "求解离散平衡条件（72）得到更新后的刚度矩阵",
+            "通过求解离散平衡条件（72）得到。",
+            "更新后的刚度矩阵",
+            "后一段的引用",
+        ),
+        (
+            "The cases are compared below.",
+            "See Appendix B for the alternative construction.",
+            "另一种构造参见附录B。",
+            "另一种构造参见附录B。",
+            "下文对比各种情形。",
+            "后一段的引用",
+        ),
+        (
+            "Boundary conditions for the sample",
+            "We show how to estimate the response after removing the original instrument bias.",
+            "我们展示如何在消除仪器原有偏差后估计系统响应。",
+            "我们展示如何在消除原有仪器偏差后估计系统响应。",
+            "试样的边界条件",
+            "与后一段高度重复",
+        ),
+        (
+            "The constant value is reported below.",
+            "The sample must be stored in a sealed container before measurement.",
+            "结果如下。The sample must be stored in a sealed container before measurement.",
+            "测量前须将样品存放在密封容器中。",
+            "下文给出该常数值。",
+            "照抄了后一段",
+        ),
+    ],
+)
+def test_forward_batch_leakage_retries_only_the_polluted_segment(
+    source: str, next_source: str, bad: str, adjacent: str, fixed: str, diagnostic: str
+) -> None:
+    class LeakingChat(FakeChat):
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            self.calls.append((user, opts))
+            if len(self.calls) == 1:
+                assert f"1|{source}" in user and f"2|{next_source}" in user
+                return ChatResult(text=f"1|{bad}\n2|{adjacent}")
+            return ChatResult(text=f"1|{fixed}")
+
+    chat, cache = LeakingChat(), DictCache()
+    segments = [_seg(0, source), _seg(1, next_source)]
+    done, report = asyncio.run(translate(segments, chat=chat, cache=cache, ctx=DocContext()))
+
+    assert [s.target for s in done] == [fixed, adjacent]
+    assert set(cache.data.values()) == {fixed, adjacent}
+    assert report.attempts == {segments[0].id: 2, segments[1].id: 1}
+    assert diagnostic in chat.calls[1][0] and f"|{next_source}" not in chat.calls[1][0]
+
+
+def test_next_segment_keeps_shared_references_and_repeated_terminology() -> None:
+    assert not _target_problems(
+        "The sample preparation follows (72).",
+        "试样按式72制备。",
+        next_source="The calibration method is described by equation (72).",
+        next_target="方程72描述校准方法。",
+    )
+    assert not _target_problems(
+        "The sample is stored inside a sealed container before measurement.",
+        "测量前须将样品存放在密封容器中，以维持其稳定状态。",
+        next_source="The sample is stored inside a sealed container before the repeat measurement.",
+        next_target="重复测量前须将样品存放在密封容器中，以维持其稳定状态。",
+    )
+
+
 @pytest.mark.parametrize(
     ("source", "target", "feedback"),
     [
@@ -883,6 +980,10 @@ def test_citation_order_uses_only_confirmed_short_groups() -> None:
         ("We reduce memory by up to 2.3 <i>×</i>.", "内存最多降低至原来的1/2.3<i>×</i>。", "多出倍数符号"),
         ("The memory requirement dropped.", "内存需求降至原来的 1 / 2.3x。", "多出倍数符号"),
         ("We reduce memory by around 2<i>×</i>.", "内存占用降低约2<i>×</i>。", "降至原来的 1/2"),
+        ("We reduce memory by up to 2.3×.", "内存减少最高2.3×。", "降至原来的 1/2.3"),
+        ("We cut costs by 2×.", "成本减少了至少2x。", "降至原来的 1/2"),
+        ("This yields a 2-fold reduction in time.", "实现了约2倍的耗时缩减。", "降至原来的 1/2"),
+        ("This yields a 3 times reduction.", "实现了3×的缩减。", "降至原来的 1/3"),
         (
             "This reduces memory and trainable parameters by 2.3× and 5.5×.",
             "内存和可训练参数分别降低2.3倍和5.5倍。",
@@ -895,6 +996,12 @@ def test_reduction_factor_guard_reports_actionable_feedback(source: str, target:
     assert len(problems) == 1 and feedback in problems[0]
 
 
+def test_reduction_factor_reports_every_confirmed_value_in_a_series() -> None:
+    problems = _target_problems("We reduce costs by around 10× and 5×.", "成本减少了约10×和5×。")
+    assert len(problems) == 1
+    assert "降至原来的 1/10" in problems[0] and "降至原来的 1/5" in problems[0]
+
+
 @pytest.mark.parametrize(
     ("source", "target"),
     [
@@ -903,6 +1010,9 @@ def test_reduction_factor_guard_reports_actionable_feedback(source: str, target:
         ("The search area expands by a factor of 2.", "搜索范围扩大 2 倍。"),
         ("The gain can reach 3×.", "增益高达 3 倍。"),
         ("It uses 2.3× less memory.", "内存占用约为原来的 1/2.3。"),
+        ("The method reduces memory by 2×.", "约为原内存的 1/2。"),
+        ("It produces a 2× time reduction and a 2× speedup.", "速度提升2倍，耗时降低50%。"),
+        ("It produces a 2× time reduction and a 2× speedup.", "实现2倍的加速并将耗时降至原来的一半。"),
         ("The method reduces memory use by 50%.", "内存占用降低 50%。"),
         ("The value decreases to 2× the baseline.", "相对基准的倍数降低至 2 倍。"),
         ("It reduces the error from 5 to 2 units and increases speed by 2×.", "误差降低2倍，速度提升2倍。"),

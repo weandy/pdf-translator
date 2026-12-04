@@ -192,6 +192,7 @@ def strip_fake_scripts(parser_text: str, span_chars: Sequence[Char]) -> str:
 
 
 _SAFE_INSERT_SYMBOLS = frozenset("×−_{}[]()")
+_MATH_INSERT = re.compile(r"(?<![\w.])[A-Za-z]\s*=(?=\s*[+\-−]?\s*(?:√\s*)?\d)|√(?=\s*(?:\d|[A-Za-z](?!\w)|\())")
 _WORD_EDGE_PUNCT = "\"'“”‘’()[]{}.,;:!?"
 _SINGLE_LETTER_WORDS = frozenset({"a", "A", "I"})
 _CITE_SUP_CANDIDATE = re.compile(
@@ -339,7 +340,14 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
     if not 0 < missing <= min(16, max(4, len(wanted) // 3)):
         return parser_text
 
-    # wanted 必须是 actual 的严格子序列，新增字符须为英文字母、尾标点、受控安全符号或括号内短数字。
+    # 等号和根号可能各占一个 PDF 词。仅接受原生算式里、其余字符已对齐的符号。
+    math_offsets = {m.end() - 1 for m in _MATH_INSERT.finditer(pdf_text)}
+    math_positions = (
+        {i for i, offset in enumerate(j for j, c in enumerate(pdf_text) if not c.isspace()) if offset in math_offsets}
+        if math_offsets
+        else set()
+    )
+    # wanted 必须是 actual 的严格子序列，新增字符只允许来自原位证据。
     matched = [False] * len(actual)
     for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, wanted, actual, autojunk=False).get_opcodes():
         if tag == "equal":
@@ -348,7 +356,13 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
         elif tag == "insert":
             for j in range(j1, j2):
                 ch = actual[j]
-                if not (_LETTER.fullmatch(ch) or ch in ",.-–—" or ch in _SAFE_INSERT_SYMBOLS or ch.isdigit()):
+                if not (
+                    j in math_positions
+                    or _LETTER.fullmatch(ch)
+                    or ch in ",.-–—"
+                    or ch in _SAFE_INSERT_SYMBOLS
+                    or ch.isdigit()
+                ):
                     return parser_text
         else:
             return parser_text
@@ -356,7 +370,7 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
     if _has_bad_kerning_split(plain, pdf_text):
         return parser_text
 
-    # 按 PDF 词边界检查：每个词都必须已有匹配字符，独立倍数符号须紧跟数字。
+    # 每个词须有匹配字符，只有位置已证实的算符可作为完整的新词。
     pdf_words = pdf_text.split()
     plain_positions = [i for i, ch in enumerate(plain) if not ch.isspace()]
     pos = 0
@@ -367,6 +381,8 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
         pos = end
         matched_chars += sum(word_matched)
         if not any(word_matched):
+            if len(word) == 1 and end - 1 in math_positions:
+                continue
             if (
                 word == "×"
                 and wi > 0
@@ -380,7 +396,7 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
             continue
         letter_missing = 0
         for idx, (ch, ok) in enumerate(zip(word, word_matched, strict=True)):
-            if ok:
+            if ok or end - len(word) + idx in math_positions:
                 continue
             if ch in ",.-–—":
                 if ch in ",." and not any(c.isalnum() for c in word[idx + 1 :]):

@@ -127,6 +127,22 @@ def test_recovers_only_letter_omissions_inside_existing_words():
     assert recover_dropped_chars("A colr", "A color\U000f0000") == "A colr"
 
 
+@pytest.mark.parametrize(
+    ("parser", "native", "expected"),
+    [
+        ("When (v 2) or (v 3).", "When (v = 2) or (v=3).", "When (v = 2) or (v=3)."),
+        ("We obtain u = 144.", "We obtain u = √ 144.", "We obtain u = √ 144."),
+        ("We obtain u 144.", "We obtain u=√144.", "We obtain u=√144."),
+        ("For <i>u 9</i>.", "For u = 9.", "For <i>u = 9</i>."),
+        ("Use code 144.", "Use code = 144.", "Use code 144."),
+        ("Read the data.", "Read √ the data.", "Read the data."),
+        ("We obtain u = 14.", "We obtain u = √ 144.", "We obtain u = 14."),
+    ],
+)
+def test_math_symbol_recovery_requires_native_operands(parser: str, native: str, expected: str) -> None:
+    assert recover_dropped_chars(parser, native) == expected
+
+
 def test_bad_glyph_repair_can_keep_a_unique_unmapped_symbol_for_cropping():
     pua = "\U00100001"
     assert is_bad_char(pua) and is_bad_char("\U000f0001") and not is_bad_char("φ")

@@ -13,7 +13,7 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.text import RICH_TAG
 
 BATCH_TOKENS = 1500
-VALIDATION_VERSION = 9
+VALIDATION_VERSION = 10
 _PLACEHOLDER = re.compile(r"<m\d+/>")
 _SPACED_FORMULA_PLACEHOLDER = re.compile(r"<(m\d+)\s+/>")
 _RICH_TAG = re.compile(r"<(/?)(b|i|sup|sub)>")
@@ -874,6 +874,8 @@ def percentage_problems(source: str, target: str, *, formulas: Mapping[str, str]
     src_decimals = _extract_decimals(source)
     if formula_text:
         src_decimals.update(_extract_decimals(formula_text))
+    # 确认属于降低语境的倍数也可用剩余比例或降低百分比表达。
+    src_decimals.update(1 / factor for factor in _source_reduction_values(source) if factor > 1)
 
     tgt_pcts = {val for _, val in tgt_items}
     tgt_decimals = _extract_decimals(target)
@@ -904,8 +906,11 @@ def percentage_problems(source: str, target: str, *, formulas: Mapping[str, str]
 
 
 _FACTOR_NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+_FACTOR_VALUE = re.compile(_FACTOR_NUMBER)
 _FACTOR_SIGN = r"(?:×|[xX](?![A-Za-z_]))"
 _FACTOR_SUFFIX = rf"(?:\s*{_FACTOR_SIGN}(?!\s*[0-9])|\s+times\b|[- ]fold\b)"
+_FACTOR_ITEM = rf"{_FACTOR_NUMBER}{_FACTOR_SUFFIX}"
+_FACTOR_SERIES = rf"{_FACTOR_ITEM}(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+){_FACTOR_ITEM})*"
 _TRAILING_FACTOR_SIGN = rf"{_FACTOR_SIGN}(?!\s*(?:[A-Za-z0-9_(\[^]|{_PLACEHOLDER.pattern}))"
 _FACTOR_TRANSLATION = _FULLWIDTH_DIGITS | str.maketrans("．／ｘＸ", "./xX")
 _REDUCTION_VERB = (
@@ -923,44 +928,69 @@ _SOURCE_REDUCTION_FACTORS = tuple(
     re.compile(pattern, re.I)
     for pattern in (
         rf"{_REDUCTION_PREFIX}(?:by\s+(?:(?:up\s+to|around|about|approximately)\s+)?|up\s+to\s+)"
-        rf"({_FACTOR_NUMBER}){_FACTOR_SUFFIX}",
+        rf"({_FACTOR_SERIES})",
         rf"{_REDUCTION_PREFIX}by\s+(?:a\s+)?factor\s+of\s+({_FACTOR_NUMBER})\b",
         rf"(?<![\w./])({_FACTOR_NUMBER}){_FACTOR_SUFFIX}\s+(?:smaller|lower|less)\b",
+        rf"(?<![\w./])({_FACTOR_SERIES})\s+(?:(?!(?:and|or|while|than)\b)[A-Za-z]+(?:-[A-Za-z]+)?[ \t]+){{0,3}}"
+        r"(?:reduction|decrease|shrinkage|compression|savings?)\b",
         # 并列的加速倍数与降低倍数有时都省略乘号。孤立的 by 1.7 也可能是绝对差值。
         rf"\b(?:speed(?:s|ing)?|sped)\s+up\b{_FACTOR_OBJECT}\bby\s+{_FACTOR_NUMBER}(?:\s*{_FACTOR_SIGN})?\s+and\s+"
         rf"{_REDUCTION_PREFIX}by\s+({_FACTOR_NUMBER})(?=\s*(?:[,;!?)]|\.(?![0-9])|$))",
     )
 )
-_TARGET_REDUCTION_FACTOR = re.compile(
-    r"(?:降至|降到|(?:降低|下降|减少|缩减|压缩|缩小|节省)(?:至|到|为)?)"
-    rf"\s*(?:(?:大约|约|近|最多|至多)\s*)?({_FACTOR_NUMBER})\s*(?:倍|{_TRAILING_FACTOR_SIGN})"
+_ZH_REDUCTION = r"(?:降低|下降|减少|缩减|压缩|缩小|节省)"
+_ZH_FACTOR = rf"{_FACTOR_NUMBER}\s*(?:倍|{_TRAILING_FACTOR_SIGN})"
+_TARGET_REDUCTION_FACTORS = (
+    re.compile(
+        rf"(?:降[至到]|{_ZH_REDUCTION}(?:了|至|到|为)?)\s*"
+        rf"(?:(?:大约|约|高达|最高|最多|至多|多达|近|至少|超过)\s*)?"
+        rf"({_ZH_FACTOR}(?:\s*(?:和|与|及|或|、)\s*{_ZH_FACTOR})*)"
+    ),
+    re.compile(rf"(?<![0-9./])({_ZH_FACTOR})\s*的(?:(?!并|且|以及|而)[\w \t-]){{0,24}}?{_ZH_REDUCTION}"),
 )
 _MALFORMED_RECIPROCAL = re.compile(rf"(?<![A-Za-z0-9_./])1\s*/\s*({_FACTOR_NUMBER})\s*{_TRAILING_FACTOR_SIGN}")
+
+
+def _source_reduction_values(source: str) -> set[Decimal]:
+    source = RICH_TAG.sub("", _URL_RE.sub(" ", source)).translate(_FACTOR_TRANSLATION)
+    return {
+        Decimal(value)
+        for pattern in _SOURCE_REDUCTION_FACTORS
+        for m in pattern.finditer(source)
+        for value in _FACTOR_VALUE.findall(m[1])
+    }
 
 
 def reduction_factor_problems(source: str, target: str) -> list[str]:
     """拦截倒数后缀的乘号，以及与原文降低倍数对应的中文倍数歧义。"""
     target = RICH_TAG.sub("", _URL_RE.sub(" ", target)).translate(_FACTOR_TRANSLATION)
     malformed = _MALFORMED_RECIPROCAL.search(target)
-    reductions = list(_TARGET_REDUCTION_FACTOR.finditer(target))
+    reductions = [
+        (m[0], _FACTOR_VALUE.findall(m[1]))
+        for pattern in _TARGET_REDUCTION_FACTORS
+        for m in pattern.finditer(target)
+        if not target[: m.start()].rstrip().endswith("/")
+    ]
     if not malformed and not reductions:
         return []
 
-    source = RICH_TAG.sub("", _URL_RE.sub(" ", source)).translate(_FACTOR_TRANSLATION)
     problems = []
-    if malformed and malformed[0] not in source:
+    if malformed and malformed[0] not in RICH_TAG.sub("", _URL_RE.sub(" ", source)).translate(_FACTOR_TRANSLATION):
         problems.append(f"译文的倒数「{malformed[0]}」多出倍数符号，请写成「1/{malformed[1]}」")
     if reductions:
-        factors = {Decimal(m[1]) for pattern in _SOURCE_REDUCTION_FACTORS for m in pattern.finditer(source)}
+        factors = _source_reduction_values(source)
         problems.extend(
-            f"译文「{m[0]}」未明确降低方向，请按原文写成「降至原来的 1/{m[1]}」等倒数形式"
-            for m in reductions
-            if Decimal(m[1]) in factors
+            f"译文「{phrase}」未明确降低方向，请按原文写成"
+            + "、".join(f"「降至原来的 1/{value}」" for value in matched)
+            + "等倒数形式"
+            for phrase, values in reductions
+            if (matched := [value for value in values if Decimal(value) in factors])
         )
     return problems
 
 
 _ENGLISH_WORD = re.compile(r"[A-Za-z]{2,}(?:'[A-Za-z]+)?")
+_ENGLISH_TOKEN = re.compile(r"\b[A-Za-z]+(?:['’][A-Za-z]+)?\b", re.ASCII)
 _PROSE_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from", "has", "have", "in", "is", "of",
     "on", "or", "so", "that", "the", "their", "this", "to", "was", "were", "when", "which", "with",
@@ -993,9 +1023,80 @@ def _plain_prose(text: str) -> str:
     return _NON_PROSE.sub(" ", _RICH_TAG.sub("", _PLACEHOLDER.sub(" ", text)))
 
 
+_REFERENCE_TRANSLATION = _FULLWIDTH_DIGITS | str.maketrans("（）．", "().")
+_REFERENCE_NUMBER = r"[0-9]+(?:\.[0-9]+)*"
+_REFERENCE_VALUE = re.compile(_REFERENCE_NUMBER)
+_EQUATION_LABEL = r"(?:\b(?i:eq(?:uation)?s?)\.?|公式|方程|式)\s*"
+_EQUATION_REFERENCE = re.compile(
+    rf"(?:{_EQUATION_LABEL}|(?<![A-Za-z0-9_]))\(\s*({_REFERENCE_NUMBER})\s*\)"
+    rf"|{_EQUATION_LABEL}({_REFERENCE_NUMBER})(?![0-9]|\.[0-9])"
+)
+_APPENDIX_REFERENCE = re.compile(r"(?:\b(?i:appendix)\s+|附录\s*)([A-Z]|\d+)(?![A-Za-z0-9])")
+_ENGLISH_CLAUSE = re.compile(r"\b[A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){5,}\b")
+_CODE_PROSE = re.compile(r"(?m)^\s*(?:[$#>]|(?:def|class|import|return|print)\s)|[{}_\x60\\]|==|:=|=>")
+
+
+def _reference_text(text: str) -> str:
+    return RICH_TAG.sub("", _PLACEHOLDER.sub(" ", _URL_RE.sub(" ", text))).translate(_REFERENCE_TRANSLATION)
+
+
+def _equation_references(text: str) -> set[str]:
+    return {m[1] or m[2] for m in _EQUATION_REFERENCE.finditer(text)}
+
+
+def equation_reference_problems(source: str, target: str) -> list[str]:
+    references = _equation_references(_reference_text(source))
+    if not references:
+        return []
+    present = set(_REFERENCE_VALUE.findall(_reference_text(target)))
+    return [f"译文遗漏了原文编号 ({number})" for number in sorted(references - present)]
+
+
+def next_segment_problems(source: str, target: str, next_source: str, next_target: str) -> list[str]:
+    """用下一段独有的显式引用或大段复述，定位应拆出重试的当前段。"""
+    if not next_source:
+        return []
+    src, dst, following = map(_reference_text, (source, target, next_source))
+    new_numbers = _equation_references(following) - set(_REFERENCE_VALUE.findall(src))
+    new_appendices = set(_APPENDIX_REFERENCE.findall(following)) - set(_APPENDIX_REFERENCE.findall(src))
+    if new_numbers & _equation_references(dst) or new_appendices.intersection(_APPENDIX_REFERENCE.findall(dst)):
+        return ["译文混入了后一段的引用，请仅翻译当前段"]
+
+    original, next_original = (" ".join(view.casefold().split()) for view in (src, following))
+    for phrase in _ENGLISH_CLAUSE.findall(" ".join(dst.casefold().split())):
+        if len(phrase) >= 30 and phrase in next_original and phrase not in original:
+            return ["译文疑似照抄了后一段原文，请仅翻译当前段"]
+
+    current, adjacent = ("".join(_HAN.findall(view)) for view in (dst, _reference_text(next_target)))
+    if min(len(current), len(adjacent)) < 16:
+        return []
+    left, right = (set(_ENGLISH_WORD.findall(view)) - _PROSE_WORDS for view in (original, next_original))
+    if len(left & right) * 2 >= min(len(left), len(right)):
+        return []
+    similarity = SequenceMatcher(None, current, adjacent, autojunk=False)
+    shared = similarity.find_longest_match().size
+    if (shared >= 20 and shared * 4 >= len(current) * 3) or (
+        similarity.quick_ratio() >= 0.8 and similarity.ratio() >= 0.8
+    ):
+        return ["译文与后一段高度重复，请仅翻译当前段"]
+    return []
+
+
 def _leaked_watch_words(translated_terms: Mapping[str, str] | None) -> frozenset[str]:
     del translated_terms
     return _LEAKED_COMMON_WORDS
+
+
+def _unrelated_english(original: str, translated: str) -> bool:
+    tokens = _ENGLISH_TOKEN.findall(original)
+    words = {word.lower() for word in tokens}
+    return (
+        len(tokens) >= 3
+        and bool(_PROSE_WORDS & words)
+        and any(word.islower() and word not in _PROSE_WORDS for word in tokens)
+        and not _CODE_PROSE.search(original)
+        and len(words.intersection(_ENGLISH_TOKEN.findall(translated.lower()))) * 3 < len(words)
+    )
 
 
 def _leaked_english_words(
@@ -1039,6 +1140,11 @@ def prose_problems(source: str, target: str, *, translated_terms: Mapping[str, s
     letters = sum(map(len, words))
     source_han = len(_HAN.findall(original))
     translated = _plain_prose(target)
+    han = len(_HAN.findall(translated))
+    content_words = [word for word in tokens if word.lower() not in _PROSE_WORDS]
+    # 专名、引用和代码经常保留英文；短正文只在没有汉字且几乎没保留原文措辞时打回。
+    if not han and not source_han and _unrelated_english(original, translated):
+        return ["译文没有汉字且与原文措辞不符，疑似错段或未翻译"]
     if source_han * 5 < max(len(words), 1) and (
         leaked := _leaked_english_words(original, translated, translated_terms=translated_terms)
     ):
@@ -1046,14 +1152,12 @@ def prose_problems(source: str, target: str, *, translated_terms: Mapping[str, s
     if len(words) < 8 or letters < 35 or source_han * 5 >= len(words) or len(_PROSE_WORDS.intersection(words)) < 2:
         return []
     # 短标题常用实词首字母大写，配置名与这类标题都可能沿用原文。
-    content_words = [word for word in tokens if word.lower() not in _PROSE_WORDS]
     if (
         len(words) <= 14
         and content_words
         and sum(word[0].isupper() for word in content_words) * 4 >= len(content_words) * 3
     ):
         return []
-    han = len(_HAN.findall(translated))
     english = _ENGLISH_WORD.findall(translated.lower())
     if han <= max(2, len(words) // 10):
         similarity = SequenceMatcher(None, words, english)

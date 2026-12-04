@@ -86,6 +86,11 @@ def test_inline_footnote_fragment_resumes_its_sentence_with_scripts(verified_row
 @pytest.mark.parametrize(("text", "font", "translatable"), [
     ("6. Solving the equation, we get:\nz = 25 / 5,\nz = 5.\nThere were five packets in the container.", "Times", True),
     ("The number can be obtained by multiplication. Then the result is 7 × 4 = 28.", "Times", True),
+    ("USER: Solve the equation for y.\nMODEL-7B: 3y = 12,\ny = 4.", "Times", True),
+    ("Question: Find x.\nAnswer: x = 4.", "Times", True),
+    ("User: Find x.\nreturn x = 4.", "Times", False),
+    ("Assistant: The result is 7.\nprint(x);", "Times", False),
+    ("User: Find x.\nAnswer: x = 4.", "NimbusMonL-Regu", False),
     ("echo There were five packets in the container.", "Times", False),
     ("if the value is positive then report the result.", "Times", False),
     ("print('There were five packets in the container.')", "Times", False),
@@ -101,6 +106,30 @@ def test_code_body_requires_clear_prose_and_native_evidence(text: str, font: str
     doc, _ = fuse("synthetic", single_page_layout(code), [page], used_cloud=True)
     assert doc.blocks()[0].translatable is translatable
     assert bool(segment(doc)) is translatable
+
+
+def test_dialogue_keeps_parser_formulas_when_rebuilding_native_rows() -> None:
+    rows = ["USER: Solve the equation for y: 3y + 7 = 19.", "MODEL-7B: 3y = 12,", "y = 4."]
+    chars = [c for i, line in enumerate(rows) for c in _native_row(line, 50, 100 + 12 * i, i)]
+    code = layout_block(0, BlockType.CODE, [50, 100, 380, 134])
+    code.source_type = "code_body"
+    code.lines = [
+        LayoutLine(
+            bbox=code.bbox,
+            spans=[
+                LayoutSpan(kind="text", content="USER: Solve the equation for y: ", bbox=code.bbox),
+                LayoutSpan(kind="inline_formula", content="3y + 7 = 19", bbox=code.bbox),
+                LayoutSpan(kind="text", content=".\nMODEL-7B: 3y = 12,\ny = 4.", bbox=code.bbox),
+            ],
+        )
+    ]
+    page = CharPage(index=0, width=600, height=800, chars=chars)
+    doc, report = fuse("synthetic", single_page_layout(code), [page], used_cloud=True)
+    (seg,) = segment(doc)
+    assert report.formulas_unlocated == 0
+    assert seg.source == "USER: Solve the equation for y: <m1/>. MODEL-7B: 3y = 12, y = 4."
+    assert seg.formulas == {"m1": "3y + 7 = 19"}
+    assert seg.formula_refs["m1"].bbox.x0 > code.bbox.x0
 
 
 def test_url_punctuation_uses_an_exact_native_resource() -> None:
