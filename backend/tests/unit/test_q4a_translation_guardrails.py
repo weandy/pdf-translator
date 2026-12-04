@@ -170,6 +170,22 @@ def test_emphasis_allows_split_and_merge_but_guards_coverage_and_structure(tag):
     assert rich_text_problems(tag_text(tag_text("编辑内容"))) == []
 
 
+@pytest.mark.parametrize("symbol", ["×", " − ", ":"])
+def test_single_italic_symbol_can_be_unstyled(symbol: str) -> None:
+    source = f"Use <i>{symbol}</i> as a separator."
+    assert italic_problems(source, f"用{symbol.strip()}作分隔符。") == []
+    assert italic_problems(source, f"用<i>{symbol}</i>作分隔符。") == []
+
+
+def test_optional_italic_symbols_preserve_emphasis_and_structure_checks() -> None:
+    source = "Label the measured gain with <i>α</i> and 2<i>×</i>."
+    assert "丢失" in italic_problems(source, "用α和2<i>×</i>标注实测增益。")[0]
+    assert "覆盖了整段" in italic_problems(source, "<i>用α和2倍标注实测增益</i><i>×</i>。")[0]
+    assert "新增斜体" in italic_problems("The gain is 2<i>×</i>.", "实测增益为<i>两倍</i>。")[0]
+    assert "新增斜体" in italic_problems("The gain is 2×.", "实测增益为2<i>×</i>。")[0]
+    assert "自我嵌套" in italic_problems("The gain is 2<i>×</i>.", "实测增益为2<i><i>×</i></i>。")[0]
+
+
 @pytest.mark.parametrize("tag", ["sup", "sub"])
 def test_script_markup_keeps_strict_pair_count(tag):
     original = f"x<{tag}>i</{tag}>"
@@ -447,7 +463,7 @@ def test_cache_key_is_deterministic_and_covers_semantic_inputs():
     seg = _segment(1, "A paragraph.")
     version = cache_key(seg, "m", {"b": "乙", "a": "甲"}, "default", reference_terms={"y": "乙", "x": "甲"})
     assert version == cache_key(seg, "m", {"a": "甲", "b": "乙"}, "default", reference_terms={"x": "甲", "y": "乙"})
-    assert VALIDATION_VERSION == 11
+    assert VALIDATION_VERSION == 12
     default = cache_key(seg, "m", {}, "default")
     keys = [
         default,

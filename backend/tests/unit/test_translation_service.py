@@ -1002,6 +1002,30 @@ def test_reduction_factor_reports_every_confirmed_value_in_a_series() -> None:
     assert "降至原来的 1/10" in problems[0] and "降至原来的 1/5" in problems[0]
 
 
+def test_reduction_factor_and_italic_guards_agree_on_acl_paragraph() -> None:
+    # ACL 样本 14 的第 46 段带有三个被 PDF 字体标为斜体的乘号。
+    source = (
+        "Table 1 shows the performance of different methods on the GLUE benchmark. Overall, QST achieves the lowest "
+        "memory footprint among all methods while attaining competent accuracy. Particularly, for relatively small "
+        "models (i.e., OPT-1.3B and OPT-2.7B), QST reduces the memory footprint by around 2<i>×</i> compared with "
+        "QLoRA, LoRA, and Adapter, while achieving comparable accuracy. Compared with LST, QST reduces the memory "
+        "requirement by 3.2GB and 6.3GB for fine-tuning OPT-1.3B and OPT-2.7B. QST also reduces the trainable "
+        "parameters by around 10<i>×</i> and 5<i>×</i> compared with QLoRA and the other baselines, respectively."
+    )
+    target = (
+        "表1展示了不同方法在GLUE基准测试中的表现。总体而言，QST在所有方法中内存占用最低，同时取得了有竞争力的准确率。"
+        "对于相对较小的模型（即OPT-1.3B和OPT-2.7B），与QLoRA、LoRA和Adapter相比，QST将内存占用降至原来的约1/2，"
+        "同时准确率相当。与LST相比，QST在微调OPT-1.3B和OPT-2.7B时分别减少了3.2GB和6.3GB的内存需求。"
+        "与QLoRA和其他基线相比，QST的可训练参数量分别降至原来的约1/10和1/5。"
+    )
+    assert _target_problems(source, target) == []
+    for symbol in ("×", "<i>×</i>"):
+        ambiguous = target.replace("降至原来的约1/2，", f"降低了约 2{symbol}，")
+        assert _target_problems(source, ambiguous) == [
+            "译文「降低了约 2×」未明确降低方向，请按原文写成「降至原来的 1/2」等倒数形式"
+        ]
+
+
 @pytest.mark.parametrize(
     ("source", "target"),
     [

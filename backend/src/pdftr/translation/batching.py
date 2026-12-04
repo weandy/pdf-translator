@@ -4,6 +4,7 @@ S7：约 1500 token 一批，比逐段请求或小批次省约 64% 输入；“�
 """
 
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
@@ -13,10 +14,11 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.text import ILLEGAL_CONTROL, RICH_TAG
 
 BATCH_TOKENS = 1500
-VALIDATION_VERSION = 11
+VALIDATION_VERSION = 12
 _PLACEHOLDER = re.compile(r"<m\d+/>")
 _SPACED_FORMULA_PLACEHOLDER = re.compile(r"<(m\d+)\s+/>")
 _RICH_TAG = re.compile(r"<(/?)(b|i|sup|sub)>")
+_SINGLE_SYMBOL_ITALIC = re.compile(r"<i>\s*(\S)\s*</i>")
 
 
 def normalize_formula_placeholders(text: str) -> str:
@@ -183,6 +185,10 @@ def placeholder_problems(source: str, target: str) -> list[str]:
     return problems
 
 
+def _single_symbol_italic_count(text: str) -> int:
+    return sum(unicodedata.category(char).startswith(("P", "S")) for char in _SINGLE_SYMBOL_ITALIC.findall(text))
+
+
 def _emphasis_problems(source: str, target: str, *, tag: str, label: str) -> list[str]:
     """上下标固定对数，局部粗斜体允许调整跨度。"""
     expected = source.count(f"<{tag}>")
@@ -195,15 +201,22 @@ def _emphasis_problems(source: str, target: str, *, tag: str, label: str) -> lis
         return []
     if opened != closed:
         return [f"{label}标记未完整配对"]
+    actual = opened
+    if tag == "i":
+        # 乘号等孤立符号的字体样式可随译法省略，标签结构仍按完整译文校验。
+        expected -= _single_symbol_italic_count(source)
+        actual -= _single_symbol_italic_count(target)
     script = tag in ("sup", "sub")
-    required = expected if script else 1
-    if opened < required:
-        return [f"{label}标记丢失：至少需要 {required} 对，实际 {opened} 对"]
+    required = expected if script else min(expected, 1)
+    if actual < required:
+        return [f"{label}标记丢失：至少需要 {required} 对，实际 {actual} 对"]
     if script and opened > expected:
         return [f"{label}标记多出：需要 {expected} 对，实际 {opened} 对"]
     if problems := rich_text_problems(target, tag=tag):
         return problems
-    if not script:
+    if not expected and actual:
+        return [f"译文新增{label}标记：原文仅有符号斜体，请勿将斜体扩展到其他内容"]
+    if required and not script:
         outside = _outside_emphasis(source, tag)
         words = re.findall(r"[A-Za-z]{2,}", _PLACEHOLDER.sub(" ", outside))
         outside_words = sum(w.lower() not in _EMPHASIS_STOP_WORDS for w in words) + len(_PLACEHOLDER.findall(outside))
