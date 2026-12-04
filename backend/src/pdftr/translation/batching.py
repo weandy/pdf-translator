@@ -13,7 +13,7 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.text import RICH_TAG
 
 BATCH_TOKENS = 1500
-VALIDATION_VERSION = 8
+VALIDATION_VERSION = 9
 _PLACEHOLDER = re.compile(r"<m\d+/>")
 _SPACED_FORMULA_PLACEHOLDER = re.compile(r"<(m\d+)\s+/>")
 _RICH_TAG = re.compile(r"<(/?)(b|i|sup|sub)>")
@@ -900,6 +900,63 @@ def percentage_problems(source: str, target: str, *, formulas: Mapping[str, str]
         reported_missing.add(val)
         problems.append(f"译文遗漏了原文百分数 {raw}%")
 
+    return problems
+
+
+_FACTOR_NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+_FACTOR_SIGN = r"(?:×|[xX](?![A-Za-z_]))"
+_FACTOR_SUFFIX = rf"(?:\s*{_FACTOR_SIGN}(?!\s*[0-9])|\s+times\b|[- ]fold\b)"
+_TRAILING_FACTOR_SIGN = rf"{_FACTOR_SIGN}(?!\s*(?:[A-Za-z0-9_(\[^]|{_PLACEHOLDER.pattern}))"
+_FACTOR_TRANSLATION = _FULLWIDTH_DIGITS | str.maketrans("．／ｘＸ", "./xX")
+_REDUCTION_VERB = (
+    r"(?:reduc(?:e[ds]?|ing)|cut(?:s|ting)?|decreas(?:e[ds]?|ing)|lower(?:s|ed|ing)?|"
+    r"shrink(?:s|ing)?|shrank|shrunk|sav(?:e[ds]?|ing)|compress(?:es|ed|ing)?)"
+)
+# 允许「内存和参数」这样的宾语并列，遇到另一个增益谓词或数量介词就停止。
+_FACTOR_OBJECT = (
+    r"(?:(?!\b(?:by|from|to|while|whereas|but)\b|"
+    r"\b(?:and|or)(?:\s+[A-Za-z]+){0,3}\s+(?:accelerat|boost|expand|improv|increas|rais|speed)\w*\b)"
+    r"[^,.;:!?\n]){0,100}?"
+)
+_REDUCTION_PREFIX = rf"\b{_REDUCTION_VERB}\b{_FACTOR_OBJECT}\b"
+_SOURCE_REDUCTION_FACTORS = tuple(
+    re.compile(pattern, re.I)
+    for pattern in (
+        rf"{_REDUCTION_PREFIX}(?:by\s+(?:(?:up\s+to|around|about|approximately)\s+)?|up\s+to\s+)"
+        rf"({_FACTOR_NUMBER}){_FACTOR_SUFFIX}",
+        rf"{_REDUCTION_PREFIX}by\s+(?:a\s+)?factor\s+of\s+({_FACTOR_NUMBER})\b",
+        rf"(?<![\w./])({_FACTOR_NUMBER}){_FACTOR_SUFFIX}\s+(?:smaller|lower|less)\b",
+        # 并列的加速倍数与降低倍数有时都省略乘号。孤立的 by 1.7 也可能是绝对差值。
+        rf"\b(?:speed(?:s|ing)?|sped)\s+up\b{_FACTOR_OBJECT}\bby\s+{_FACTOR_NUMBER}(?:\s*{_FACTOR_SIGN})?\s+and\s+"
+        rf"{_REDUCTION_PREFIX}by\s+({_FACTOR_NUMBER})(?=\s*(?:[,;!?)]|\.(?![0-9])|$))",
+    )
+)
+_TARGET_REDUCTION_FACTOR = re.compile(
+    r"(?:降至|降到|(?:降低|下降|减少|缩减|压缩|缩小|节省)(?:至|到|为)?)"
+    rf"\s*(?:(?:大约|约|近|最多|至多)\s*)?({_FACTOR_NUMBER})\s*(?:倍|{_TRAILING_FACTOR_SIGN})"
+)
+_MALFORMED_RECIPROCAL = re.compile(rf"(?<![A-Za-z0-9_./])1\s*/\s*({_FACTOR_NUMBER})\s*{_TRAILING_FACTOR_SIGN}")
+
+
+def reduction_factor_problems(source: str, target: str) -> list[str]:
+    """拦截倒数后缀的乘号，以及与原文降低倍数对应的中文倍数歧义。"""
+    target = RICH_TAG.sub("", _URL_RE.sub(" ", target)).translate(_FACTOR_TRANSLATION)
+    malformed = _MALFORMED_RECIPROCAL.search(target)
+    reductions = list(_TARGET_REDUCTION_FACTOR.finditer(target))
+    if not malformed and not reductions:
+        return []
+
+    source = RICH_TAG.sub("", _URL_RE.sub(" ", source)).translate(_FACTOR_TRANSLATION)
+    problems = []
+    if malformed and malformed[0] not in source:
+        problems.append(f"译文的倒数「{malformed[0]}」多出倍数符号，请写成「1/{malformed[1]}」")
+    if reductions:
+        factors = {Decimal(m[1]) for pattern in _SOURCE_REDUCTION_FACTORS for m in pattern.finditer(source)}
+        problems.extend(
+            f"译文「{m[0]}」未明确降低方向，请按原文写成「降至原来的 1/{m[1]}」等倒数形式"
+            for m in reductions
+            if Decimal(m[1]) in factors
+        )
     return problems
 
 

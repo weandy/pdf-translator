@@ -30,8 +30,9 @@ _MAX_EXTRACTED_TERMS = 45
 _MAX_CONTEXT_SENTENCES = 12
 _MAX_CONTEXT_CHARS = 2400
 _EXTRACT_MAX_TOKENS = 8000
-_EXTRACT_LOW_MAX_TOKENS = 4000
-_EXTRACT_FALLBACK_MAX_TOKENS = 1500
+# 推理和可见词条共用输出上限，长文筛选时原有 8000 token 可能全被推理占用。
+_EXTRACT_THINKING_MAX_TOKENS = 16000
+_EXTRACT_FALLBACK_MAX_TOKENS = 4000
 _EXTRACT_THINKING: Thinking = "xhigh"
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9<])")
 _INLINE_TAG = re.compile(r"<m\d+/>|</?(?:b|i|sup|sub)>")
@@ -473,9 +474,12 @@ async def extract_terms(
         formatted = "；".join(f"{k}={v}" for k, v in user_terms.items() if k.strip() and v.strip())
         if formatted:
             prompt += "\n用户已指定术语（若抽取包含这些词的复合术语，译法须与之保持一致）：" + formatted
-    opts = ChatOptions(max_tokens=_EXTRACT_MAX_TOKENS, thinking=thinking)
+    max_tokens = _EXTRACT_MAX_TOKENS if thinking == "off" else _EXTRACT_THINKING_MAX_TOKENS
+    opts = ChatOptions(max_tokens=max_tokens, thinking=thinking)
+    fallback_opts = ChatOptions(max_tokens=_EXTRACT_FALLBACK_MAX_TOKENS, thinking="off")
     chain_timeout = getattr(chat, "total_timeout_s", None) or getattr(chat, "call_timeout_s", None)
     budget = float(chain_timeout) if isinstance(chain_timeout, (int, float)) and chain_timeout > 0 else None
+    fallback_budget = min(budget, 30.0) if budget is not None else None
     has_fallbacks = bool(getattr(chat, "has_fallbacks", False))
 
     async def _call(call_opts: ChatOptions, call_budget: float | None) -> ChatResult:
@@ -495,8 +499,6 @@ async def extract_terms(
             raise
         log.warning("术语抽取思考档超时，自动降级为关闭思考重试")
         did_timeout_fallback = True
-        fallback_opts = ChatOptions(max_tokens=_EXTRACT_FALLBACK_MAX_TOKENS, thinking="off")
-        fallback_budget = min(budget, 30.0) if budget is not None else None
         result = await _call(fallback_opts, fallback_budget)
 
     total_usage = result.usage
@@ -505,48 +507,19 @@ async def extract_terms(
     truncated = result.finish_reason in ("length", "max_tokens")
     found = _parse_extraction(result, truncated=truncated)
 
-    if (
-        not did_timeout_fallback
-        and thinking != "off"
-        and truncated
-        and _is_empty_extraction(found)
-        and result.finish_reason not in ("refusal", "content_filter")
-    ):
-        steps: list[tuple[Thinking, int, float]] = (
-            [("low", _EXTRACT_LOW_MAX_TOKENS, 60.0), ("off", _EXTRACT_FALLBACK_MAX_TOKENS, 30.0)]
-            if thinking == "xhigh"
-            else [("off", _EXTRACT_FALLBACK_MAX_TOKENS, 30.0)]
+    if not did_timeout_fallback and thinking != "off" and truncated and _is_empty_extraction(found):
+        # 更小的思考预算仍可能在输出正文前耗尽，空截断只关闭思考重试一次。
+        log.warning(
+            "术语抽取思考档（%s）耗尽输出预算且结果为空，关闭思考重试（max_tokens=%d）",
+            thinking,
+            fallback_opts.max_tokens,
         )
-        prev_thinking: Thinking = thinking
-        for idx, (step_thinking, step_tokens, step_cap) in enumerate(steps):
-            log.warning(
-                "术语抽取思考档（%s）耗尽输出预算且结果为空，降级为 %s（max_tokens=%d）重试",
-                prev_thinking,
-                step_thinking,
-                step_tokens,
-            )
-            prev_thinking = step_thinking
-            step_opts = ChatOptions(max_tokens=step_tokens, thinking=step_thinking)
-            step_budget = min(budget, step_cap) if budget is not None else None
-            try:
-                step_result = await _call(step_opts, step_budget)
-            except ChatError as exc:
-                timed_out = exc.status_code == 408 or "超时" in str(exc)
-                if timed_out and idx + 1 < len(steps) and not has_fallbacks:
-                    log.warning("术语抽取降级思考档超时，继续降级为关闭思考重试")
-                    continue
-                raise
-            total_usage = total_usage + step_result.usage
-            actual_model = step_result.actual_model or actual_model
-            used_fallback = used_fallback or step_result.used_fallback
-            if step_result.finish_reason in ("refusal", "content_filter"):
-                found = Extraction()
-                truncated = False
-                break
-            truncated = step_result.finish_reason in ("length", "max_tokens")
-            found = parse(step_result.text, truncated=truncated)
-            if not truncated or not _is_empty_extraction(found):
-                break
+        retry = await _call(fallback_opts, fallback_budget)
+        total_usage += retry.usage
+        actual_model = retry.actual_model or actual_model
+        used_fallback = used_fallback or retry.used_fallback
+        truncated = retry.finish_reason in ("length", "max_tokens")
+        found = _parse_extraction(retry, truncated=truncated)
 
     if truncated:
         log.info("术语抽取截断，保留 %d 条", len(found.terms))

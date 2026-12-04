@@ -122,7 +122,7 @@ def test_parse_numbered_strips_inline_closing_and_leading_protocol_tags():
 
 
 def test_target_problems_rejects_protocol_and_malformed_formula_tags():
-    assert VALIDATION_VERSION == 8
+    assert VALIDATION_VERSION == 9
     assert any("协议标签" in p for p in _target_problems("A sentence.", "一句译文。</translations>"))
     assert any("协议标签" in p for p in _target_problems("A sentence.", "<translations>一句译文。"))
     assert any("公式标签" in p for p in _target_problems("Let <m1/> be x.", "设<m1>x</m1>为输入。"))
@@ -135,7 +135,7 @@ def test_target_problems_rejects_protocol_and_malformed_formula_tags():
 
 
 def test_prompt_v6_rules_cover_formula_scope_and_segment_boundary():
-    assert PROMPT_VERSION == "v9"
+    assert PROMPT_VERSION == "v10"
     assert "每条编号仅翻译该编号自身包含的文字" in RULES
     assert "对任意<m3/>，<m1/>当且仅当<m2/>" in RULES
     assert "<m1/>在<m3/>上与<m2/>重合" in RULES

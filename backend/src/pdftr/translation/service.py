@@ -35,6 +35,7 @@ from pdftr.translation.batching import (
     percentage_problems,
     placeholder_problems,
     prose_problems,
+    reduction_factor_problems,
     restore_parenthetical_citations,
     rich_text_problems,
     script_problems,
@@ -348,6 +349,7 @@ def _target_problems(
         citation_problems(source, target)
         + script_value_problems(source, target)
         + percentage_problems(source, target, formulas=formulas)
+        + reduction_factor_problems(source, target)
         + _context_leakage_problems(source, target, prev_context)
     )
     return anchors or prose_problems(source, target, translated_terms=translated_terms)

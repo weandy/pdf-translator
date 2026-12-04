@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from pdftr.config import Settings
-from pdftr.domain.llm import ChatError, ChatOptions, ChatResult, ChatUsage
+from pdftr.domain.llm import ChatError, ChatOptions, ChatResult, ChatUsage, Thinking
 from pdftr.glossary import sources
 from pdftr.glossary.extract import PROMPT as EXTRACT_PROMPT
 from pdftr.glossary.extract import Extraction, extract_terms, frequent_candidates, parse, select_candidate_contexts
@@ -121,7 +121,7 @@ def test_extract_terms_with_fake_model(candidates):
         model = "fake"
 
         async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
-            assert "标题：Synthetic study" in user and opts.thinking == "xhigh" and opts.max_tokens == 8000
+            assert "标题：Synthetic study" in user and opts.thinking == "xhigh" and opts.max_tokens == 16000
             assert "第二行" in user and "最多 45 个" in user and "Transformer、BERT、ResNet" in user
             assert ("正文高频候选词" in user) is bool(candidates)
             if candidates:
@@ -185,7 +185,7 @@ def test_extract_terms_injects_contexts_before_definitions():
     )
     assert got.terms == {"capsule": "膜盒"}
     prompt, opts = seen[0]
-    assert opts.thinking == "xhigh" and opts.max_tokens == 8000
+    assert opts.thinking == "xhigh" and opts.max_tokens == 16000
     assert "- The capsule deflects under differential pressure." in prompt
     assert (
         prompt.index("正文高频候选词")
@@ -215,16 +215,19 @@ def test_extract_terms_falls_back_to_thinking_off_on_timeout():
         extract_terms(SlowThinkingChat(), title="Pressure Gauge", abstract="", intro="", headings=["Setup"])
     )
     assert got.terms == {"capsule": "膜盒"}
-    assert [(o.thinking, o.max_tokens) for o in seen_opts] == [("xhigh", 8000), ("off", 1500)]
+    assert [(o.thinking, o.max_tokens) for o in seen_opts] == [("xhigh", 16000), ("off", 4000)]
 
 
-def test_extract_terms_does_not_retry_timeout_when_thinking_off_or_has_fallbacks():
+@pytest.mark.parametrize(("thinking", "fallback_chain"), [("off", False), ("xhigh", True)])
+def test_extract_terms_does_not_retry_timeout_when_thinking_off_or_has_fallbacks(
+    thinking: Thinking, fallback_chain: bool
+) -> None:
     calls = 0
 
     class AlwaysTimeoutChat:
         model = "fake"
         call_timeout_s = 0.03
-        has_fallbacks = True
+        has_fallbacks = fallback_chain
 
         async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
             nonlocal calls
@@ -235,8 +238,10 @@ def test_extract_terms_does_not_retry_timeout_when_thinking_off_or_has_fallbacks
         async def list_models(self) -> list[str]:
             return []
 
-    with pytest.raises(Exception, match="术语抽取请求超时"):
-        asyncio.run(extract_terms(AlwaysTimeoutChat(), title="T", abstract="", intro="", headings=[]))
+    with pytest.raises(ChatError, match="术语抽取请求超时"):
+        asyncio.run(
+            extract_terms(AlwaysTimeoutChat(), title="T", abstract="", intro="", headings=[], thinking=thinking)
+        )
     assert calls == 1
 
 
@@ -470,109 +475,62 @@ def test_term_selection_filters_legacy_lazy_self_maps_lets_library_fill_and_keep
     assert user_selection.match_segment("A drop-in module.") == ({"drop-in": "drop-in"}, {}, {})
 
 
-def test_extract_terms_downgrades_when_thinking_exhausts_budget():
-    # 1. xhigh 返回 length 且正文为空时自动降级 low (4000) 并累加用量
-    seen1: list[tuple[str, int]] = []
+@pytest.mark.parametrize(
+    ("thinking", "first_finish", "retry_finish"),
+    [("xhigh", "length", "stop"), ("low", "max_tokens", "stop"), ("xhigh", "length", "length")],
+)
+def test_extract_terms_retries_empty_truncation_once_with_thinking_off(
+    thinking: Thinking, first_finish: str, retry_finish: str
+) -> None:
+    seen: list[tuple[str, int]] = []
 
-    class LowRecoverChat:
-        model = "deepseek-v4-pro"
+    class Chat:
+        model = "deepseek-flash"
 
         async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
-            seen1.append((opts.thinking, opts.max_tokens))
-            if opts.thinking == "xhigh":
+            seen.append((opts.thinking, opts.max_tokens))
+            if len(seen) == 1:
                 return ChatResult(
                     text="",
-                    finish_reason="length",
-                    usage=ChatUsage(prompt_tokens=100, completion_tokens=8000, reasoning_tokens=8000),
+                    finish_reason=first_finish,
+                    usage=ChatUsage(prompt_tokens=100, completion_tokens=16000, reasoning_tokens=16000),
                 )
             return ChatResult(
-                text="领域：自然语言处理\nAI公共词库：启用\nattention=注意力",
-                finish_reason="stop",
-                usage=ChatUsage(prompt_tokens=100, completion_tokens=500, reasoning_tokens=400),
+                text="领域：力学\nAI公共词库：停用\nphase field=相场" if retry_finish == "stop" else "",
+                finish_reason=retry_finish,
+                usage=ChatUsage(prompt_tokens=100, completion_tokens=400),
+                actual_model="backup-model",
+                used_fallback=True,
             )
 
         async def list_models(self) -> list[str]:
             return []
 
-    got1 = asyncio.run(extract_terms(LowRecoverChat(), title="T", abstract="A", intro="I", headings=[]))
-    assert seen1 == [("xhigh", 8000), ("low", 4000)]
-    assert got1.use_library and got1.domain == "自然语言处理" and got1.terms == {"attention": "注意力"}
-    assert got1.usage == ChatUsage(prompt_tokens=200, completion_tokens=8500, reasoning_tokens=8400)
+    found = asyncio.run(extract_terms(Chat(), title="T", abstract="A", intro="I", headings=[], thinking=thinking))
+    assert seen == [(thinking, 16000), ("off", 4000)]
+    assert found.terms == ({"phase field": "相场"} if retry_finish == "stop" else {})
+    assert found.usage == ChatUsage(prompt_tokens=200, completion_tokens=16400, reasoning_tokens=16000)
+    assert found.actual_model == "backup-model" and found.used_fallback
 
-    # 2. xhigh 与 low 均耗尽为空时继续降级 off (1500) 并累加三次用量
-    seen2: list[tuple[str, int]] = []
 
-    class OffRecoverChat:
-        model = "deepseek-v4-pro"
+@pytest.mark.parametrize(
+    ("thinking", "finish_reason", "max_tokens"), [("off", "length", 8000), ("xhigh", "stop", 16000)]
+)
+def test_extract_terms_does_not_retry_other_empty_results(
+    thinking: Thinking, finish_reason: str, max_tokens: int
+) -> None:
+    seen: list[tuple[str, int]] = []
+
+    class Chat:
+        model = "synthetic"
 
         async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
-            seen2.append((opts.thinking, opts.max_tokens))
-            if opts.thinking != "off":
-                return ChatResult(
-                    text="",
-                    finish_reason="length",
-                    usage=ChatUsage(
-                        prompt_tokens=10,
-                        completion_tokens=opts.max_tokens,
-                        reasoning_tokens=opts.max_tokens,
-                    ),
-                )
-            return ChatResult(
-                text="领域：深度学习\nAI公共词库：启用\nresidual connection=残差连接",
-                finish_reason="stop",
-                usage=ChatUsage(prompt_tokens=10, completion_tokens=120),
-            )
+            seen.append((opts.thinking, opts.max_tokens))
+            return ChatResult(text="", finish_reason=finish_reason)
 
         async def list_models(self) -> list[str]:
             return []
 
-    got2 = asyncio.run(extract_terms(OffRecoverChat(), title="T", abstract="A", intro="I", headings=[]))
-    assert seen2 == [("xhigh", 8000), ("low", 4000), ("off", 1500)]
-    assert got2.terms == {"residual connection": "残差连接"}
-    assert got2.usage == ChatUsage(prompt_tokens=30, completion_tokens=12120, reasoning_tokens=12000)
-
-    # 3. low 降级阶段超时仍继续兜底至 off (1500)
-    seen3: list[tuple[str, int]] = []
-
-    class LowTimeoutChat:
-        model = "deepseek-v4-pro"
-
-        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
-            seen3.append((opts.thinking, opts.max_tokens))
-            if opts.thinking == "xhigh":
-                return ChatResult(
-                    text="",
-                    finish_reason="length",
-                    usage=ChatUsage(prompt_tokens=5, completion_tokens=8000),
-                )
-            if opts.thinking == "low":
-                raise ChatError("术语抽取请求超时", retryable=True, status_code=408)
-            return ChatResult(
-                text="领域：机器学习\nAI公共词库：启用\nattention=注意力",
-                finish_reason="stop",
-                usage=ChatUsage(prompt_tokens=5, completion_tokens=60),
-            )
-
-        async def list_models(self) -> list[str]:
-            return []
-
-    got3 = asyncio.run(extract_terms(LowTimeoutChat(), title="T", abstract="A", intro="I", headings=[]))
-    assert seen3 == [("xhigh", 8000), ("low", 4000), ("off", 1500)]
-    assert got3.use_library and got3.terms == {"attention": "注意力"}
-    assert got3.usage == ChatUsage(prompt_tokens=10, completion_tokens=8060)
-
-    # 4. refusal / content_filter 不触发降级重试
-    class RefusalChat:
-        model = "deepseek-v4-pro"
-        calls = 0
-
-        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
-            self.calls += 1
-            return ChatResult(text="", finish_reason="refusal")
-
-        async def list_models(self) -> list[str]:
-            return []
-
-    rc = RefusalChat()
-    got4 = asyncio.run(extract_terms(rc, title="T", abstract="A", intro="I", headings=[]))
-    assert rc.calls == 1 and got4.domain == "" and not got4.terms and not got4.use_library
+    found = asyncio.run(extract_terms(Chat(), title="", abstract="", intro="", headings=[], thinking=thinking))
+    assert seen == [(thinking, max_tokens)]
+    assert not found.domain and not found.terms and not found.use_library

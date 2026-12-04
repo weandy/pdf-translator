@@ -282,7 +282,7 @@ def test_r5_1c_recover_left_grazed_word_tightens_bbox_and_strips_spurious_dot():
 
 
 def test_r5_2_prompt_contains_trailing_relation_attachment_rule():
-    assert PROMPT_VERSION == "v9"
+    assert PROMPT_VERSION == "v10"
     assert "以比较符或关系符结尾" in RULES
     assert "与右操作数直接衔接" in RULES
     assert "禁止写成“<m2/>在……处的临界值”" in RULES

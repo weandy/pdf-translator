@@ -44,10 +44,10 @@ from pdftr.translation.service import (
 
 
 def test_r6_regression_uses_current_versions():
-    assert VALIDATION_VERSION == 8
+    assert VALIDATION_VERSION == 9
     assert LINKS_VERSION == 11
     assert EXPORT_CACHE_VERSION == 25
-    assert PROMPT_VERSION == "v9"
+    assert PROMPT_VERSION == "v10"
 
 
 # ---- R6-1: 命名内部跳转（LINK_NAMED）与直接跳转（LINK_GOTO）纵坐标一致性（含导出与书签） ----

@@ -326,10 +326,11 @@ def test_normalize_terms_counts_component_words_only_outside_selected_phrases() 
     assert normalize_terms({"gap": "差距"}, body) == {"gap": "差距"}
 
 
-def test_prompt_v9_and_extract_prompt_include_general_fidelity_rules() -> None:
-    assert PROMPT_VERSION == "v9"
+def test_prompt_and_extract_prompt_include_general_fidelity_rules() -> None:
+    assert PROMPT_VERSION == "v10"
     assert "长句衔接" in RULES and "显式补出主语" in RULES
     assert "by a factor of k" in RULES and "magnitude" in RULES
+    assert "降至原来的 1/N" in RULES and "「降低 N 倍」" in RULES and "「1/N×」" in RULES
     assert "避重与避撞车" in RULES and "动宾结构自然化" in RULES
     assert "并列不定式" in RULES and "接受者是这些动作的主语" in RULES
     assert "over 与 on" in RULES and "区分两种关系" in RULES

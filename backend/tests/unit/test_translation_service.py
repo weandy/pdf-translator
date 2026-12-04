@@ -871,3 +871,71 @@ def test_citation_order_uses_only_confirmed_short_groups() -> None:
     assert citation_problems("See [29,30].", "见[29,30]，矩阵[29 30]。") == []
     assert citation_problems("See [2,2,3].", "见[3,2,2]。") == []
     assert citation_problems("See [1–16].", "见[16,1–15]。") == []
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "feedback"),
+    [
+        ("The model cuts memory by 1.7×.", "内存降至1.7倍。", "降至原来的 1/1.7"),
+        ("The method shrinks the file by a factor of 2.", "文件缩小2倍。", "降至原来的 1/2"),
+        ("The new model uses 2.3x less memory.", "内存用量减少到2.3倍。", "降至原来的 1/2.3"),
+        ("The cost is 2 times lower.", "成本降低２倍。", "降至原来的 1/2"),
+        ("We reduce memory by up to 2.3 <i>×</i>.", "内存最多降低至原来的1/2.3<i>×</i>。", "多出倍数符号"),
+        ("The memory requirement dropped.", "内存需求降至原来的 1 / 2.3x。", "多出倍数符号"),
+        ("We reduce memory by around 2<i>×</i>.", "内存占用降低约2<i>×</i>。", "降至原来的 1/2"),
+        (
+            "This reduces memory and trainable parameters by 2.3× and 5.5×.",
+            "内存和可训练参数分别降低2.3倍和5.5倍。",
+            "降至原来的 1/2.3",
+        ),
+    ],
+)
+def test_reduction_factor_guard_reports_actionable_feedback(source: str, target: str, feedback: str) -> None:
+    problems = _target_problems(source, target)
+    assert len(problems) == 1 and feedback in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("It reduces memory by 1.7× and speeds up training by 3×.", "训练加速 3 倍，内存降低至原来的 1/1.7。"),
+        ("Accuracy improves by a factor of 2.", "准确率提升 2 倍。"),
+        ("The search area expands by a factor of 2.", "搜索范围扩大 2 倍。"),
+        ("The gain can reach 3×.", "增益高达 3 倍。"),
+        ("It uses 2.3× less memory.", "内存占用约为原来的 1/2.3。"),
+        ("The method reduces memory use by 50%.", "内存占用降低 50%。"),
+        ("The value decreases to 2× the baseline.", "相对基准的倍数降低至 2 倍。"),
+        ("It reduces the error from 5 to 2 units and increases speed by 2×.", "误差降低2倍，速度提升2倍。"),
+        ("It reduces memory and increases training speed by 3×.", "内存降低3倍。"),
+        ("It speeds up training by 3.2 and reduces memory use by 1.7 GB.", "内存减少1.7倍。"),
+        ("The coefficient is 1/2.3×10.", "系数为1/2.3×10。"),
+        ("The slope is 1/2.3x.", "斜率是1/2.3x。"),
+    ],
+)
+def test_reduction_factor_guard_only_checks_confirmed_reductions(source: str, target: str) -> None:
+    assert _target_problems(source, target) == []
+
+
+def test_reduction_factor_guard_retries_only_the_segment_with_wrong_direction() -> None:
+    # 源文并列给出加速与降低倍数，两个数字都没有标乘号。
+    source = "The new method speeds up training by 3.2 and reduces the memory footprint by 1.7, compared with A."
+    other = "Inference is 3× faster."
+    fixed = "训练加速至3.2倍，内存降至原来的1/1.7。"
+
+    class FactorChat(FakeChat):
+        async def complete(self, system: str, user: str, opts: ChatOptions) -> ChatResult:
+            self.calls.append((user, opts))
+            if len(self.calls) == 1:
+                return ChatResult(text="1|训练加速至3.2倍，内存降至1.7倍。\n2|推理加速3倍。")
+            return ChatResult(text=f"1|{fixed}")
+
+    chat, cache = FactorChat(), DictCache()
+    segments = [_seg(0, source), _seg(1, other)]
+    done, report = asyncio.run(translate(segments, chat=chat, cache=cache, ctx=DocContext()))
+
+    assert len(chat.calls) == 2
+    assert "降至原来的 1/1.7" in chat.calls[1][0] and other not in chat.calls[1][0]
+    assert report.attempts == {segments[0].id: 2, segments[1].id: 1}
+    assert all(seg.status is SegmentStatus.DONE for seg in done)
+    assert [seg.target for seg in done] == [fixed, "推理加速3倍。"]
+    assert set(cache.data.values()) == {fixed, "推理加速3倍。"}

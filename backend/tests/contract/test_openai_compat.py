@@ -9,6 +9,7 @@ from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from pdftr.domain.llm import ChatError, ChatOptions, ChatResult
+from pdftr.glossary.extract import extract_terms
 from pdftr.translation.openai_compat import FallbackChat, OpenAICompatChat, guess_dialect
 
 USAGE_DEEPSEEK = {
@@ -97,6 +98,59 @@ def test_provider_fingerprint_and_generic_model_name():
     result = asyncio.run(chat.complete("s", "u", ChatOptions(thinking="low")))
     assert not ({"reasoning_effort", "thinking"} & seen[0].keys())
     assert seen[0]["temperature"] == 0.3 and not result.compatibility_fallback
+
+
+def test_deepseek_glossary_budget_leaves_room_for_visible_terms_in_one_call() -> None:
+    terms = {f"shear mode {n}": f"剪切模态{n}" for n in range(1, 44)}
+    content = "\n".join(["领域：力学", "AI公共词库：停用", *(f"{en}={zh}" for en, zh in terms.items())])
+    seen: list[dict] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        # 模拟先用 9000 token 推理，再用 1200 token 写出完整词条。
+        complete = body["max_tokens"] >= 10200
+        return httpx2.Response(
+            200,
+            json={
+                "id": "c1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop" if complete else "length",
+                        "message": {"role": "assistant", "content": content if complete else None},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3000,
+                    "completion_tokens": min(body["max_tokens"], 10200),
+                    "completion_tokens_details": {"reasoning_tokens": min(body["max_tokens"], 9000)},
+                },
+            },
+        )
+
+    async def scenario():
+        chat = OpenAICompatChat(
+            base_url="https://api.example/v1",
+            api_key="k",
+            model="deepseek-flash",
+            dialect="deepseek",
+            transport=httpx2.MockTransport(handler),
+        )
+        try:
+            return await extract_terms(chat, title="Shear modes", abstract="", intro="", headings=[])
+        finally:
+            await chat.aclose()
+
+    found = asyncio.run(scenario())
+    assert len(seen) == 1
+    assert seen[0]["thinking"] == {"type": "enabled"} and seen[0]["reasoning_effort"] == "xhigh"
+    assert seen[0]["max_tokens"] == 16000
+    assert found.domain == "力学" and found.terms == terms
+    assert found.usage.reasoning_tokens == 9000 and found.usage.completion_tokens == 10200
 
 
 @pytest.mark.parametrize(
