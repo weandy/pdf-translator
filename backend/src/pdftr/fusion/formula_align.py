@@ -685,6 +685,7 @@ _SPLIT_MATH_OPS = tuple(
 _TRAILING_CITATION_BRACKET = re.compile(
     r"\s*(?:\\left\s*)?\[\s*(\d(?:\s*\d)*(?:\s*[,;\-–—]\s*\d(?:\s*\d)*)*)\s*(?:\\right\s*)?\]$"
 )
+_DOT_NUMERIC_NOTE = re.compile(r"\\cdot\^(?:\{([0-9]{1,2})\}|([0-9]))")
 _NON_CITABLE_LATEX_TAIL = re.compile(r"(?:\\(?:in|notin|subset|subseteq|to|mapsto|sim)(?![A-Za-z])|[=,+*/(\[{^_-])$")
 _UNDERSCORE_LEFT_IDENT = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9]{1,24})_\s*$")
 _UNDERSCORE_RIGHT_IDENT = re.compile(
@@ -913,13 +914,41 @@ def _sanitize_native_formula_latex(latex: str, formula_chars: Sequence[Char]) ->
     return re.sub(r"[ \t]{2,}", " ", cur).strip() if changed else latex
 
 
-def _sanitize_native_formula_spans(line: LayoutLine, chars: Sequence[Char]) -> LayoutLine:
+def _native_note_span(span: LayoutSpan, before: LayoutSpan, row: Sequence[Char]) -> LayoutSpan | None:
+    """把正文标点和紧接的原生数字上标从误识别的点乘公式还原出来。"""
+    match = _DOT_NUMERIC_NOTE.fullmatch("".join(span.content.split()))
+    prefix = RICH_TAG.sub("", before.content).rstrip()
+    if not match or before.kind != "text" or not re.search(r"[A-Za-z]{2,}[.,;:]?$", prefix):
+        return None
+    number = match[1] or match[2]
+    size, baseline = main_metrics(row)
+    cy = statistics.median(c.bbox.center[1] for c in row)
+    nearby = [c for c in row if not c.c.isspace() and span.bbox.contains_point(*c.bbox.center, 0.25 * size)]
+    for i, mark in enumerate(nearby):
+        digits = nearby[i + 1 : i + 1 + len(number)]
+        if (
+            mark.c in ",.;:"
+            and "".join(c.c for c in digits) == number
+            and all(_is_strict_superscript(c, size, baseline, cy) for c in digits)
+            and all(b.bbox.x0 - a.bbox.x1 <= 0.25 * size for a, b in pairwise([mark, *digits]))
+        ):
+            repeated = prefix.endswith(mark.c)
+            text = ("" if repeated else mark.c) + f"<sup>{number}</sup>"
+            return LayoutSpan(kind="text", content=text, bbox=_box(digits if repeated else [mark, *digits]))
+    return None
+
+
+def _sanitize_native_formula_spans(line: LayoutLine, chars: Sequence[Char], row: Sequence[Char]) -> LayoutLine:
     if not any(s.kind == "inline_formula" and s.located for s in line.spans):
         return line
     spans = line.spans.copy()
     changed = False
     for i, span in enumerate(spans):
         if span.kind != "inline_formula" or not span.located or not span.content.strip():
+            continue
+        if i and (note := _native_note_span(span, spans[i - 1], row)) is not None:
+            spans[i] = note
+            changed = True
             continue
         f_chars = [c for c in chars_in(chars, span.bbox, tol=0.5) if c.c.strip()]
         cleaned = _sanitize_native_formula_latex(span.content, f_chars)
@@ -2301,7 +2330,7 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
             line = _trim_trailing_prose_punct(line, row)
             line = _recover_left_underscore_identifier(line, row)
             line = _trim_trailing_citation_brackets(line, row)
-            line = _sanitize_native_formula_spans(line, chars)
+            line = _sanitize_native_formula_spans(line, chars, row)
         if not any(span.kind == "inline_formula" for span in line.spans) or any(
             span.kind == "text" and "$" in span.content for span in line.spans
         ):

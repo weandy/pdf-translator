@@ -47,13 +47,16 @@ from pdftr.fusion.style import block_style
 from pdftr.fusion.text_fix import (
     chars_in,
     choose,
+    has_caption_label,
     is_broken,
     main_metrics,
     recover_dropped_chars,
+    restore_caption_label,
     restore_citation_superscripts,
     script_glyph,
     strip_fake_scripts,
     text_of,
+    text_span_chars,
 )
 
 ORPHAN_MIN_LETTERS = 6
@@ -199,6 +202,7 @@ def _fuse_relocated(
             report.chars_assigned += len(visible) - sum(1 for c in orphans if not c.c.isspace())
 
         blocks: list[Block] = []
+        chart_captions: set[str] = set()
         marks = margin_marks(orphans) if cp.kind is PageKind.NATIVE else []
         kept_on_background: set[int] = set()
         inserted = 0
@@ -227,6 +231,8 @@ def _fuse_relocated(
                     piece = piece.model_copy(update={"order": order})
                 block = _block(cp, piece, glyphs, report, list_item=list_item)
                 blocks.append(block)
+                if piece.source_type == "chart_caption":
+                    chart_captions.add(block.id)
                 if block.type is BlockType.CAPTION and any(not c.c.isspace() for c in glyphs):
                     native_captions.add(block.id)
             endpoints[cp.index, lb.order] = (blocks[first], blocks[-1])
@@ -234,7 +240,7 @@ def _fuse_relocated(
         if kept_on_background:
             orphans = [c for c in orphans if id(c) not in kept_on_background]
         _reorder_displaced_titles(blocks)
-        protected_captions = _protect_layout_scope(blocks)
+        protected_captions = _protect_layout_scope(blocks, chart_captions)
         start = max((b.order for b in blocks), default=-1) + 1
         if cp.kind is PageKind.NATIVE:
             protected, orphans = _orphan_formulas(cp, orphans, start)
@@ -524,10 +530,36 @@ def _even_scan_sizes(pages: list[Page]) -> None:
             span.size = size
 
 
-def _protect_layout_scope(blocks: list[Block]) -> list[Rect]:
+def _protect_layout_scope(blocks: list[Block], chart_captions: set[str]) -> list[Rect]:
     figures = [b.bbox for b in blocks if b.type is BlockType.FIGURE]
     code = [b.bbox for b in blocks if b.type is BlockType.CODE]
     protected_captions: list[Rect] = []
+    for legend, caption in pairwise(blocks):
+        if (
+            legend.id not in chart_captions
+            or caption.id not in chart_captions
+            or not any(not formula.located for formula in legend.formulas)
+        ):
+            continue
+        label = RICH_TAG.sub("", _plain(legend)).strip()
+        if (
+            has_caption_label(label)
+            or _SUBCAPTION.match(label)
+            or not has_caption_label(RICH_TAG.sub("", _plain(caption)).strip())
+        ):
+            continue
+        box = legend.bbox
+        if (
+            0 <= caption.bbox.y0 - box.y1 <= legend.style.font_size
+            and min(box.x1, caption.bbox.x1) > max(box.x0, caption.bbox.x0)
+            and any(
+                0 <= box.y0 - figure.y1 <= 2 * legend.style.font_size
+                and min(box.x1, figure.x1) > max(box.x0, figure.x0) for figure in figures
+            )
+        ):  # fmt: skip
+            # MinerU 独立识别出的图例含无法定位的图内符号，下方已有真正的编号图题。
+            legend.translatable = False
+            protected_captions.append(box)
     for block in blocks:
         box = block.bbox
         if block.type is BlockType.CAPTION and any(
@@ -683,13 +715,15 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
                     # 仅扩展单行 Span.bbox 供背景去字擦除溢出尾字，不再撑大整块排版框 Block.bbox。
                     search_box = s.bbox.model_copy(update={"x1": overflow_x1})
             span_chars = (
-                exclude_formula_chars(chars_in(chars, search_box), formula_boxes, body_size, line_baseline)
+                exclude_formula_chars(text_span_chars(chars, search_box), formula_boxes, body_size, line_baseline)
                 if cp.kind is PageKind.NATIVE
                 else []
             )
             pdf_text = text_of(span_chars)
             stripped = strip_fake_scripts(s.content, span_chars)
             recovered = recover_dropped_chars(stripped, pdf_text)
+            if lb.type is BlockType.CAPTION and li == 0 and s is line.spans[0]:
+                recovered = restore_caption_label(recovered, pdf_text)
             text, replaced = choose(recovered, pdf_text)
             if cp.kind is PageKind.NATIVE and span_chars:
                 restored_sup = restore_citation_superscripts(text, span_chars)

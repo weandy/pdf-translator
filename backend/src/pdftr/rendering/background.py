@@ -22,7 +22,7 @@ COVER_PAD = 1.0  # 扫描页盖住原文的矩形向外扩一点：解析器的�
 
 # PyMuPDF 运行时有这些常量，但类型声明里没有；取值见官方文档 Page.apply_redactions
 _IMAGE_NONE = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
-_LINE_ART_REMOVE_IF_TOUCHED = getattr(pymupdf, "PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED", 2)
+_LINE_ART_REMOVE_IF_COVERED = getattr(pymupdf, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED", 1)
 _TEXT_REMOVE = getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0)
 _LINE_ART_NONE = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
 
@@ -143,6 +143,11 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
             labels[b.page].append(_label_band(b.bbox))
         else:
             shrunk = b.bbox.shrink(SHRINK)
+            if b.type is BlockType.FOOTNOTE and b.page not in scanned and b.spans:
+                # 解析块框可能包进脚注分隔线。实际行框上方的空白不属于脚注正文。
+                text_top = min(span.bbox.y0 for span in b.spans)
+                if shrunk.y0 < text_top < shrunk.y1:
+                    shrunk = shrunk.model_copy(update={"y0": text_top})
             by_page[b.page].append(shrunk)
             for f in b.formulas:
                 if (
@@ -171,13 +176,14 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
             body_rects = [*by_page[page_no], *overflows[page_no]]
             if body_rects and page_no not in scanned:
                 body_rects = _safe_body_rects(page, body_rects)
-            for rects, graphics in ((labels[page_no], _LINE_ART_NONE), (body_rects, _LINE_ART_REMOVE_IF_TOUCHED)):
+            for rects, graphics in ((labels[page_no], _LINE_ART_NONE), (body_rects, _LINE_ART_REMOVE_IF_COVERED)):
                 if not rects:
                     continue
                 for r in rects:
                     clip = pymupdf.Rect(r.x0, r.y0, r.x1, r.y1) & page.rect
                     if not clip.is_empty:
-                        page.add_redact_annot(clip)
+                        # 电子版有自己的纸色和底纹，去字时直接露出背景。扫描页另行覆盖原图。
+                        page.add_redact_annot(clip, fill=(), cross_out=False)
                 page.apply_redactions(images=_IMAGE_NONE, graphics=graphics, text=_TEXT_REMOVE)
             for box, color in covers:
                 page.draw_rect(box, color=None, fill=color, overlay=True)

@@ -691,10 +691,14 @@ def _rects(runs: list[Placed], needle: str, nth: int) -> list[pymupdf.Rect]:
     return list(lines.values())
 
 
+_PDF_URI_ESCAPES = str.maketrans({"\\": r"\\", "(": r"\(", ")": r"\)", "\r": r"\r", "\n": r"\n"})
+
+
 def _insert(page: pymupdf.Page, link: PdfLink, rect: pymupdf.Rect, dx: float = 0.0) -> None:
     """dx：双语对照拼页时目标页上同一半的横向偏移，让跳转目标落在同一半。"""
     if link.uri:
-        page.insert_link({"kind": pymupdf.LINK_URI, "from": rect, "uri": link.uri})
+        # insert_link 把 URI 原样写进 PDF 字面字符串，需先保全反斜杠与括号。
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": rect, "uri": link.uri.translate(_PDF_URI_ESCAPES)})
     elif link.dest_page is not None:
         # extract_links 统一令 dest_y == dest_top（MuPDF 左上原点）；保留 dest_y 回退以兼容手造测试夹具
         dest_top = link.dest_top or link.dest_y

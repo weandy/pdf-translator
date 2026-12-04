@@ -267,6 +267,9 @@ def test_link_anchor_keeps_1pt_superscript_box_and_filters_adjacent_line_graze(t
             "with 3×3 filters and 224×224 crops",
         ),
         ("uses 3 3 conv kernels", "uses 3 × 3 conv kernels", "uses 3 × 3 conv kernels"),
+        ("up to 2.3", "up to 2.3 ×", "up to 2.3 ×"),
+        ("reaches 7 .", "reaches 7×.", "reaches 7×."),
+        ("up to 2.3 faster than cur", "up to 2.3× faster than cur-", "up to 2.3× faster than cur-"),
         ("at layer conv3 1 here", "at layer conv3_1 here", "at layer conv3_1 here"),
         ("calls SECCOMP macro", "calls SECCOMP_ macro", "calls SECCOMP_ macro"),
         ("scales 224, 256, 384 are tested", "scales {224, 256, 384} are tested", "scales {224, 256, 384} are tested"),
@@ -289,6 +292,65 @@ def test_link_anchor_keeps_1pt_superscript_box_and_filters_adjacent_line_graze(t
 )
 def test_recover_dropped_chars_symbols_tails_and_glued_spaces(parser_text: str, pdf_text: str, expected: str):
     assert recover_dropped_chars(parser_text, pdf_text) == expected
+
+
+def test_fuse_keeps_large_font_box_multiplier_on_the_native_baseline() -> None:
+    native = "Runs up to 2.3× faster."
+    chars = _chars(native, y=30)
+    symbol = chars[native.index("×")]
+    symbol.bbox = Rect.of([symbol.bbox.x0, 35, symbol.bbox.x1, 50])
+    text = _layout_line("Runs up to 2.3 faster.", 10, 30, h=10)
+    block = _layout_block(0, BlockType.TEXT, 10, 29, w=220, h=22).model_copy(update={"lines": [text]})
+    layout = LayoutResult(parser="synthetic", pages=[LayoutPage(index=0, width=300, height=150, blocks=[block])])
+    pages = [CharPage(index=0, width=300, height=150, chars=chars)]
+
+    doc, _ = fuse("synthetic", layout, pages, used_cloud=False)
+
+    assert [entry.source for entry in segment(doc)] == [native]
+
+
+@pytest.mark.parametrize("label", ["Fig. 6", "Table 2.1:"])
+def test_fuse_restores_caption_label_when_native_line_matches_rest_of_caption(label: str) -> None:
+    caption = "Trends over time."
+    native = f"{label} {caption}"
+    block = _layout_block(0, BlockType.CAPTION, 10, 30, text=caption)
+    layout = LayoutResult(parser="synthetic", pages=[LayoutPage(index=0, width=300, height=150, blocks=[block])])
+    pages = [CharPage(index=0, width=300, height=150, chars=_chars(native, y=30))]
+
+    doc, _ = fuse("synthetic", layout, pages, used_cloud=False)
+
+    assert [entry.source for entry in segment(doc)] == [native]
+
+
+def test_fuse_preserves_detached_chart_legend_before_numbered_caption() -> None:
+    figure = _layout_block(0, BlockType.FIGURE, 10, 20, h=90)
+    legend_box = Rect.of([15, 115, 200, 126])
+    legend = LayoutBlock(
+        order=1,
+        type=BlockType.CAPTION,
+        source_type="chart_caption",
+        bbox=legend_box,
+        lines=[
+            LayoutLine(
+                bbox=legend_box,
+                spans=[
+                    LayoutSpan(kind="text", content="Series A and B", bbox=legend_box),
+                    LayoutSpan(kind="inline_formula", content=r"\bar F/N", bbox=legend_box, located=False),
+                ],
+            )
+        ],
+    )
+    caption = _layout_block(2, BlockType.CAPTION, 10, 132, "Figure 1: Measured response.").model_copy(
+        update={"source_type": "chart_caption"}
+    )
+    layout = LayoutResult(
+        parser="synthetic", pages=[LayoutPage(index=0, width=300, height=200, blocks=[figure, legend, caption])]
+    )
+    chars = _chars("Series A and B", y=115) + _chars("Figure 1: Measured response.", y=132, line=1)
+
+    doc, _ = fuse("synthetic", layout, [CharPage(index=0, width=300, height=200, chars=chars)], used_cloud=False)
+
+    assert [entry.source for entry in segment(doc)] == ["Figure 1: Measured response."]
 
 
 def test_restore_citation_superscripts_recovers_only_true_superscript_citations():
@@ -463,7 +525,7 @@ def test_split_layout_separates_non_first_keywords_line(kw_line: str):
 
 
 def test_heading_align_centers_symmetric_single_column_title_and_keeps_left_column_titles_left(tmp_path: Path):
-    assert EXPORT_CACHE_VERSION == 22
+    assert EXPORT_CACHE_VERSION == 23
 
     def title_block(bid: str, bbox: list[float], text: str) -> Block:
         r = Rect.of(bbox)

@@ -13,6 +13,7 @@ from pdftr.domain.text import RICH_TAG, is_bad_char
 MIN_SIMILARITY = 0.85
 _SCRIPT = re.compile(r"<(sub|sup)>([^<>]+)</\1>")
 _LETTER = re.compile(r"[A-Za-z]")
+_CAPTION_LABEL = re.compile(r"^(?:fig(?:ure)?|table|algorithm|scheme)\.?\s+\d+(?:[.-]\d+)*[a-z]?[:.]?\s+", re.I)
 
 
 def script_glyph(ch: Char, size: float, baseline: float | None) -> bool:
@@ -41,6 +42,29 @@ def chars_in(chars: Sequence[Char], box: Rect, exclude: Sequence[Rect] = (), tol
         for ch in chars
         if box.contains_point(*ch.bbox.center, tol) and not any(e.contains_point(*ch.bbox.center, 0.5) for e in exclude)
     ]
+
+
+def text_span_chars(chars: Sequence[Char], box: Rect) -> list[Char]:
+    """字体框较高的同基线字形可能中心在框外，例如 Symbol 字体的倍数符号。"""
+    selected = chars_in(chars, box)
+    baselines: dict[int, set[float]] = {}
+    for ch in selected:
+        if ch.upright and not ch.c.isspace() and ch.origin_y is not None:
+            baselines.setdefault(ch.line, set()).add(ch.origin_y)
+    if baselines:
+        selected.extend(
+            ch
+            for ch in chars
+            if ch.upright
+            and not ch.c.isspace()
+            and ch.origin_y is not None
+            and box.x0 - 1.0 <= ch.bbox.center[0] <= box.x1 + 1.0
+            and not box.y0 - 1.0 <= ch.bbox.center[1] <= box.y1 + 1.0
+            and ch.bbox.y0 < box.y1
+            and ch.bbox.y1 > box.y0
+            and any(abs(ch.origin_y - y) <= 0.2 for y in baselines.get(ch.line, ()))
+        )
+    return selected
 
 
 def text_of(chars: Sequence[Char]) -> str:
@@ -75,6 +99,18 @@ def _repair_chars(text: str) -> str:
 
 def _visible(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", text).split())
+
+
+def restore_caption_label(parser_text: str, pdf_text: str) -> str:
+    """图表图注首行其余文字一致时，补回被解析器漏掉的编号。"""
+    label = _CAPTION_LABEL.match(pdf_text)
+    if label and _visible(pdf_text[label.end() :]) == _visible(RICH_TAG.sub("", parser_text)):
+        return label[0] + parser_text.lstrip()
+    return parser_text
+
+
+def has_caption_label(text: str) -> bool:
+    return _CAPTION_LABEL.match(text) is not None
 
 
 _SPECIAL_SCRIPT = re.compile(r"[*∗†‡§¶®™]+")
@@ -320,7 +356,7 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
     if _has_bad_kerning_split(plain, pdf_text):
         return parser_text
 
-    # 按 PDF 词边界检查：每个词都必须已有匹配字符（允许独立乘号 '×' 夹在数字表达式间），并逐类校验新增字符上下文。
+    # 按 PDF 词边界检查：每个词都必须已有匹配字符，独立倍数符号须紧跟数字。
     pdf_words = pdf_text.split()
     plain_positions = [i for i, ch in enumerate(plain) if not ch.isspace()]
     pos = 0
@@ -333,9 +369,9 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
         if not any(word_matched):
             if (
                 word == "×"
-                and 0 < wi < len(pdf_words) - 1
+                and wi > 0
                 and pdf_words[wi - 1][-1].isdigit()
-                and pdf_words[wi + 1][0].isalnum()
+                and (wi + 1 == len(pdf_words) or pdf_words[wi + 1][0].isalnum())
             ):
                 continue
             return parser_text
@@ -349,6 +385,14 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
             if ch in ",.-–—":
                 if ch in ",." and not any(c.isalnum() for c in word[idx + 1 :]):
                     continue
+                if (
+                    ch == "-"
+                    and wi == len(pdf_words) - 1
+                    and idx == len(word) - 1
+                    and idx > 0
+                    and word[idx - 1].isalpha()
+                ):
+                    continue  # 原文行尾断词连字符交给段落拼接处理。
                 # 截到当前词的最后一个对齐字符，保留左侧语境以排除矩阵、区间和索引。
                 word_end = plain_positions[matched_chars - 1] + 1
                 if plain[word_end:].lstrip().startswith(("[", "]", "=", "(")) or not _is_bracket_citation_sep(
@@ -360,7 +404,7 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
                     (word[idx - 1].isdigit() and word[idx + 1].isalnum())
                     or (word[idx - 1].isalpha() and word[idx + 1].isdigit())
                 )
-                trailing = idx == len(word) - 1 and idx > 0 and word[idx - 1].isdigit()
+                trailing = idx > 0 and word[idx - 1].isdigit() and not word[idx + 1 :].strip(".,;:!?)]}")
                 if not (between or trailing):
                     return parser_text
             elif ch == "−":

@@ -8,6 +8,7 @@ import pytest
 
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page
+from pdftr.rendering.export import export_pdf_to_path
 from pdftr.rendering.links import PdfLink, _link_anchor, _text_lines, compact, extract_links, locate
 
 
@@ -18,6 +19,19 @@ def _link(anchor: str, kind: str = "cite", block: str = "b1", y: float = 0, x: f
 
 def _found(links: list[PdfLink]) -> list[tuple[str, int]]:
     return [(x.text, x.nth) for x in links]
+
+
+@pytest.mark.parametrize("uri", [r"https://example.test/data\part(a)", "https://example.test/材料(1)"])
+def test_dual_export_preserves_uri_pdf_string_characters(tmp_path: Path, uri: str) -> None:
+    src, out = tmp_path / "source.pdf", tmp_path / "dual.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=150, height=100)
+        pdf.save(src)
+    doc = Document(job_id="synthetic", pages=[Page(index=0, width=150, height=100)])
+    link = PdfLink(page=0, rect=Rect.of((20, 20, 60, 40)), uri=uri)
+    export_pdf_to_path(src, src, doc, [], mode="dual", links=[link], out=out)
+    with pymupdf.open(out) as pdf:
+        assert [link["uri"] for link in pdf[0].get_links()] == [uri, uri]
 
 
 def test_citation_numbers_only_inside_brackets():

@@ -76,6 +76,24 @@ def test_formula_boundaries_and_mathematical_negative_examples(latex, expected):
     assert _content_parts(f"$ {latex} $") == expected
 
 
+@pytest.mark.parametrize(("mark", "kind"), [(",", "text"), ("·", "inline_formula")])
+def test_native_punctuation_with_superscript_is_distinct_from_math_dot(mark: str, kind: str) -> None:
+    chars = _chars([f"Defined{mark}2 here."])
+    chars[8] = chars[8].model_copy(update={"size": 7.0, "bbox": Rect.of([50, -2, 55, 5])})
+    row = Rect.of([10, -2, 85, 10])
+    spans = [
+        LayoutSpan(kind="text", content="Defined", bbox=Rect.of([10, 0, 45, 10])),
+        LayoutSpan(kind="inline_formula", content=r"\cdot ^ { 2 }", bbox=Rect.of([44, -2, 54, 10])),
+        LayoutSpan(kind="text", content=" here.", bbox=Rect.of([55, 0, 85, 10])),
+    ]
+    block = LayoutBlock(type=BlockType.TEXT, order=0, bbox=row, lines=[LayoutLine(bbox=row, spans=spans)])
+
+    corrected = clean_formula_lines(block, chars).lines[0].spans[1]
+
+    assert corrected.kind == kind
+    assert corrected.content == (",<sup>2</sup>" if mark == "," else r"\cdot ^ { 2 }")
+
+
 def test_clean_formula_line_keeps_scripts_and_an_untouched_formula_box():
     chars = _chars(["Use x; 2 with z and H2O."])
     exact = Rect.of([78, 1, 83, 9])

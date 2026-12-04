@@ -40,6 +40,44 @@ def test_background_preserves_tall_glyphs_touching_body_from_above(tmp_path: Pat
         assert pdf[0].search_for("A||B")[0] == keep
 
 
+def test_background_retains_publisher_shading_and_rules_but_erases_formula_strokes(tmp_path: Path) -> None:
+    original, out = tmp_path / "shaded.pdf", tmp_path / "background.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=180, height=120)
+        page.draw_rect(pymupdf.Rect(12, 20, 158, 95), color=None, fill=(0.8, 0.8, 0.8))
+        page.draw_line((15, 36), (160, 36), width=1.2)
+        page.draw_line((60, 65), (85, 65), width=0.8)
+        page.insert_text((30, 58), "Text to replace", fontsize=11)
+        pdf.save(original)
+    make_background(original, [_block(0, 0, [26, 33, 130, 80], "Text to replace")], out)
+    with pymupdf.open(original) as src, pymupdf.open(out) as pdf:
+        assert not pdf[0].search_for("Text to replace")
+        settings = {"matrix": pymupdf.Matrix(2, 2), "colorspace": pymupdf.csGRAY}
+        before = src[0].get_pixmap(**settings)
+        after = pdf[0].get_pixmap(**settings)
+        assert after.pixel(220, 104) == before.pixel(220, 104)  # 正文框内保留灰底
+        assert after.pixel(100, 72) == before.pixel(100, 72)  # 横跨正文框的刊物分隔线
+        assert after.pixel(140, 130) == before.pixel(220, 104)  # 框内分数线清除为原底色
+
+
+def test_background_keeps_a_short_rule_inside_the_detected_footnote_box(tmp_path: Path) -> None:
+    original, out = tmp_path / "source.pdf", tmp_path / "background.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=180, height=120)
+        page.draw_line((24, 35), (65, 35), width=1)
+        page.insert_text((28, 55), "Footnote to replace", fontsize=11)
+        pdf.save(original)
+    block = _block(0, 0, [20, 30, 160, 80], "Footnote to replace").model_copy(update={"type": BlockType.FOOTNOTE})
+    block.spans[0].bbox = Rect.of([25, 41, 150, 60])
+
+    make_background(original, [block], out)
+
+    with pymupdf.open(original) as src, pymupdf.open(out) as pdf:
+        assert not pdf[0].search_for("Footnote to replace")
+        rule = pymupdf.Rect(24, 34, 66, 37)
+        assert pdf[0].get_pixmap(clip=rule).samples == src[0].get_pixmap(clip=rule).samples
+
+
 @pytest.fixture
 def columns(tmp_path: Path) -> tuple[Path, Document]:
     original = tmp_path / "two-columns.pdf"
