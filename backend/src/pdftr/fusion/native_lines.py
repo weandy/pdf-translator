@@ -297,6 +297,52 @@ def _restore_inline_footnote_word(line: LayoutLine, row: Sequence[Char]) -> Layo
     return line.model_copy(update={"spans": [body.model_copy(update={"content": corrected})]})
 
 
+_TABLE_CAPTION = re.compile(r"^table\s+[A-Z]?\d+(?:[.-]\d+)*\b", re.I)
+
+
+def restore_table_captions(blocks: list[LayoutBlock]) -> list[LayoutBlock]:
+    """将同一张表上方、被解析为独立块的连续表题行归入带编号的首行。"""
+    result: list[LayoutBlock] = []
+
+    def label(block: LayoutBlock) -> str:
+        return RICH_TAG.sub("", " ".join(s.content for line in block.lines for s in line.spans)).strip()
+
+    for block in blocks:
+        if block.type is BlockType.TABLE and result:
+            stop = len(result)
+            start = stop
+            below = block.bbox
+            for caption in reversed(result):
+                box = caption.bbox
+                height = max(1.0, caption.lines[-1].bbox.height) if caption.lines else 0.0
+                overlap = min(below.x1, box.x1) - max(below.x0, box.x0)
+                if (
+                    caption.type is not BlockType.CAPTION or caption.source_type != "table_caption"
+                    or caption.discarded or not height or not -1 <= below.y0 - box.y1 <= 0.65 * height
+                    or not block.bbox.x0 - height <= box.x0 or box.x1 > block.bbox.x1 + height
+                    or overlap < 0.8 * min(box.width, below.width)
+                ):  # fmt: skip
+                    break
+                start -= 1
+                below = box
+                if _TABLE_CAPTION.match(label(caption)):
+                    if start + 1 < stop:
+                        parts = result[start:stop]
+                        bounds = _box_union([part.bbox for part in parts])
+                        lines = [line for part in parts for line in part.lines]
+                        result[start:stop] = [caption.model_copy(update={"bbox": bounds, "lines": lines})]
+                    break
+        result.append(block)
+    return result
+
+
+def _box_union(boxes: Sequence[Rect]) -> Rect:
+    return Rect(
+        x0=min(box.x0 for box in boxes), y0=min(box.y0 for box in boxes),
+        x1=max(box.x1 for box in boxes), y1=max(box.y1 for box in boxes),
+    )  # fmt: skip
+
+
 def restore_native_lines(
     block: LayoutBlock, chars: Sequence[Char], fragments: Sequence[Sequence[Char]] = ()
 ) -> LayoutBlock:

@@ -29,7 +29,15 @@ from pdftr.domain.ir import (
     can_continue,
 )
 from pdftr.domain.layout import LayoutBlock, LayoutResult
-from pdftr.domain.text import ILLEGAL_CONTROL, INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, is_pua
+from pdftr.domain.text import (
+    ILLEGAL_CONTROL,
+    INLINE_ABSTRACT,
+    PUBLICATION_DATE,
+    RICH_TAG,
+    SECTION_NUMBER,
+    UNIT_SYMBOL,
+    is_pua,
+)
 from pdftr.fusion.align import align
 from pdftr.fusion.emphasis import bold_ranges, italic_ranges
 from pdftr.fusion.formula_align import (
@@ -43,7 +51,13 @@ from pdftr.fusion.formula_align import (
     restore_detached_integral_limits,
     visual_lines,
 )
-from pdftr.fusion.native_lines import footnote_fragments, json_block_orders, prose_in_code_block, restore_native_lines
+from pdftr.fusion.native_lines import (
+    footnote_fragments,
+    json_block_orders,
+    prose_in_code_block,
+    restore_native_lines,
+    restore_table_captions,
+)
 from pdftr.fusion.relocate import RelocationReport, dedupe_page_blocks, relocate
 from pdftr.fusion.scan_prose import recover_scan_prose
 from pdftr.fusion.structure import margin_marks, split_layout
@@ -101,6 +115,9 @@ _EQUATION_NUMBER = re.compile(r"\(\d+\)$")
 _MATH_OPERATOR = re.compile(r"[=≈≃≠≤≥∞∑∫∏√±×÷∂∈∉⋅−+^<>∧∨∩∪]")
 
 
+_PARENTHESIZED_UNIT = re.compile(rf"\((?:{UNIT_SYMBOL})(?:/(?:{UNIT_SYMBOL}))?(?:\^\{{?-?\d+\}}?)?\)")
+
+
 class InvalidLayoutPages(ValueError):
     """解析页号与原 PDF 不一致。"""
 
@@ -139,6 +156,14 @@ def fuse(
 ) -> tuple[Document, FusionReport]:
     pdf_indexes = _validate_layout(layout, char_pages)
     expected_layout = pdf_indexes if expected_layout_pages is None else (set(expected_layout_pages) & pdf_indexes)
+    native = {p.index for p in char_pages if p.kind is PageKind.NATIVE}
+    if native:
+        layout = layout.model_copy(update={
+            "pages": [
+                p.model_copy(update={"blocks": restore_table_captions(p.blocks)}) if p.index in native else p
+                for p in layout.pages
+            ],
+        })  # fmt: skip
     relocated, rel = relocate(layout, char_pages=char_pages)
     return _fuse_relocated(
         job_id,
@@ -758,7 +783,7 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
         body_size, line_baseline = main_metrics(line_native) if line_native else (style.font_size, None)
         text_candidates = [s.bbox for s in line.spans if s.kind == "text"]
         rightmost_span = max(line.spans, key=lambda sp: sp.bbox.x1, default=None)
-        for s in line.spans:
+        for n, s in enumerate(line.spans):
             if s.kind == "inline_formula":
                 key = f"m{len(formulas) + 1}"
                 formulas.append(InlineFormula(key=key, latex=s.content, bbox=s.bbox, located=s.located and not scanned))
@@ -798,7 +823,12 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
             ):  # fmt: skip
                 stripped = s.content
             corrected = restore_url_punctuation(stripped, pdf_text)
-            recovered = recover_dropped_chars(corrected, pdf_text)
+            following = line.spans[n + 1] if n + 1 < len(line.spans) else None
+            before_unit = bool(
+                following and following.kind == "inline_formula" and following.located
+                and _PARENTHESIZED_UNIT.fullmatch("".join(following.content.split()))
+            )  # fmt: skip
+            recovered = recover_dropped_chars(corrected, pdf_text, before_unit=before_unit)
             if lb.type is BlockType.CAPTION and li == 0 and s is line.spans[0]:
                 recovered = restore_caption_label(recovered, pdf_text)
             text, replaced = choose(recovered, pdf_text)

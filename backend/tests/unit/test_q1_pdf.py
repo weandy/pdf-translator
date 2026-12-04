@@ -274,8 +274,11 @@ def test_unlocated_formula_does_not_shift_citation_link(tmp_path: Path):
     make_background(original, [block], background)
     with pymupdf.open(stream=export_pdf(original, background, doc, [seg], "mono"), filetype="pdf") as pdf:
         page = pdf[0]
-        (formula,) = page.search_for("$x_1$")
+        (base,) = page.search_for("x")
         (citation,) = page.search_for("[1]")
+        (sub,) = [rect for rect in page.search_for("1") if rect.x1 < citation.x0]
+        assert sub.y0 > base.y0 and sub.height < base.height
+        formula = base | sub
         (link,) = page.get_links()
         assert not link["from"].intersects(formula)
         assert citation.x0 < link["from"].x0 < link["from"].x1 < citation.x1

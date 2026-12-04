@@ -1945,16 +1945,19 @@ def _trim_trailing_prose_punct(line: LayoutLine, row: Sequence[Char]) -> LayoutL
             or (span.content.rstrip().endswith("const.}") and re.search(r"(?<![A-Za-z])const$", body))
         ):
             continue
-        prev_x1 = max(c.bbox.x1 for c in owned[:-1])
-        crop_limit = tail.bbox.x0 - 0.35
-        x1 = min(prev_x1 + 0.2, crop_limit) if crop_limit >= prev_x1 else min(tail.bbox.x0, prev_x1)
-        if x1 <= span.bbox.x0:
-            continue
         latex = span.content.rstrip()
         if latex.endswith(tail.c):
             if latex.endswith("\\" + tail.c):
                 continue
             latex = latex[:-1].rstrip()
+        prev_x1 = max(c.bbox.x1 for c in owned[:-1])
+        crop_limit = tail.bbox.x0 - 0.35
+        if not _native_chars_cover_formula(latex, owned[:-1]):
+            # 有墨迹的字形可能缺少 Unicode 映射。主体不全时，只在已确认的标点边界裁切。
+            prev_x1 = max(prev_x1, crop_limit)
+        x1 = min(prev_x1 + 0.2, crop_limit) if crop_limit >= prev_x1 else min(tail.bbox.x0, prev_x1)
+        if x1 <= span.bbox.x0:
+            continue
         spans[i] = span.model_copy(update={"bbox": span.bbox.model_copy(update={"x1": x1}), "content": latex})
         if i + 1 < len(spans) and spans[i + 1].kind == "text":
             after = spans[i + 1]
@@ -2642,6 +2645,37 @@ def _recover_caption_equalities(
     return spans
 
 
+def _definition_symbol(span: LayoutSpan, glyphs: list[Char]) -> list[LayoutSpan] | None:
+    """逐行符号释义中，按原生字形恢复等号左侧被误拆或丢失的基字和上下标。"""
+    plain = RICH_TAG.sub("", span.content)
+    lhs, mark, gloss = plain.partition("=")
+    if not mark or not re.match(r"\s*[A-Za-z]{2,}", gloss):
+        return None
+    eq = next((i for i, c in enumerate(glyphs[:6]) if c.c == "="), 0)
+    if eq < 2:
+        return None
+    base, *scripts = glyphs[:eq]
+    if not base.c.isalpha() or not (base.italic or _is_math_glyph(base)):
+        return None
+    if any(
+        not ch.c.isalnum() or ch.size > 0.85 * base.size or ch.bbox.x0 - prev.bbox.x1 > 0.35 * base.size
+        for prev, ch in pairwise([base, *scripts])
+    ):
+        return None
+    parsed = "".join(lhs.split())
+    native = _native_letters(glyphs[:eq])
+    if parsed != _native_letters(scripts) and (
+        len(parsed) != len(native) or any(a != b and not is_pua(a) for a, b in zip(parsed, native, strict=True))
+    ):
+        return None
+    if not text_of(glyphs[eq + 1 :]).startswith(gloss.strip().split()[0]):
+        return None
+    return [
+        LayoutSpan(kind="inline_formula", content=_native_math_run_to_latex(glyphs[:eq]), bbox=_box(glyphs[:eq])),
+        span.model_copy(update={"content": _rich_slice(span.content, len(lhs), len(plain)), "bbox": _box(glyphs[eq:])}),
+    ]
+
+
 def _recover_omitted_math_in_span(
     span: LayoutSpan, row: Sequence[Char], size: float, baseline: float | None, *, caption: bool
 ) -> list[LayoutSpan]:
@@ -2674,6 +2708,8 @@ def _recover_omitted_math_in_span(
         return equalities
     if len(vis) < 5:
         return [span]
+    if not caption and (parts := _definition_symbol(span, vis)):
+        return parts
     if parts := _recover_partially_omitted_math(span, vis, space_before, size, baseline):
         return parts
 
@@ -2781,7 +2817,7 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
     """从原生正文、脚注和图注中补回有字形证据的行内数学公式。"""
     if block.type not in (BlockType.TEXT, BlockType.FOOTNOTE, BlockType.CAPTION) or not block.lines:
         return block
-    if not any(_has_recovery_math_glyph(c) for c in chars):
+    if not any(_has_recovery_math_glyph(c) or c.c == "=" for c in chars):
         return block
     rows = visual_lines(chars)
     centers = [statistics.median(c.bbox.center[1] for c in row) for row in rows]
@@ -2792,7 +2828,7 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
             continue
         idx = _line_row(line, chars, centers)
         row = rows[idx]
-        if not any(_has_recovery_math_glyph(c) for c in row):
+        if not any(_has_recovery_math_glyph(c) or c.c == "=" for c in row):
             continue
         size, baseline = main_metrics(row)
         existing = [s.bbox for s in line.spans if s.kind == "inline_formula" and s.located]

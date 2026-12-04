@@ -783,6 +783,20 @@ def test_formula_returns_trailing_prose_mark_once(punct: str, already_in_text: b
     assert formula.bbox.x1 + 0.3 <= comma.bbox.x0
 
 
+def test_trim_trailing_punctuation_retains_unmapped_formula_ink() -> None:
+    chars = _chars(["240 ; after text"])
+    numeric_part, hidden, mark = chars[2:5]
+    block = _row_block([
+        LayoutSpan(kind="inline_formula", content="P_{n}=240V;", bbox=Rect.of([10, 0, mark.bbox.x1, 10])),
+        LayoutSpan(kind="text", content="after text", bbox=Rect.of([mark.bbox.x1, 0, 90, 10])),
+    ])  # fmt: skip
+    formula, text = clean_formula_lines(block, chars).lines[0].spans
+    assert formula.content == "P_{n}=240V"
+    assert formula.bbox.x1 - numeric_part.bbox.x1 > 4
+    assert hidden.bbox.center[0] < formula.bbox.x1 < mark.bbox.x0
+    assert text.content == ";after text"
+
+
 @pytest.mark.parametrize(
     ("native", "latex", "font"),
     [("f(x,y)", "f(x,y)", "Times"), ("f(x,", "f", "Times"), ("x,", "x", "CMSY10"), ("a.", "a", "Times")],

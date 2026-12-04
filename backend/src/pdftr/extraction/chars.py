@@ -24,6 +24,11 @@ _MATH_CHAR_MAP = {"tex-matha10": {"ﬀ": "≉"}}
 # MathTime 的斜体大写 Γ 使用专有字形名。
 _GLYPH_ALIASES = {"mtmi": {"Gamma1": "Gamma"}}
 _ENCODING_TOKENS = re.compile(r"/[^/\s\[\]]+|[0-9]+")
+# Adobe Symbol 的私用区编码保留了原始单字节代码。
+_SYMBOL_GREEK = {
+    **dict(zip(map(chr, range(0xF041, 0xF05B)), "ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ", strict=True)),
+    **dict(zip(map(chr, range(0xF061, 0xF07B)), "αβχδεφγηιϕκλμνοπθρστυϖωξψζ", strict=True)),
+}
 
 
 def _font_is_bold(font: str) -> bool:
@@ -40,9 +45,10 @@ def _font_is_italic(font: str) -> bool:
 
 def extract(pdf: Path) -> list[CharPage]:
     pages: list[CharPage] = []
+    digits_by_font: dict[int, dict[int, str]] = {}
     with pymupdf.open(pdf) as doc:
         for page in doc:
-            pages.append(_page(page))
+            pages.append(_page(page, digits_by_font))
     return pages
 
 
@@ -154,12 +160,59 @@ def _ocr_span(chars: list[Char], text: list[str]) -> LayoutSpan:
     return LayoutSpan(kind="text", content="".join(text), bbox=_bounds([ch.bbox for ch in chars]), located=False)
 
 
-def _page(page: pymupdf.Page) -> CharPage:
+def _encoded_digits(
+    page: pymupdf.Page, fonts: set[str], cache: dict[int, dict[int, str]]
+) -> dict[tuple[str, tuple[float, float]], str]:
+    """ToUnicode 将有墨迹的 CID 数字映射为空格时，用内嵌字体 cmap 和原位 GID 还原。"""
+    doc = page.parent
+    if not fonts or doc is None:
+        return {}
+    xrefs: dict[str, set[int]] = {}
+    for xref, _, subtype, base, *_ in page.get_fonts():
+        name = base.split("+", 1)[-1]
+        if name in fonts and subtype == "Type0":
+            xrefs.setdefault(name, set()).add(xref)
+    maps = {}
+    for name, refs in xrefs.items():
+        if len(refs) != 1:
+            continue
+        (xref,) = refs
+        if xref not in cache:
+            cache[xref] = {}
+            if data := doc.extract_font(xref)[3]:
+                try:
+                    font = pymupdf.Font(fontbuffer=data)
+                except (ValueError, RuntimeError):
+                    continue
+                pairs = [(font.has_glyph(ord(digit)), digit) for digit in "0123456789"]
+                cache[xref] = {gid: digit for gid, digit in pairs if gid and sum(g == gid for g, _ in pairs) == 1}
+        if cache[xref]:
+            maps[name] = cache[xref]
+    if not maps:
+        return {}
+    return {
+        (span["font"], origin): digit
+        for span in page.get_texttrace()
+        if span["font"] in maps and span["type"] in (0, 1)
+        for code, gid, origin, _ in span["chars"]
+        if code == 32 and (digit := maps[span["font"]].get(gid))
+    }
+
+
+def _page(page: pymupdf.Page, digits_by_font: dict[int, dict[int, str]] | None = None) -> CharPage:
     chars: list[Char] = []
     control_maps: dict[str, dict[str, str]] = {}
     line_no = 0
     # PyMuPDF 的类型声明把 get_text 的返回值标成 str，"rawdict" 模式实际返回 dict
     raw = cast(dict[str, Any], page.get_text("rawdict"))
+    ambiguous_fonts = {
+        span["font"]
+        for block in raw["blocks"]
+        for line in block.get("lines", [])
+        for span in line["spans"]
+        if sum(ch["c"] == " " and not ch.get("synthetic") for ch in span["chars"]) >= 2
+    }
+    digits = _encoded_digits(page, ambiguous_fonts, {} if digits_by_font is None else digits_by_font)
     for block in raw["blocks"]:
         for line in block.get("lines", []):
             dx, dy = line.get("dir", (1.0, 0.0))
@@ -172,6 +225,10 @@ def _page(page: pymupdf.Page) -> CharPage:
                 char_map = _MATH_CHAR_MAP.get(normalized_font, {})
                 for ch in span["chars"]:
                     value: str = ch["c"]
+                    if value == " " and not ch.get("synthetic"):
+                        value = digits.get((font, ch["origin"]), value)
+                    elif normalized_font == "symbol":
+                        value = _SYMBOL_GREEK.get(value, value)
                     if ILLEGAL_CONTROL.fullmatch(value):
                         if normalized_font not in control_maps:
                             control_maps[normalized_font] = _control_glyphs(page, normalized_font)

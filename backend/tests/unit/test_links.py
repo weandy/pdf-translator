@@ -9,7 +9,7 @@ import pytest
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page, Segment, SegmentStatus
 from pdftr.rendering.export import _rects, export_pdf_to_path, place_links
-from pdftr.rendering.links import PdfLink, _link_anchor, _text_lines, compact, extract_links, locate
+from pdftr.rendering.links import PdfLink, _link_anchor, _text_lines, _TextLine, compact, extract_links, locate
 from pdftr.rendering.typesetter import Placed
 
 
@@ -416,6 +416,44 @@ def test_link_owner_uses_overlap_when_link_center_is_outside_block(tmp_path: Pat
         pdf, Document(job_id="synthetic", pages=[Page(index=0, width=300, height=100, blocks=[block])]), ["b0"]
     )
     assert len(links) == 1 and links[0].block_id == "b0"
+
+
+@pytest.mark.parametrize("suffix", ["22", "Fig. 10", "图 10"])
+def test_numeric_reference_accepts_a_figure_qualifier_without_linking_its_number(suffix: str) -> None:
+    links = [_link("[21,"), _link("[21]", x=10), _link("[10]", x=20)]
+    pieces = {"b1": f"选项[参数21]，参见[21, {suffix}]，并对照[21]与图10。详见[10]。"}
+    assert _found(locate(links, pieces)) == [("21", 1), ("21", 2), ("10", 2 if "10" in suffix else 1)]
+
+
+def test_unnamed_goto_keeps_all_repeated_bracket_references(tmp_path: Path) -> None:
+    src = tmp_path / "direct-references.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=300, height=200)
+        pdf.new_page(width=300, height=200)
+        page = pdf[0]
+        page.insert_text((20, 40), "See [15, 21, 41] for details.")
+        page.insert_text((20, 60), "The baseline in [21] was unstable.")
+        for r in page.search_for("21"):
+            page.insert_link({"kind": pymupdf.LINK_GOTO, "page": 1, "from": r})
+        pdf.save(src)
+    block = Block(id="b1", page=0, type=BlockType.TEXT, bbox=Rect.of((18, 25, 260, 70)),
+                  order=0, style=BlockStyle(font_size=11), translatable=True)  # fmt: skip
+    doc = Document(job_id="synthetic", pages=[Page(index=0, width=300, height=200, blocks=[block])])
+    links = extract_links(src, doc, [block.id])
+    assert [link.kind for link in links] == ["cite", "cite"]
+    target = "见表21。参见文献[15, 21, 41]。方法[21]的基准不稳定。"
+    assert _found(locate(links, {"b1": target})) == [("21", 1), ("21", 2)]
+
+
+def test_link_anchor_does_not_swallow_drop_cap_at_next_line_year() -> None:
+    year = "2019b"
+    lines: list[_TextLine] = [
+        ((20, 26, 45, 67), [((20, 26, 45, 67), "A", False)]),
+        ((20, 62, 45, 72), [((x, 62, x + 5, 72), ch, False) for x, ch in zip(range(20, 45, 5), year, strict=True)]),
+    ]
+    assert _link_anchor(lines, pymupdf.Rect(20, 62, 45, 72)) == year
+    links = [_link(year, kind="named-reference")]
+    assert _found(locate(links, {"b1": "参见 Martin, 2019a 与 Li, 2019b。"})) == [(year, 0)]
 
 
 def test_indexed_link_anchors_match_textbox_for_character_edges_lines_rotation_and_unicode():

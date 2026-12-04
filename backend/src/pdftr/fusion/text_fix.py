@@ -327,7 +327,7 @@ def _is_bracket_citation_sep(word: str, idx: int, plain: str) -> bool:
     return aligned is not None and _MATH_BRACKET_LEFT.search(plain, 0, aligned.start()) is None
 
 
-def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
+def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool = False) -> str:
     """补上已有词内/词尾少量缺字、受控数学/代码符号与括号、以及被粘连词的真实词间空格。"""
     if re.search(r"</?(?:sub|sup)>", parser_text) or not parser_text.strip() or is_broken(pdf_text):
         return parser_text
@@ -381,6 +381,9 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
         pos = end
         matched_chars += sum(word_matched)
         if not any(word_matched):
+            # 单位前丢失整个数值时，仍要求这一文字框内的其余内容逐字对齐。
+            if before_unit and wi == len(pdf_words) - 1 and re.fullmatch(r"\d+(?:[.,]\d+)?", word):
+                continue
             if len(word) == 1 and end - 1 in math_positions:
                 continue
             if (
@@ -691,14 +694,19 @@ _RESOURCE_DOTS = re.compile(r"^(?:https?://[A-Za-z0-9-]+(?:[.,][A-Za-z0-9-]+)+|d
 
 
 def restore_url_punctuation(text: str, native: str) -> str:
-    """仅当完整标识符与同一行原生文字对应时，修正域名或 DOI 前缀的 OCR 逗号。"""
+    """仅在原生标识符确认时，补回域名、DOI 前缀与行尾斜杠的标点。"""
     native_ids = {m[0].rstrip(".,;!?)]}。") for m in _RESOURCE_ID.finditer(native)}
 
     def restore(match: re.Match[str]) -> str:
         resource = match[0].rstrip(".,;!?)]}。")
-        if resource in native_ids or not (prefix := _RESOURCE_DOTS.match(resource)) or "," not in prefix[0]:
+        if resource in native_ids:
+            return match[0]
+        prefix = _RESOURCE_DOTS.match(resource)
+        if not prefix:
             return match[0]
         fixed = prefix[0].replace(",", ".") + resource[prefix.end() :]
+        if fixed not in native_ids and match.end() == len(text) and resource == match[0] and fixed + "/" in native_ids:
+            fixed += "/"
         return fixed + match[0][len(resource) :] if fixed in native_ids else match[0]
 
     return _RESOURCE_ID.sub(restore, text)

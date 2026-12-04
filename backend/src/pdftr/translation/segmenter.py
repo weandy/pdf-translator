@@ -38,6 +38,8 @@ _BREAK_LEFT = re.compile(rf"(?<![\w\u00ad-])({_WORD})([-\u00ad])\Z")
 _BREAK_RIGHT = re.compile(rf"(?=[a-z]){_WORD}")
 _BREAK_MARK = re.compile(r"[-\u00ad]((?:</(?:b|i|sup|sub)>)*\Z)")
 _URL_HINT = re.compile(r"[/@]|\bwww\.|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[-?#]|$)", re.I)
+_URL_LINE_END = re.compile(r"https?://(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:/[^\s<>]*)?/$", re.I)
+_URL_PATH_START = re.compile(r"^[A-Za-z0-9%_.~-]+/(?:[A-Za-z0-9%_.~-]+/|[A-Za-z0-9%_~-]+\.[A-Za-z0-9]+)")
 _COMPOUND_PREFIXES = frozenset({"self", "off", "cross", "zero", "few", "well", "half", "quasi", "pseudo"})
 _WORD_SUFFIXES = frozenset(
     {"ing", "ed", "er", "est", "es", "ly", "ish", "al", "ize", "ism", "ness", "ment", "tion", "sion", "ity",
@@ -106,6 +108,8 @@ def _join(prev: str, nxt: str, *, hyphenated: Collection[str] = (), joined: Coll
     if not nxt:
         return prev
     plain_prev, plain_next = _FORMAT.sub("", prev), _FORMAT.sub("", nxt)
+    if _URL_LINE_END.search(plain_prev) and _URL_PATH_START.match(plain_next):
+        return _merge_emphasis(prev + nxt)
     parts = _break_parts(plain_prev, plain_next)
     if parts is None:
         return _merge_emphasis(f"{prev} {nxt}")
@@ -358,6 +362,12 @@ def front_matter_ids(doc: Document) -> set[str]:
         return aff_hits == 0 and "@" not in plain
 
     heading = min((b for b in blocks if b.order > title.order and is_heading(b)), key=lambda b: b.order, default=None)
+    if heading is None:
+        # 有些期刊的摘要没有标题。只有检测到后续正文，才把前面的短块视作作者栏。
+        heading = min(
+            (b for b in blocks if b.order > title.order and b.type is BlockType.TEXT and looks_like_body_prose(b)),
+            key=lambda b: b.order, default=None,
+        )  # fmt: skip
     if heading is None:
         return set()
     return {

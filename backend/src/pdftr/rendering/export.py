@@ -1,7 +1,7 @@
 """导出 PDF：在去字背景页上排入译文（纯译文），或与原文左右并排（双语对照）。
 
 只用 PyMuPDF，不需要浏览器，内存占用小。译文由 rendering/typesetter.py 按《中文排版需求》排版后直接写入字形；
-行内公式用原文裁图，缺少位置时排入 LaTeX；排不下时先收紧行距，再缩小字号。
+行内公式优先用原文裁图，未定位时使用轻量数学排版；排不下时先收紧行距，再缩小字号。
 字体按 GB/T 7713.2 附录 B：正文宋体、标题黑体、图表编号黑体，西文用 Times 类字体（见 rendering/fonts.py），
 与网页阅读器一致；按用到的字形子集嵌入。
 """
@@ -652,7 +652,7 @@ def _typeset_all(
             size = lambda key, imgs=images: imgs[key][1:] if key in imgs else None  # noqa: E731
             text = normalize_cjk_spacing(piece.strip()) if seg.target else piece.strip()
             tokens = ts.tokenize(drop_fake_scripts(text), r, block.style.font_size, size, caption_no,
-                                 formulas=seg.formulas)  # fmt: skip
+                                 formulas=seg.formulas, located_formulas=seg.formula_refs)  # fmt: skip
             indent = bool(seg.target) and wants_indent(block, seg, first=n == 0)
             neighbors = by_page[block.page]
             runs = placed.setdefault(block.id, [])
@@ -874,6 +874,30 @@ def export_pdf_to_path(
     return overflow_pages
 
 
+def _copy_dual_outline(src: pymupdf.Document, out: pymupdf.Document, side: Side) -> None:
+    toc = src.get_toc(simple=False)
+    for row in toc:
+        _, _, page_no, dest = row
+        if not 1 <= page_no <= len(src):
+            row[2] = -1
+            if dest.get("kind") != pymupdf.LINK_URI:
+                # 外部文件和无法解析的目标沿用页内链接的支持范围，只保留书签标题与样式。
+                dest["kind"] = pymupdf.LINK_NONE
+                dest.pop("to", None)
+            continue
+        page = src[page_no - 1]
+        point = dest.get("to") or pymupdf.Point()
+        if dest.get("kind") == pymupdf.LINK_NAMED:
+            # 拼页不复制原稿的 /Names，转为显式目标页和页面坐标。
+            point = point * page.transformation_matrix * page.rotation_matrix
+        x = min(max(point.x, 0.0), page.rect.width)
+        y = min(max(point.y, 0.0), page.rect.height)
+        dx = page.rect.width if side == "left" else 0.0
+        row[3] = {**dest, "kind": pymupdf.LINK_GOTO, "page": page_no - 1, "to": pymupdf.Point(x + dx, y)}
+    if toc:
+        out.set_toc(toc, collapse=0)
+
+
 def _export[T](
     original: Path,
     background: Path,
@@ -935,4 +959,5 @@ def _export[T](
                     _insert(
                         out[tr_page], link, pymupdf.Rect(rect.x0 + dx_tr, rect.y0, rect.x1 + dx_tr, rect.y1), dest[1]
                     )
+            _copy_dual_outline(src, out, side)
             return save(out), overflow_pages

@@ -160,6 +160,32 @@ def test_fallback_formula_keeps_link_boundary_before_italic_text():
     assert not text.joined_prev and not text.attach
 
 
+@pytest.mark.parametrize(
+    ("latex", "rendered"),
+    [
+        (r"$\frac{\mathrm{s_m}}{c} = 0.13$", "sm/c = 0.13"),
+        (r"u/U=(y/\delta)^{1/7}", "u/U=(y/δ)1/7"),
+        (r"\left(\frac{a+b}{c-d}\right) \leq \lambda \cdot \Gamma", "((a+b)/(c-d)) ≤ λ · Γ"),
+        (r"\alpha\times\omega\pm\Omega\ge\infty\approx\partial\nabla\sim45\circ", "α×ω±Ω≥∞≈∂∇~45°"),
+        (r"x<sup>y", "x<sup>y"),
+    ],
+)
+def test_unlocated_formula_emits_readable_math_runs(latex, rendered):
+    (token,) = TS.tokenize("<m1/>", "body", 10, lambda _: None, formulas={"m1": latex})
+    assert "".join(r.text for r in token.runs) == rendered
+    assert not token.track_links
+
+
+def test_formula_fallback_scripts_do_not_affect_text_or_located_formula():
+    latex = r"\delta_i^{2}"
+    tokens = TS.tokenize("<m1/>abc<m2/>", "body", 10, lambda key: (9, 10) if key == "m2" else None,
+                         formulas={"m1": latex, "m2": latex}, located_formulas={"m2"})  # fmt: skip
+    fallback, text, crop = tokens
+    assert [(r.text, r.rise) for r in fallback.runs] == [("δ", 0), ("i", -1.5), ("2", 3.5)]
+    assert text.runs[0].rise == 0 and text.track_links
+    assert crop.kind == "image" and crop.image == "m2" and crop.width == 9
+
+
 @pytest.mark.parametrize("mark", [",", ")", "]", "}", ";", ":", "%", ")]"])
 def test_styled_ascii_closing_marks_hang_on_previous_line(mark):
     lines = list(map(_text, _lines(f"甲乙<i>{mark}</i>丙", 20)))

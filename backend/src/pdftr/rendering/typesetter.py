@@ -8,15 +8,17 @@
 - 段首缩进两字（§6.2.1.1）、行距由调用方给定；上下标缩小并升降，行内公式以图片排入。
 """
 
+import html
 import re
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 
 import pymupdf
 
 from pdftr.rendering import fonts
+from pdftr.rendering.typeset import latex_to_rich_text
 
 _HAN = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _CJK = fonts.CJK_RUN  # 汉字与全角标点、中文引号等：逐字断行，用中文字体
@@ -248,6 +250,7 @@ class Typesetter:
         caption_no: str = "",
         *,
         formulas: Mapping[str, str] | None = None,
+        located_formulas: Collection[str] = (),
     ) -> list[Token]:
         """把译文（含 <sup>/<sub>/<b>/<i> 与 <mN/> 占位符）切成 token。caption_no 为开头的图表编号（黑体）。"""
         tokens: list[Token] = []
@@ -268,6 +271,10 @@ class Typesetter:
                 wh = image_size(key)
                 if wh:
                     tokens.append(Token("image", width=wh[0], height=wh[1], image=key))
+                elif formulas is not None and key in formulas and key not in located_formulas:
+                    runs = self._math_runs(latex_to_rich_text(formulas[key]), self._style(role, stack), size)
+                    if runs:
+                        tokens.append(Token("word", runs, sum(r.width for r in runs), track_links=False))
                 else:
                     fallback = f"${formulas[key]}$" if formulas is not None and key in formulas else m.group(0)
                     self._append_text_tokens(tokens, fallback, self._style(role, stack), size, track_links=False)
@@ -278,6 +285,21 @@ class Typesetter:
                 stack.append(m.group(2))
         self._append_text_tokens(tokens, text[pos:], self._style(role, stack), size, depth=depth, after_tag=after_tag)
         return tokens
+
+    def _math_runs(self, rich: str, style: Style, size: float) -> list[Run]:
+        runs: list[Run] = []
+        scripts: list[str] = []
+        pos = 0
+        for tag in _TOKEN.finditer(rich):
+            script = scripts[-1] if scripts else style.script
+            runs.extend(self._runs(html.unescape(rich[pos : tag.start()]), replace(style, script=script), size))
+            if tag[1]:
+                scripts.pop()
+            else:
+                scripts.append(tag[2])
+            pos = tag.end()
+        runs.extend(self._runs(html.unescape(rich[pos:]), style, size))
+        return runs
 
     @staticmethod
     def _style(role: str, stack: list[str]) -> Style:

@@ -103,5 +103,9 @@ def test_scanned_page_is_translated_over_a_paper_coloured_cover(tmp_path: Path):
         mono = client.get(f"/api/jobs/{job['id']}/export", params={"mode": "mono"})
         with pymupdf.open(stream=mono.content, filetype="pdf") as pdf:
             assert len(pdf) == 1
-            text = re.sub(r"\s+", "", str(pdf[0].get_text()))
-            assert "当$x^2$时" in text
+            page = pdf[0]
+            text = re.sub(r"\s+", "", str(page.get_text()))
+            assert "当x2时" in text and "$" not in text and "^" not in text
+            (base,) = page.search_for("x")
+            (sup,) = page.search_for("2")
+            assert sup.y1 < base.y1 and sup.height < base.height

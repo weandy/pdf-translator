@@ -45,8 +45,8 @@ from pdftr.translation.service import (
 
 def test_r6_regression_uses_current_versions():
     assert VALIDATION_VERSION == 14
-    assert LINKS_VERSION == 12
-    assert EXPORT_CACHE_VERSION == 32
+    assert LINKS_VERSION == 13
+    assert EXPORT_CACHE_VERSION == 33
     assert PROMPT_VERSION == "v10"
 
 
@@ -212,6 +212,7 @@ def test_r6_1_named_and_goto_links_and_outline_preserve_top_down_y_in_mono_and_d
             assert abs(lk["to"].y - expected_top[name]) < 0.5
             # 同步验证 PDF 底层 /XYZ 写入的原生左下原点 y = 800 - top
             assert abs(_xyz_pdf_y(mono, lk["xref"]) - (800.0 - expected_top[name])) < 0.5
+        assert [entry[1] for entry in mono.get_toc()] == ["Named Top", "Direct Mid"]
 
     # 4. 核验 dual 导出（原侧 + 译侧）所有 6 条跳转纵坐标一致且横坐标归属各自半页
     dual_bytes = export_pdf(orig_pdf, bg_pdf, doc, [seg], mode="dual", side="right", links=extracted)
@@ -228,6 +229,13 @@ def test_r6_1_named_and_goto_links_and_outline_preserve_top_down_y_in_mono_and_d
                 assert lk["page"] == 1
                 assert abs(lk["to"].y - expected_top[name]) < 0.5
                 assert abs(_xyz_pdf_y(dual, lk["xref"]) - (800.0 - expected_top[name])) < 0.5
+
+        assert dual.get_toc() == [[1, "Named Top", 2], [1, "Direct Mid", 2]]
+        assert [row[3]["to"] for row in dual.get_toc(simple=False)] == [pymupdf.Point(72, 70), pymupdf.Point(120, 260)]
+
+    left = export_pdf(orig_pdf, bg_pdf, doc, [seg], mode="dual", side="left", links=extracted)
+    with pymupdf.open(stream=left, filetype="pdf") as dual:
+        assert [row[3]["to"] for row in dual.get_toc(simple=False)] == [pymupdf.Point(672, 70), pymupdf.Point(720, 260)]
 
 
 # ---- R6-2: 百分数事实锚点机械守卫 ----

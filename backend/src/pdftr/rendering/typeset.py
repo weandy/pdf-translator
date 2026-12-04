@@ -6,6 +6,7 @@
 - §6.2 正文两端对齐，末行左对齐。
 """
 
+import html
 import re
 
 from pdftr.domain.ir import Block, BlockType, Segment
@@ -63,6 +64,92 @@ def drop_fake_scripts(text: str) -> str:
         return content if _SCRIPT_SPACE.search(content) or _CJK_SENTENCE.fullmatch(content) else match.group(0)
 
     return _SCRIPT.sub(strip_fake, text)
+
+
+_GREEK_NAMES = (
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+    "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon", "phi", "chi", "psi", "omega",
+)  # fmt: skip
+_MATH_SYMBOLS = {
+    **dict(zip(_GREEK_NAMES, "αβγδεζηθικλμνξοπρστυφχψω", strict=True)),
+    **dict(zip((name.capitalize() for name in _GREEK_NAMES), "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ", strict=True)),
+    "varepsilon": "ϵ", "vartheta": "ϑ", "varpi": "ϖ", "varrho": "ϱ", "varsigma": "ς", "varphi": "ϕ",
+    "times": "×", "cdot": "·", "pm": "±", "mp": "∓", "div": "÷",
+    "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠",
+    "approx": "≈", "equiv": "≡", "infty": "∞", "partial": "∂", "nabla": "∇", "sim": "~", "circ": "°",
+    "sum": "∑", "prod": "∏", "int": "∫", "in": "∈", "notin": "∉", "cup": "∪", "cap": "∩",
+    "rightarrow": "→", "to": "→", "leftarrow": "←", "mapsto": "↦", "ldots": "…", "cdots": "⋯",
+    "ell": "ℓ", "prime": "′", "langle": "⟨", "rangle": "⟩", "vert": "|", "mid": "|", "Vert": "‖",
+}  # fmt: skip
+_MATH_WRAPPERS = frozenset({
+    "mathrm", "mathbf", "mathit", "mathsf", "mathbb", "mathcal", "mathfrak", "mathnormal", "mathtt", "boldsymbol", "bm",
+    "text", "textbf", "textit", "textrm", "textsf", "textnormal", "operatorname",
+    "left", "right", "big", "Big", "bigl", "bigr", "Bigl", "Bigr", "bigg", "Bigg", "biggl", "biggr", "Biggl", "Biggr",
+    "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits",
+})  # fmt: skip
+_MATH_TOKENS = re.compile(r"\\(?:[A-Za-z]+|[\s\S])|[\s\S]")
+_MATH_GROUP_OP = re.compile(r"[\s+\-−=*/×÷<>≤≥≈]")
+_MATH_SCRIPTS = re.compile(r"<(?:sub|sup)>.*?</(?:sub|sup)>")
+
+
+def latex_to_rich_text(latex: str) -> str:
+    """将没有原文坐标的简单公式降级为可读的 Unicode 和富文本上下标。"""
+    tokens = _MATH_TOKENS.findall(latex)
+    pos = 0
+
+    def argument(depth: int) -> str:
+        nonlocal pos
+        while pos < len(tokens) and tokens[pos].isspace():
+            pos += 1
+        return atom(depth) if pos < len(tokens) and tokens[pos] != "}" else ""
+
+    def factor(rich: str) -> str:
+        plain = html.unescape(_MATH_SCRIPTS.sub("", rich)).strip()
+        return f"({rich})" if _MATH_GROUP_OP.search(plain) else rich
+
+    def atom(depth: int) -> str:
+        nonlocal pos
+        token = tokens[pos]
+        pos += 1
+        if depth > 32:
+            pos = len(tokens)
+            return "…"
+        if token == "{":
+            parts = []
+            while pos < len(tokens) and tokens[pos] != "}":
+                parts.append(atom(depth + 1))
+            if pos < len(tokens):
+                pos += 1
+            return "".join(parts)
+        if token in "$}":
+            return ""
+        if token in "_^":
+            tag = "sub" if token == "_" else "sup"
+            body = argument(depth + 1)
+            return f"<{tag}>{body}</{tag}>" if body else ""
+        if not token.startswith("\\"):
+            return html.escape(token)
+        command = token[1:]
+        if command in {"frac", "dfrac", "tfrac"}:
+            num, den = argument(depth + 1), argument(depth + 1)
+            return f"{factor(num)}/{factor(den)}" if num and den else num or den
+        if command == "sqrt":
+            return "√" + factor(argument(depth + 1))
+        if command in {"begin", "end"}:
+            argument(depth + 1)
+            return ""
+        if command in _MATH_WRAPPERS or command in {"(", ")", "[", "]", "!"}:
+            if command in {"left", "right"} and pos < len(tokens) and tokens[pos] == ".":
+                pos += 1
+            return ""
+        if command in {",", ";", ":", " ", "\\", "quad", "qquad"}:
+            return " "
+        return html.escape(_MATH_SYMBOLS.get(command) or command)
+
+    parts = []
+    while pos < len(tokens):
+        parts.append(atom(0))
+    return "".join(parts).strip()
 
 
 def wants_indent(block: Block, segment: Segment, first: bool) -> bool:

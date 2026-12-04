@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document
 
-VERSION = 12  # 提取原生引用类别并据此定位译文编号
+VERSION = 13  # 区分原生括号引文与图表编号，收紧链接锚点的行归属
 _PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
 _COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
 _SPACE = re.compile(r"\s+")
@@ -71,8 +71,12 @@ _LABELS = "图表节式算法附录定理引理推论定义章例"  # 中文译�
 SKIP_DESTS = ("page",)  # 页码跳转：编号很短，译文里容易配错，不加
 _FOOTNOTE_DESTS = frozenset({"Hfootnote", "footnote"})  # 脚注仅在 <sup> 上标区间内精准匹配 1-2 位编号
 _CITE_DEST = re.compile(r"^(?:cite|cit|bib|ref)", re.I)  # LaTeX 的 cite.xxx，出版社排版的 CIT0032、bib12 等
-_CITE_NUMBERS = r"\s*\d+(?:\s*[,，、]\s*\d+)*\s*"
-_SOURCE_CITE_GROUP = re.compile(rf"\[{_CITE_NUMBERS}\]|\({_CITE_NUMBERS}\)|［{_CITE_NUMBERS}］|（{_CITE_NUMBERS}）")
+_CITE_ID = r"\d+(?:[-–−]\d+)?"
+_CITE_NUMBERS = rf"\s*{_CITE_ID}(?:\s*[,，、]\s*{_CITE_ID})*\s*"
+_SQUARE_CITE = rf"\[{_CITE_NUMBERS}\]|［{_CITE_NUMBERS}］"
+_SOURCE_CITE_GROUP = re.compile(rf"{_SQUARE_CITE}|\({_CITE_NUMBERS}\)|（{_CITE_NUMBERS}）")
+# 同一组还可能带图表定位（如 [18, Fig. 3]），只匹配开头的文献编号。
+_SQUARE_CITE_PREFIX = re.compile(rf"[\[［]{_CITE_NUMBERS}(?=(?:[,，、;；][^\[\]［］]*)?[\]］])")
 _CITE_PREFIX = re.compile(
     r"(?:参考文献|文献(?:第)?|(?<![A-Za-z])refs?\.?)"
     r"[\s:：#]*"
@@ -241,7 +245,8 @@ def _link_anchor(lines: list[_TextLine], rect: pymupdf.Rect) -> str:
             gy0 = min(item[1] for item in group)
             gy1 = max(item[2] for item in group)
             gcy, gh = (gy0 + gy1) / 2, max(gy1 - gy0, 1e-6)
-            if abs(cy - gcy) < 0.6 * max(h, gh):
+            # 首字下沉或浮动大字的字体框很高，不能用它把邻行锚点并到一起。
+            if abs(cy - gcy) < 0.6 * min(max(h, gh), 2 * min(h, gh)):
                 group.append(row)
                 break
         else:
@@ -267,7 +272,9 @@ def _link_anchor(lines: list[_TextLine], rect: pymupdf.Rect) -> str:
     return "\n".join(item[0] for group in chosen for item in group).strip()
 
 
-def _short_named_citation(lines: list[_TextLine], rect: pymupdf.Rect, number: str) -> bool:
+def _source_numbered_citation(
+    lines: list[_TextLine], rect: pymupdf.Rect, number: str, *, square_only: bool = False
+) -> bool:
     """只用注释框实际覆盖的数字判断，括号和逗号可以在框外。"""
     area = (rect.x0, rect.y0, rect.x1, rect.y1)
     for bounds, chars in lines:
@@ -279,8 +286,9 @@ def _short_named_citation(lines: list[_TextLine], rect: pymupdf.Rect, number: st
             digits = chars[start:end]
             if not all(_char_overlap(area, box)[0] for box, _, _ in digits):
                 continue
-            if all(sup for _, _, sup in digits) or any(
-                match.start() < start and end < match.end() for match in _SOURCE_CITE_GROUP.finditer(text)
+            groups = _SQUARE_CITE_PREFIX if square_only else _SOURCE_CITE_GROUP
+            if (not square_only and all(sup for _, _, sup in digits)) or any(
+                match.start() < start and end <= match.end() for match in groups.finditer(text)
             ):
                 return True
     return False
@@ -333,8 +341,11 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                 anchor = _link_anchor(lines, r)
                 core = compact(anchor).strip(_EDGE)
                 if _CITE_DEST.match(kind) or (
-                    core.isdecimal() and kind.casefold() == f"r{core}" and _short_named_citation(lines, r, core)
-                ):
+                    core.isdecimal() and kind.casefold() == f"r{core}" and _source_numbered_citation(lines, r, core)
+                ) or (
+                    not kind and raw["kind"] == pymupdf.LINK_GOTO and re.fullmatch(_CITE_ID, core)
+                    and (_SQUARE_BRACKETS.search(anchor) or _source_numbered_citation(lines, r, core, square_only=True))
+                ):  # fmt: skip
                     kind = "cite"
                 elif (
                     raw["kind"] != pymupdf.LINK_URI
@@ -554,6 +565,12 @@ def _literal_candidates(
     if _NUMBER.fullmatch(core):
         spots = _number_positions(text, core, sup_ranges)
         if link.kind == "cite":
+            # 明确位于方括号中的锚点优先使用方括号引用，避免普通正文数字抢占其位置。
+            if _SQUARE_BRACKETS.search(link.anchor):
+                groups = [m.span() for m in _SQUARE_CITE_PREFIX.finditer(text)]
+                bracketed = [p for p in spots if any(lo < p and p + len(core) <= hi for lo, hi in groups)]
+                if bracketed:
+                    return core, bracketed
             return core, [
                 p
                 for p in spots
