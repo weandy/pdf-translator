@@ -22,7 +22,7 @@ from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
 from pdftr.domain.text import RICH_ATOM, RICH_TAG, UNIT_SYMBOL, is_pua
-from pdftr.fusion.text_fix import chars_in, main_metrics, script_glyph, text_of
+from pdftr.fusion.text_fix import chars_in, main_metrics, recover_dropped_chars, script_glyph, text_of
 
 _FORMULA = re.compile(r"\$\$?([^$]+?)\$\$?")
 _MAX_HEIGHT = 3.2  # 行内公式的高度最多约 3 个字号（跨一次行，或带上下标、分式）
@@ -2209,6 +2209,7 @@ _MATH_OPERAND = r"(?:[^\W\d_]|\d+(?:\.\d+)?)"
 _SCRIPTED_EQUATION = re.compile(
     rf"(?:∇|∂)?[^\W\d_][=<>≤≥≠≈≉≪≫](?:(?P<constant>const\.)|{_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*)"
 )
+_CAPTION_EQUALITY = re.compile(r"([^\W\d_])=(\d+(?:\.\d+)?)")
 _RATE_UNIT = re.compile(rf"(?:{UNIT_SYMBOL})/(?:{UNIT_SYMBOL})(?![A-Za-z/])")
 _ACCENT_COMMANDS = {
     **dict.fromkeys(_DOT_GLYPHS, r"\dot"),
@@ -2424,8 +2425,78 @@ def _recover_partially_omitted_math(
     return None
 
 
+def _recover_caption_equalities(
+    span: LayoutSpan, glyphs: Sequence[Char], space_before: Sequence[bool], size: float, baseline: float | None
+) -> list[LayoutSpan] | None:
+    """仅当单字变量和数值均对齐、等号由数学字体绘制时，切出图注等式。"""
+    positions = [
+        (i, c) for i, glyph in enumerate(glyphs) for c in unicodedata.normalize("NFKC", glyph.c) if not c.isspace()
+    ]
+    native = "".join(c for _, c in positions)
+    candidates = list(_CAPTION_EQUALITY.finditer(native))
+    if not candidates:
+        return None
+    plain = RICH_TAG.sub("", span.content)
+    offsets = [(i, c) for i, ch in enumerate(plain) for c in unicodedata.normalize("NFKC", ch) if not c.isspace()]
+    wanted = "".join(c for _, c in offsets)
+    aligned = {
+        i + k: j + k
+        for i, j, count in difflib.SequenceMatcher(None, native, wanted, autojunk=False).get_matching_blocks()
+        for k in range(count)
+    }
+    cuts: list[tuple[int, int, int, int, str]] = []
+    for match in candidates:
+        lo, hi = match.span()
+        start, end = positions[lo][0], positions[hi - 1][0] + 1
+        run = glyphs[start:end]
+        if (
+            len(run) != hi - lo
+            or not run[0].italic
+            or run[1].c != "="
+            or not _RECOVERY_MATH_FONT.search(run[1].font)
+            or (start and glyphs[start - 1].c.isalnum() and not space_before[start])
+            or (end < len(glyphs) and glyphs[end].c.isalnum() and not space_before[end])
+            or any(space_before[start + 3 : end])
+            or any(script_glyph(c, size, baseline) for c in run)
+            or any(b.bbox.x0 - a.bbox.x1 > 0.8 * size for a, b in pairwise(run))
+        ):
+            continue
+        left = aligned.get(lo)
+        if left is None or lo + 1 in aligned or any(aligned.get(i) != left + i - lo - 1 for i in range(lo + 2, hi)):
+            continue
+        latex = f"{_native_glyph_latex(run[0])} = {match[2]}"
+        cuts.append((start, end, left, left + hi - lo - 1, latex))
+    if not cuts:
+        return None
+
+    spans = []
+    glyph_start = text_start = 0
+    for start, end, left, right, latex in [*cuts, (len(glyphs), len(glyphs), len(wanted), len(wanted), "")]:
+        chunk = glyphs[glyph_start:start]
+        text = wanted[text_start:left]
+        if bool(chunk) != bool(text):
+            return None
+        if chunk:
+            first = offsets[text_start][0]
+            last = offsets[left - 1][0] + 1
+            content = _rich_slice(span.content, first, last)
+            prose = span.model_copy(update={"content": content, "bbox": _box(chunk)})
+            if text == "".join(_native_letters(chunk).split()):
+                spans.append(prose)
+            elif parts := _recover_partially_omitted_math(
+                prose, chunk, space_before[glyph_start:start], size, baseline
+            ):
+                spans.extend(parts)
+            else:
+                return None  # 未对齐的剩余正文不能用已定位的等号作补字依据。
+        if latex:
+            spans.append(LayoutSpan(kind="inline_formula", content=latex, bbox=_box(glyphs[start:end])))
+        glyph_start, text_start = end, right
+    return spans
+
+
 def _recover_omitted_math_in_span(
-    span: LayoutSpan, row: Sequence[Char], size: float, baseline: float | None = None
+    span: LayoutSpan, row: Sequence[Char], size: float, baseline: float | None, *, caption: bool
 ) -> list[LayoutSpan]:
     raw_glyphs = sorted(
         (
@@ -2446,6 +2517,14 @@ def _recover_omitted_math_in_span(
             vis.append(ch)
             space_before.append(saw_space)
             saw_space = False
+    # 纯文本补字已能处理的简单等式沿用文字，避免改变已有图注的排版。
+    if (
+        caption
+        and any(c.c == "=" for c in vis)
+        and recover_dropped_chars(span.content, text_of(raw_glyphs)) == span.content
+        and (equalities := _recover_caption_equalities(span, vis, space_before, size, baseline))
+    ):
+        return equalities
     if len(vis) < 5:
         return [span]
     if parts := _recover_partially_omitted_math(span, vis, space_before, size, baseline):
@@ -2552,8 +2631,8 @@ def _recover_omitted_math_in_span(
 
 
 def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBlock:
-    """从原生正文/脚注块中切出被解析器漏抽且带显式算符的行内数学公式。"""
-    if block.type not in (BlockType.TEXT, BlockType.FOOTNOTE) or not block.lines:
+    """从原生正文、脚注和图注中补回有字形证据的行内数学公式。"""
+    if block.type not in (BlockType.TEXT, BlockType.FOOTNOTE, BlockType.CAPTION) or not block.lines:
         return block
     if not any(_RECOVERY_MATH_FONT.search(c.font) for c in chars):
         return block
@@ -2586,7 +2665,9 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
                     and span.bbox.intersection(s.bbox)
                 ]
                 own = [c for c in available if not any(b.contains_point(*c.bbox.center, 1) for b in siblings)]
-                parts = _recover_omitted_math_in_span(span, own, size, baseline)
+                parts = _recover_omitted_math_in_span(
+                    span, own, size, baseline, caption=block.type is BlockType.CAPTION
+                )
                 if len(parts) > 1 or parts[0] is not span:
                     added.extend(k for k, part in enumerate(parts, len(spans)) if part.kind == "inline_formula")
                 spans.extend(parts)

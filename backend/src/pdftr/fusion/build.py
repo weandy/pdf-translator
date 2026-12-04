@@ -245,7 +245,7 @@ def _fuse_relocated(
                 promoted = promote_native_math_spans(lb, chars)
                 if promoted is not lb:
                     lb = clean_formula_lines(promoted, chars)
-            if cp.kind is PageKind.NATIVE and lb.type in (BlockType.TEXT, BlockType.FOOTNOTE) and chars:
+            if cp.kind is PageKind.NATIVE and chars:
                 recovered = recover_omitted_native_math_spans(lb, chars)
                 if recovered is not lb:
                     lb = clean_formula_lines(recovered, chars)

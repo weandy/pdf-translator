@@ -2,10 +2,11 @@
 
 import pytest
 
-from pdftr.domain.chars import Char
+from pdftr.domain.chars import Char, CharPage
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import BlockType
-from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
+from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutPage, LayoutResult, LayoutSpan
+from pdftr.fusion.build import fuse
 from pdftr.fusion.formula_align import (
     _content_parts,
     _repair_native_formula_edges,
@@ -19,6 +20,7 @@ from pdftr.fusion.formula_align import (
     refine_block,
 )
 from pdftr.fusion.text_fix import restore_dropped_subscripts
+from pdftr.translation.segmenter import segment
 
 
 def _chars(lines: list[str], size: float = 10.0) -> list[Char]:
@@ -1310,6 +1312,85 @@ def test_restore_math_accents_requires_original_overlap() -> None:
     ]  # fmt: skip
     chars[i + 1] = mark.model_copy(update={"bbox": Rect.of((base.bbox.x1 + 1, 0, base.bbox.x1 + 4, 3))})
     assert recover_omitted_native_math_spans(block, chars) is block
+
+
+@pytest.mark.parametrize("with_equalities", [False, True])
+def test_fuse_recovers_caption_accents_and_missing_equalities(with_equalities: bool) -> None:
+    prefix = "Fig. 4 Response at fixed "
+    suffix = ". Compare z=7 mm and z=3 mm; see Fig. 5."
+    native = prefix + "v" + (suffix if with_equalities else "")
+    parsed = prefix + "˙v" + (suffix.replace("=", " ") if with_equalities else "")
+    row = _chars([native])
+    base = row[len(prefix)]
+    base.italic = True
+    for i, char in enumerate(row):
+        if char.c == "=":
+            char.font = "MTSYN"
+            row[i - 1].italic = True
+    dot = Char(c="˙", font="MTSYN", size=10, line=0,
+               bbox=Rect.of((base.bbox.x0 + 1, -2, base.bbox.x1 - 1, 4)))  # fmt: skip
+    bar = dot.model_copy(update={"c": "¯", "bbox": Rect.of((dot.bbox.x0, 0, dot.bbox.x1, 6))})
+    row.extend([dot, bar])
+    box = Rect.of((10, -2, row[len(native) - 1].bbox.x1, 10))
+    block = _row_block([LayoutSpan(kind="text", content=parsed, bbox=box)])
+    block.type = BlockType.CAPTION
+    if with_equalities:
+        # 同一图注内已有精确裁框时，补公式后的清理仍应保留该裁框。
+        original = LayoutSpan(kind="inline_formula", content="a", bbox=Rect.of((10, 20, 15, 30)))
+        block.lines.append(LayoutLine(bbox=original.bbox, spans=[original]))
+        block.bbox = Rect.of((box.x0, box.y0, box.x1, 30))
+        row.append(Char(c="a", font="CMMI10", size=10, line=1, italic=True, bbox=original.bbox))
+    else:
+        original = None
+    layout = LayoutResult(parser="synthetic", pages=[LayoutPage(index=0, width=600, height=200, blocks=[block])])
+    doc, _ = fuse("synthetic", layout, [CharPage(index=0, width=600, height=200, chars=row)], used_cloud=False)
+
+    (caption,) = segment(doc)
+    expected = [r"\dot{\bar{v}}"]
+    if with_equalities:
+        expected += ["z = 7", "z = 3", "a"]
+    assert list(caption.formulas.values()) == expected
+    assert caption.source.startswith(prefix + "<m1/>")
+    assert caption.formula_refs["m1"].bbox.y0 == dot.bbox.y0
+    if original is not None:
+        assert "Compare <m2/> mm and <m3/> mm; see Fig. 5." in caption.source
+        assert caption.formula_refs["m4"].bbox == original.bbox
+
+
+@pytest.mark.parametrize(
+    ("native", "parsed"),
+    [
+        ("Fig. 7 Yield of H2O at pH=7.", "Fig. 7 Yield of H<sub>2</sub>O at pH=7."),
+        ("Fig. 7 Output uses z=7 mm.", "Fig. 7 Output uses z=7 mm."),
+        ("Fig. 7 Output uses z=7 mm.", "Fig. 7 Other data uses z 7 mm."),
+        ("Fig. 7 Output uses z=7 3 mm.", "Fig. 7 Output uses z 7 3 mm."),
+    ],
+)
+def test_caption_math_preserves_prose_and_complete_notation(native: str, parsed: str) -> None:
+    row = _chars([native])
+    equals = native.index("=")
+    row[equals].font = "MTSYN"
+    row[equals - 1].italic = True
+    box = Rect.of((10, 0, row[-1].bbox.x1, 10))
+    block = _row_block([LayoutSpan(kind="text", content=parsed, bbox=box)])
+    block.type = BlockType.CAPTION
+    assert recover_omitted_native_math_spans(block, row) is block
+
+
+def test_fuse_keeps_recoverable_caption_equality_as_text() -> None:
+    native = "Fig. 7 Output uses z = 7 mm."
+    row = _chars([native])
+    row[native.index("z")].italic = True
+    row[native.index("=")].font = "MTSYN"
+    box = Rect.of((10, 0, row[-1].bbox.x1, 10))
+    block = _row_block([LayoutSpan(kind="text", content=native.replace(" = ", " "), bbox=box)])
+    block.type = BlockType.CAPTION
+    layout = LayoutResult(parser="synthetic", pages=[LayoutPage(index=0, width=300, height=150, blocks=[block])])
+    doc, _ = fuse("synthetic", layout, [CharPage(index=0, width=300, height=150, chars=row)], used_cloud=False)
+
+    (caption,) = segment(doc)
+    assert caption.source == "Fig. 7 Output uses <i>z</i> = 7 mm."
+    assert not caption.formulas
 
 
 def test_restore_only_native_dropped_subscripts() -> None:
