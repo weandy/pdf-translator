@@ -83,6 +83,33 @@ def test_inline_footnote_fragment_resumes_its_sentence_with_scripts(verified_row
     assert seg.block_ids == ["p0-b1"] and seg.formulas == {"m1": "Q_{z} > 3"}
 
 
+@pytest.mark.parametrize("placement", ["deduped_block", "appended_span", "wrong_box"])
+def test_footnote_inline_word_returns_to_its_verified_position(placement: str) -> None:
+    left, word, right = "The selected ", "BETA-7", " model converged."
+    glyphs = _native_row(left + word + right, 50, 100)
+    start, stop = 50 + len(left) * 5, 50 + (len(left) + len(word)) * 5
+    for glyph in glyphs[len(left) : len(left) + len(word)]:
+        glyph.italic = True
+    note = layout_block(1, BlockType.FOOTNOTE, [49, 99, 250, 111], left + right.lstrip())
+    if placement == "deduped_block":
+        fragment = layout_block(0, BlockType.FOOTNOTE, [start, 100, stop, 110], word)
+        layout = single_page_layout(fragment, note)
+    else:
+        offset = 35 if placement == "wrong_box" else 0
+        # 解析器的高框盖住词，但不会随正文框去重，仍以附加片段进入融合。
+        fragment_box = Rect.of((start + offset, 94, stop + offset, 116))
+        note.lines[0].spans.append(LayoutSpan(kind="text", content=word, bbox=fragment_box))
+        layout = single_page_layout(note)
+    page = CharPage(index=0, width=600, height=800, chars=glyphs)
+    doc, _ = fuse("synthetic", layout, [page], used_cloud=True)
+    (seg,) = segment(doc)
+    if placement == "wrong_box":
+        assert seg.source == "The selected model converged. BETA-7"
+    else:
+        assert seg.source == "The selected <i>BETA-7</i> model converged."
+    assert seg.block_ids == ["p0-b1"]
+
+
 @pytest.mark.parametrize(("text", "font", "translatable"), [
     ("6. Solving the equation, we get:\nz = 25 / 5,\nz = 5.\nThere were five packets in the container.", "Times", True),
     ("The number can be obtained by multiplication. Then the result is 7 × 4 = 28.", "Times", True),

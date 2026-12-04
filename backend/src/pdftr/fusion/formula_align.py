@@ -2254,6 +2254,7 @@ _NATIVE_MATH_SYM: dict[str, str] = {
     "∇": r"\nabla",
     "Ω": r"\Omega",
     "η": r"\eta",
+    "ℓ": r"\ell",
     "∈": r"\in",
     "±": r"\pm",
     "∑": r"\sum",
@@ -2275,6 +2276,7 @@ _SCRIPTED_EQUATION = re.compile(
 _MEMBERSHIP_GROUP = re.compile(rf"[^\W\d_][∈∉](?:{_NATIVE_GROUP.pattern})")
 _FUNCTION_ARGS = re.compile(rf"\({_GROUP_ELEMENT}(?:,{_GROUP_ELEMENT})*\)")
 _CAPTION_EQUALITY = re.compile(r"([^\W\d_])=(\d+(?:\.\d+)?)")
+_DASH_SUBSCRIPT = re.compile(r"<sub>[-−–—]</sub>")
 _RATE_UNIT = re.compile(rf"(?:{UNIT_SYMBOL})/(?:{UNIT_SYMBOL})(?![A-Za-z/])")
 _ACCENT_COMMANDS = {
     **dict.fromkeys(_DOT_GLYPHS, r"\dot"),
@@ -2423,6 +2425,32 @@ def _replace_math_hole(
     return replacement
 
 
+def _recover_dash_subscript(
+    span: LayoutSpan, glyphs: Sequence[Char], base: list[int], size: float, baseline: float | None
+) -> list[LayoutSpan] | None:
+    """用紧贴基字的原生小字校正仅识别出横杠的下标。"""
+    if baseline is None:
+        return None
+    for mark in _DASH_SUBSCRIPT.finditer(span.content):
+        head, tail = span.content[: mark.start()], span.content[mark.end() :]
+        prefix = "".join(unicodedata.normalize("NFKC", RICH_TAG.sub("", head)).split())
+        for start, end in pairwise([*base, len(glyphs)]):
+            atom = glyphs[start]
+            if (
+                end <= start + 1
+                or not atom.c.isalpha()
+                or not _has_recovery_math_glyph(atom)
+                or any(c.origin_y is None or c.origin_y <= baseline for c in glyphs[start + 1 : end])
+                or any(b.bbox.x0 - a.bbox.x1 > 0.25 * size for a, b in pairwise(glyphs[start:end]))
+                or _native_letters(glyphs[: start + 1]) != prefix
+            ):
+                continue
+            cleaned = span.model_copy(update={"content": head + tail})
+            if parts := _replace_math_hole(cleaned, glyphs, start, end, _native_math_run_to_latex(glyphs[start:end])):
+                return parts
+    return None
+
+
 def _recover_partially_omitted_math(
     span: LayoutSpan, glyphs: Sequence[Char], space_before: Sequence[bool], size: float, baseline: float | None
 ) -> list[LayoutSpan] | None:
@@ -2435,6 +2463,8 @@ def _recover_partially_omitted_math(
         for c in glyphs
     ]
     base = [i for i, script in enumerate(scripts) if not script]
+    if (parts := _recover_dash_subscript(span, glyphs, base, size, baseline)) is not None:
+        return parts
     text = "".join(glyphs[i].c for i in base)
     for equation in _SCRIPTED_EQUATION.finditer(text):
         start = base[equation.start()]

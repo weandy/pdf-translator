@@ -138,6 +138,35 @@ def test_recovers_native_scripted_condition_in_footnote(
     assert note.formulas == {"m1": latex}
 
 
+@pytest.mark.parametrize("case", ["nested_script", "real_minus", "unmatched_context"])
+def test_dash_subscript_requires_aligned_prose_and_native_lowered_glyphs(case: str) -> None:
+    left, right = "The corrected level is ", " in the final sample."
+    x = 20 + len(left) * 5
+    chars = [_char(c, 20 + i * 5, 60) for i, c in enumerate(left)]
+    chars.append(_char("η", x, 60, font="MTMI"))
+    if case == "real_minus":
+        chars.append(_char("−", x + 5, 61.4, size=7.5))
+    else:
+        chars.extend([_char("ℓ", x + 5, 61.4, size=7.5, font="MTMI"), _char("p", x + 9, 62.7, size=6)])
+    chars.extend(_char(c, x + 12 + i * 5, 60) for i, c in enumerate(right))
+    box = Rect.of((19, 50, 280, 65))
+    parsed = left + "η<sub>−</sub>" + right
+    if case == "unmatched_context":
+        parsed = parsed.replace("final sample", "initial sample")
+    layout = LayoutBlock(
+        type=BlockType.FOOTNOTE, order=0, bbox=box, lines=[LayoutLine(bbox=box, spans=[_text(parsed, box)])]
+    )
+    doc = _fuse([layout], CharPage(index=0, width=310, height=170, chars=chars))
+    (note,) = segment(doc)
+    if case == "nested_script":
+        assert note.source == "The corrected level is <m1/> in the final sample."
+        assert note.formulas == {"m1": r"\eta_{\ell_{p}}"}
+        ref = note.formula_refs["m1"]
+        assert (ref.bbox.x0, ref.bbox.x1) == (x, x + 12)
+    else:
+        assert note.source == parsed and not note.formulas
+
+
 def test_restores_detached_integral_limit_with_the_native_subscript() -> None:
     start = Rect.of((20, 42, 80, 53))
     integral = Rect.of((82, 42, 116, 53))

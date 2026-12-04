@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from difflib import SequenceMatcher
@@ -14,9 +15,10 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
 from pdftr.domain.text import RICH_TAG
 from pdftr.fusion.formula_align import _RECOVERY_MATH_FONT, _box, _line_row, _native_math_run_to_latex, visual_lines
-from pdftr.fusion.text_fix import main_metrics, script_glyph, text_of
+from pdftr.fusion.text_fix import _restore_tags, main_metrics, script_glyph, text_of
 
 _WORD = re.compile(r"[A-Za-z]{2,}")
+_INLINE_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[-–][A-Za-z0-9]+)*")
 _CODE_MARK = re.compile(r"[{}\[\];\x60\\]|[#!](?:\s|!)|(?::=|=>|==|!=|<-|&&|\|\||\w_\w)|(?<!\w)--[a-z]")
 _CODE_START = re.compile(
     r"^(?:[$>#]|(?:def|class|function|procedure|import|return|begin|end|repeat|foreach|if|else|while|set|"
@@ -254,6 +256,47 @@ def footnote_fragments(blocks: Sequence[LayoutBlock], glyphs: Sequence[list[Char
     return owners
 
 
+def _restore_inline_footnote_word(line: LayoutLine, row: Sequence[Char]) -> LayoutLine:
+    """原生行能逐词对齐时，恢复被小框拆出去的单个行内词。"""
+    if not 1 <= len(line.spans) <= 2 or any(s.kind != "text" or not s.located for s in line.spans):
+        return line
+    if any(a.line > b.line for a, b in pairwise(row)):
+        return line
+    body, *fragments = sorted(line.spans, key=lambda s: s.bbox.width, reverse=True)
+    parsed = unicodedata.normalize("NFKC", RICH_TAG.sub("", body.content)).split()
+    native = text_of(row)
+    words = native.split()
+    if len(words) != len(parsed) + 1:
+        return line
+    index = next((i for i, (a, b) in enumerate(zip(parsed, words, strict=False)) if a != b), len(parsed))
+    word = words[index]
+    if not 0 < index < len(parsed) or parsed[index:] != words[index + 1 :] or not _INLINE_WORD.fullmatch(word):
+        return line
+
+    positions = [ch for ch in row for c in unicodedata.normalize("NFKC", ch.c) if not c.isspace()]
+    offset = sum(map(len, words[:index]))
+    glyphs = positions[offset : offset + len(word)]
+    size, baseline = main_metrics(row)
+    if len(positions) != sum(map(len, words)) or any(
+        not c.upright or script_glyph(c, size, baseline) or not body.bbox.contains_point(*c.bbox.center, 1)
+        for c in glyphs
+    ):
+        return line
+    if fragments:
+        (fragment,) = fragments
+        if word != unicodedata.normalize("NFKC", RICH_TAG.sub("", fragment.content)).strip() or not all(
+            fragment.bbox.contains_point(*c.bbox.center, 1) for c in glyphs
+        ):
+            return line
+    elif len(word) < 2 or not all(c.italic for c in glyphs):
+        # 独立小框可能已被位置去重，要求原位字形仍能证实这是单独排版的词。
+        return line
+    corrected = _restore_tags(body.content, native)
+    if corrected == body.content:
+        return line
+    return line.model_copy(update={"spans": [body.model_copy(update={"content": corrected})]})
+
+
 def restore_native_lines(
     block: LayoutBlock, chars: Sequence[Char], fragments: Sequence[Sequence[Char]] = ()
 ) -> LayoutBlock:
@@ -337,6 +380,12 @@ def restore_native_lines(
                     for s in line.spans
                 ):
                     replacements[n] = line
+
+        for n, line in zip(mapped, block.lines, strict=True):
+            if n not in replacements and duplicates[n] == 1:
+                restored = _restore_inline_footnote_word(line, rows[n])
+                if restored is not line:
+                    replacements[n] = restored
 
     # 只有每个内嵌片段都进入了重建行，调用方才能收掉独立的解析块。
     if not replacements or fragment_rows - replacements.keys():
