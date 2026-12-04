@@ -20,7 +20,7 @@ from pdftr.domain.ir import Block, BlockType, Document, FormulaRef, Segment, Seg
 from pdftr.domain.text import RICH_ATOM, RICH_TAG
 from pdftr.rendering.artifacts import pdf_destination
 from pdftr.rendering.background import crop_formula
-from pdftr.rendering.links import SKIP_DESTS, PdfLink, extract_links, locate
+from pdftr.rendering.links import SKIP_DESTS, PdfLink, extract_links, locate, occurrences
 from pdftr.rendering.typeset import LINE_HEIGHTS, drop_fake_scripts, normalize_cjk_spacing, wants_indent
 from pdftr.rendering.typesetter import _NO_START, FontSet, Line, Placed, Token, Typesetter
 
@@ -678,7 +678,7 @@ def _rects(runs: list[Placed], needle: str, nth: int) -> list[pymupdf.Rect]:
     """紧凑文字 needle 第 nth 处在页面上占的矩形（跨行时每行一个）。"""
     where = [(r, i) for r, run in enumerate(runs) for i, ch in enumerate(run.text) if not ch.isspace()]
     text = "".join(runs[r].text[i] for r, i in where)
-    starts = [m.start() for m in re.finditer(re.escape(needle), text)] if needle else []
+    starts = occurrences(text, needle)
     if nth >= len(starts):
         return []
     span = where[starts[nth] : starts[nth] + len(needle)]

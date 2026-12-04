@@ -17,6 +17,7 @@ from pdftr.fusion.formula_align import (
     recover_omitted_native_math_spans,
     refine_block,
 )
+from pdftr.fusion.text_fix import restore_dropped_subscripts
 
 
 def _chars(lines: list[str], size: float = 10.0) -> list[Char]:
@@ -1147,6 +1148,70 @@ def test_recover_omitted_native_math_spans_and_negative_guards() -> None:
         ("inline_formula", "P = 1"),
         ("text", "for input"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("native", "parsed", "expected"),
+    [
+        ("For this case, Xβ=2", "For this case, X 2", "X_{β} = 2"),
+        ("or Xeβ=2, the result follows", "or the result follows", "X_{β}^{e} = 2"),
+        ("We use pβ=qβ⊗qβ here.", "We use p q q here.", r"p_{β} = q_{β} \otimes q_{β}"),
+    ],
+)
+def test_restore_partially_omitted_scripted_equation(native: str, parsed: str, expected: str) -> None:
+    chars = [
+        char.model_copy(update={"font": "MTMI", "size": 7.5, "origin_y": 10.4,
+                                "bbox": Rect.of((char.bbox.x0, 4, char.bbox.x1, 11))})
+        if char.c == "β"
+        else char.model_copy(update={"size": 7.5, "origin_y": 6.0, "bbox": Rect.of((char.bbox.x0, 0, char.bbox.x1, 7))})
+        if char.c == "e" and i > 0 and native[i - 1] == "X"
+        else char.model_copy(update={"origin_y": 9})
+        for i, char in enumerate(_chars([native]))
+    ]  # fmt: skip
+    box = Rect.of((10, 0, chars[-1].bbox.x1, 11))
+    block = LayoutBlock(
+        order=0, type=BlockType.FOOTNOTE, bbox=box,
+        lines=[LayoutLine(bbox=box, spans=[LayoutSpan(kind="text", content=parsed, bbox=box)])],
+    )  # fmt: skip
+    spans = recover_omitted_native_math_spans(block, chars).lines[0].spans
+    assert [span.content for span in spans if span.kind == "inline_formula"] == [expected]
+    assert all(span.located for span in spans)
+
+    block.lines[0].spans[0].content += " Different prose."
+    assert recover_omitted_native_math_spans(block, chars) is block
+
+
+def test_restore_math_accents_requires_original_overlap() -> None:
+    chars = _chars(["Observed v steady."])
+    i = next(i for i, char in enumerate(chars) if char.c == "v" and i > 6)
+    base = chars[i].model_copy(update={"italic": True})
+    chars[i] = base
+    mark = Char(c="˙", font="MTSYN", size=10, line=0,
+                bbox=Rect.of((base.bbox.x0 + 1, 0, base.bbox.x1 - 1, 3)))  # fmt: skip
+    chars.insert(i + 1, mark)
+    box = Rect.of((10, 0, chars[-1].bbox.x1, 10))
+    block = LayoutBlock(
+        order=0, type=BlockType.TEXT, bbox=box,
+        lines=[LayoutLine(bbox=box, spans=[LayoutSpan(kind="text", content="Observed v steady.", bbox=box)])],
+    )  # fmt: skip
+    spans = recover_omitted_native_math_spans(block, chars).lines[0].spans
+    assert [(span.kind, span.content) for span in spans] == [
+        ("text", "Observed"), ("inline_formula", r"\dot{v}"), ("text", "steady.")
+    ]  # fmt: skip
+    chars[i + 1] = mark.model_copy(update={"bbox": Rect.of((base.bbox.x1 + 1, 0, base.bbox.x1 + 4, 3))})
+    assert recover_omitted_native_math_spans(block, chars) is block
+
+
+def test_restore_only_native_dropped_subscripts() -> None:
+    chars = [
+        c.model_copy(update={"origin_y": 11, "size": 7}) if c.c == "2" else c.model_copy(update={"origin_y": 9})
+        for c in _chars(["Use ZnO2-type cells."])
+    ]
+    assert restore_dropped_subscripts("Use ZnO -type cells.", chars) == "Use ZnO<sub>2</sub>-type cells."
+    assert restore_dropped_subscripts("Use ZnO<sub>2</sub>-type cells.", chars) == "Use ZnO<sub>2</sub>-type cells."
+    assert restore_dropped_subscripts("Use TiO -type cells.", chars) == "Use TiO -type cells."
+    chars[7] = chars[7].model_copy(update={"origin_y": 9})
+    assert restore_dropped_subscripts("Use ZnO -type cells.", chars) == "Use ZnO -type cells."
 
 
 def test_clean_formula_lines_preserves_overhanging_sqrt_radical() -> None:

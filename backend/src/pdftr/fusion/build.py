@@ -53,6 +53,7 @@ from pdftr.fusion.text_fix import (
     recover_dropped_chars,
     restore_caption_label,
     restore_citation_superscripts,
+    restore_dropped_subscripts,
     script_glyph,
     strip_fake_scripts,
     text_of,
@@ -726,9 +727,19 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
                 recovered = restore_caption_label(recovered, pdf_text)
             text, replaced = choose(recovered, pdf_text)
             if cp.kind is PageKind.NATIVE and span_chars:
-                restored_sup = restore_citation_superscripts(text, span_chars)
-                if restored_sup != text:
-                    text = restored_sup
+                restored = restore_citation_superscripts(restore_dropped_subscripts(text, span_chars), span_chars)
+                if re.fullmatch(r"\d{1,3}", restored) and spans and spans[-1].line == li and spans[-1].kind == "text":
+                    # 独占一个解析片段的脚注号，用紧邻的正文基线与标点复用上标确认。
+                    prev = spans[-1]
+                    edge = min(c.bbox.center[0] for c in span_chars)
+                    before = [c for c in text_span_chars(chars, prev.bbox) if c.bbox.center[0] < edge]
+                    prefix = prev.text.rstrip()
+                    if before and search_box.x0 - prev.bbox.x1 <= 0.35 * style.font_size:
+                        note = restore_citation_superscripts(prefix + restored, [*before, *span_chars])
+                        if note == f"{prefix}<sup>{restored}</sup>":
+                            restored = note[len(prefix) :]
+                if restored != text:
+                    text = restored
                     replaced = True
             report.text_replaced += replaced or recovered != stripped
             fragments = [(text, span_chars, False)]

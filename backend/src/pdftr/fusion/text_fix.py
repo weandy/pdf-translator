@@ -436,6 +436,64 @@ def recover_dropped_chars(parser_text: str, pdf_text: str) -> str:
     return _restore_tags(parser_text, pdf_text)
 
 
+def restore_dropped_subscripts(text: str, span_chars: Sequence[Char]) -> str:
+    """只补齐与正文逐字对齐、且原生字形紧贴基字并下沉的小字。"""
+    if not span_chars or _SCRIPT.search(text):
+        return text
+    size, baseline = main_metrics(span_chars)
+    if baseline is None:
+        return text
+    glyphs = sorted(
+        (
+            ch
+            for ch in span_chars
+            if ch.upright and ch.origin_y is not None and abs(ch.origin_y - baseline) <= 0.5 * size
+            and not ch.c.isspace()
+        ),
+        key=lambda ch: ch.bbox.x0,
+    )  # fmt: skip
+    lowered = [
+        ch.size <= 0.85 * size and ch.origin_y is not None and ch.origin_y - baseline >= 0.12 * size for ch in glyphs
+    ]
+    if not any(lowered):
+        return text
+    native = [(i, c) for i, ch in enumerate(glyphs) for c in _visible(ch.c)]
+    tag_chars = {i for m in RICH_TAG.finditer(text) for i in range(m.start(), m.end())}
+    visible = [(i, c) for i, original in enumerate(text) if i not in tag_chars for c in _visible(original)]
+    if len(visible) < 5 or len(native) <= len(visible):
+        return text
+    wanted, actual = ("".join(c for _, c in chars) for chars in (visible, native))
+    changes = []
+    for op, lo, _, start, end in difflib.SequenceMatcher(None, wanted, actual, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if op != "insert" or lo == 0 or start == 0:
+            return text
+        base, first = native[start - 1][0], native[start][0]
+        value = actual[start:end]
+        if (
+            first != base + 1
+            or lowered[base]
+            or not glyphs[base].c.isalpha()
+            or glyphs[first].bbox.x0 - glyphs[base].bbox.x1 > 0.25 * size
+            or not re.fullmatch(r"\d{1,4}(?:\.\d{1,4})?|[^\W\d_]", value)
+            or not all(lowered[i] for i, _ in native[start:end])
+        ):
+            return text
+        pos = visible[lo - 1][0] + 1
+        stop = visible[lo][0] if lo < len(visible) else pos
+        if (
+            not text[pos:stop].isspace()
+            or actual[end : end + 1] not in {"-", "–", "—", ")", "]", ",", "."}
+            or glyphs[native[end][0]].bbox.x0 - glyphs[native[end - 1][0]].bbox.x1 > 0.25 * size
+        ):
+            stop = pos
+        changes.append((pos, stop, f"<sub>{value}</sub>"))
+    for lo, hi, subscript in reversed(changes):
+        text = text[:lo] + subscript + text[hi:]
+    return text
+
+
 def _glyph_superscript_flags(chars: Sequence[Char]) -> tuple[list[bool], list[int]]:
     """按视觉行判定每个非空字符是否为严格上标（字号显著缩小且基线上抬），并返回行分组号。"""
     by_line: dict[int, list[int]] = {}

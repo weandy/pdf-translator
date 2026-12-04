@@ -2037,15 +2037,26 @@ _NATIVE_MATH_SYM: dict[str, str] = {
     "∫": r"\int",
     "∞": r"\infty",
     "→": r"\to",
+    "⊗": r"\otimes",
+    "◦": r"\circ",
 }
 _OMITTED_MATH_OP_CHARS = frozenset("=·∑∫∏∈≤≥≠≈±×+−")
 _TRAILING_TEX_COMMAND = re.compile(r"\\[A-Za-z]+$")
+_RECOVERY_MATH_FONT = re.compile(rf"{MATH_FONT.pattern}|MTMI|MTSYN", re.I)
+_MATH_OPERAND = r"(?:[^\W\d_]|\d+(?:\.\d+)?)"
+_SCRIPTED_EQUATION = re.compile(rf"[^\W\d_]={_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*")
+_ACCENT_COMMANDS = {
+    **dict.fromkeys(_DOT_GLYPHS, r"\dot"),
+    **dict.fromkeys(_BAR_GLYPHS, r"\bar"),
+    **dict.fromkeys("\u0303\u02dc", r"\tilde"),
+}
 
 
 def _native_glyph_latex(ch: Char) -> str:
     if re.search(r"CMEX", ch.font, re.I) and ch.c in _CMEX_BIG_OPS:
         return _CMEX_BIG_OPS[ch.c]
-    return _NATIVE_MATH_SYM.get(ch.c, unicodedata.normalize("NFKC", ch.c))
+    latex = _NATIVE_MATH_SYM.get(ch.c, unicodedata.normalize("NFKC", ch.c))
+    return rf"\boldsymbol{{{latex}}}" if ch.bold and ch.c.isalpha() else latex
 
 
 def _native_math_run_to_latex(glyphs: Sequence[Char], *, depth: int = 0) -> str:
@@ -2119,6 +2130,105 @@ def _has_omitted_math_signal(run: Sequence[Char]) -> bool:
     )
 
 
+def _replace_math_hole(
+    span: LayoutSpan, glyphs: Sequence[Char], start: int, end: int, latex: str, *, accent: bool = False
+) -> list[LayoutSpan] | None:
+    """要求整个片段在缺口以外逐字对齐，再用确切的原生字形框补公式。"""
+    plain = RICH_TAG.sub("", span.content)
+    offsets = [(i, c) for i, ch in enumerate(plain) for c in unicodedata.normalize("NFKC", ch) if not c.isspace()]
+    wanted = "".join(c for _, c in offsets)
+    prefix = "".join(_native_letters(glyphs[:start]).split())
+    suffix = "".join(_native_letters(glyphs[end:]).split())
+    punct = ""
+    if suffix[:1] in {",", ";"} and not wanted.endswith(suffix):
+        punct, suffix = suffix[0], suffix[1:]
+    if (
+        len(prefix) + len(suffix) < 8
+        or len(prefix) + len(suffix) > len(wanted)
+        or not wanted.startswith(prefix)
+        or not wanted.endswith(suffix)
+    ):
+        return None
+    stop = len(wanted) - len(suffix)
+    retained = wanted[len(prefix) : stop]
+    native = "".join("".join(unicodedata.normalize("NFKC", c.c).split()) for c in glyphs[start:end])
+    if retained == native:
+        return None
+    remaining = iter(native)
+    supported = not (Counter(retained) - Counter(native)) if accent else all(c in remaining for c in retained)
+    if not supported:
+        return None
+    left = offsets[len(prefix) - 1][0] + 1 if prefix else 0
+    right = offsets[stop][0] if stop < len(offsets) else len(plain)
+    replacement = []
+    if prefix:
+        replacement.append(span.model_copy(update={"content": _rich_slice(span.content, 0, left),
+                                                   "bbox": _box(glyphs[:start])}))  # fmt: skip
+    replacement.append(LayoutSpan(kind="inline_formula", content=latex, bbox=_box(glyphs[start:end])))
+    if end < len(glyphs):
+        content = (punct + " " if punct else "") + _rich_slice(span.content, right, len(plain))
+        replacement.append(span.model_copy(update={"content": content, "bbox": _box(glyphs[end:])}))
+    return replacement
+
+
+def _recover_partially_omitted_math(
+    span: LayoutSpan, glyphs: Sequence[Char], space_before: Sequence[bool], size: float, baseline: float | None
+) -> list[LayoutSpan] | None:
+    scripts = [
+        c.c.isalnum()
+        and c.size <= 0.85 * size
+        and baseline is not None
+        and c.origin_y is not None
+        and abs(c.origin_y - baseline) >= 0.12 * size
+        for c in glyphs
+    ]
+    base = [i for i, script in enumerate(scripts) if not script]
+    text = "".join(glyphs[i].c for i in base)
+    for equation in _SCRIPTED_EQUATION.finditer(text):
+        start = base[equation.start()]
+        end = base[equation.end()] if equation.end() < len(base) else len(glyphs)
+        if not any(scripts[start:end]) or not any(_RECOVERY_MATH_FONT.search(c.font) for c in glyphs[start:end]):
+            continue
+        if (
+            (start and glyphs[start - 1].c.isalnum() and not space_before[start])
+            or (end < len(glyphs) and glyphs[end].c.isalnum() and not space_before[end])
+            or any(b.bbox.x0 - a.bbox.x1 > 0.8 * size for a, b in pairwise(glyphs[start:end]))
+        ):
+            continue
+        latex = _native_math_run_to_latex(glyphs[start:end])
+        if parts := _replace_math_hole(span, glyphs, start, end, latex):
+            return parts
+
+    for start, ch in enumerate(glyphs[:-1]):
+        if not ((ch.italic and ch.c.isalpha()) or ch.c == "◦"):
+            continue
+        end = start + 1
+        while end < len(glyphs):
+            mark = glyphs[end]
+            if (
+                mark.c not in _ACCENT_COMMANDS
+                or not _RECOVERY_MATH_FONT.search(mark.font)
+                or mark.bbox.x0 < ch.bbox.x0
+                or mark.bbox.x1 > ch.bbox.x1 + 0.1 * size
+                or mark.bbox.center[1] > ch.bbox.center[1] + 0.1 * size
+            ):
+                break
+            end += 1
+        if end == start + 1 or end > start + 3:
+            continue
+        if ch.c.isalpha() and (
+            (start and glyphs[start - 1].c.isalnum() and not space_before[start])
+            or (end < len(glyphs) and glyphs[end].c.isalnum() and not space_before[end])
+        ):
+            continue
+        latex = _native_glyph_latex(ch)
+        for mark in sorted(glyphs[start + 1 : end], key=lambda c: c.bbox.y0, reverse=True):
+            latex = f"{_ACCENT_COMMANDS[mark.c]}{{{latex}}}"
+        if parts := _replace_math_hole(span, glyphs, start, end, latex, accent=True):
+            return parts
+    return None
+
+
 def _recover_omitted_math_in_span(
     span: LayoutSpan, row: Sequence[Char], size: float, baseline: float | None = None
 ) -> list[LayoutSpan]:
@@ -2143,6 +2253,8 @@ def _recover_omitted_math_in_span(
             saw_space = False
     if len(vis) < 5:
         return [span]
+    if parts := _recover_partially_omitted_math(span, vis, space_before, size, baseline):
+        return parts
 
     runs: list[tuple[int, int]] = []
     idx = 0
@@ -2243,7 +2355,7 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
     """从原生正文/脚注块中切出被解析器漏抽且带显式算符的行内数学公式。"""
     if block.type not in (BlockType.TEXT, BlockType.FOOTNOTE) or not block.lines:
         return block
-    if not any(MATH_FONT.search(c.font) for c in chars):
+    if not any(_RECOVERY_MATH_FONT.search(c.font) for c in chars):
         return block
     rows = visual_lines(chars)
     centers = [statistics.median(c.bbox.center[1] for c in row) for row in rows]
@@ -2254,7 +2366,7 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
             continue
         idx = _line_row(line, chars, centers)
         row = rows[idx]
-        if not any(MATH_FONT.search(c.font) for c in row):
+        if not any(_RECOVERY_MATH_FONT.search(c.font) for c in row):
             continue
         size, baseline = main_metrics(row)
         existing = [s.bbox for s in line.spans if s.kind == "inline_formula" and s.located]

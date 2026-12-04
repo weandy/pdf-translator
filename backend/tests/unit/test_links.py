@@ -8,8 +8,9 @@ import pytest
 
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page
-from pdftr.rendering.export import export_pdf_to_path
+from pdftr.rendering.export import _rects, export_pdf_to_path
 from pdftr.rendering.links import PdfLink, _link_anchor, _text_lines, compact, extract_links, locate
+from pdftr.rendering.typesetter import Placed
 
 
 def _link(anchor: str, kind: str = "cite", block: str = "b1", y: float = 0, x: float = 0, uri: str = "") -> PdfLink:
@@ -366,3 +367,59 @@ def test_indexed_link_anchors_match_textbox_for_character_edges_lines_rotation_a
             assert _link_anchor(lines, rect) == page.get_textbox(rect, textpage=textpage).strip()
         assert _link_anchor(lines, rects[3]) == "Alpha beta gamma\nSecond line"
         assert _link_anchor(lines, rects[5]) == "示例链接"
+
+
+def test_link_anchor_drops_grazed_letters_and_punctuation() -> None:
+    lines = [
+        (
+            (0.0, 0.0, 23.0, 10.0),
+            [
+                ((0.0, 0.0, 8.0, 10.0), "x", False),
+                ((8.0, 0.0, 14.0, 10.0), "1", True),
+                ((14.0, 0.0, 20.0, 10.0), "2", True),
+                ((20.0, 0.0, 23.0, 10.0), ".", False),
+            ],
+        )
+    ]
+    assert _link_anchor(lines, pymupdf.Rect(7.5, 0, 20.3, 10)) == "12"
+
+
+def test_adjacent_reference_and_superscript_are_separate_hotspots() -> None:
+    links = [_link("2.3.", kind="subsection"), _link(".8", kind="Hfootnote", x=10)]
+    target = "见第12.3节和第2.3.<sup>8</sup>节，共8页。"
+    assert _found(locate(links, {"b1": target})) == [("2.3", 1), ("8", 0)]
+    untagged = target.replace("<sup>8</sup>", "8")
+    assert _found(locate(links, {"b1": untagged})) == [("", 0), ("", 0)]
+    assert _found(locate([_link("8", kind="figure")], {"b1": "仅见第2.3.<sup>8</sup>节。"})) == [("", 0)]
+
+
+@pytest.mark.parametrize("host", ["docs.example", "docs,example", "docs example"])
+def test_wrapped_uri_assigns_each_original_fragment(host: str) -> None:
+    uri = "https://docs.example/manual"
+    links = [_link("https://", uri=uri, x=80), _link("docs.example/manual.", uri=uri, y=10)]
+    target = f"See http://unrelated.test or https:// {host}/manual for details."
+    assert _found(locate(links, {"b1": target})) == [("https://", 0), (host.replace(" ", "") + "/manual", 0)]
+    assert _found(locate(links, {"b1": target.replace("/manual", "/other")})) == [("", 0), ("", 0)]
+
+
+def test_uri_punctuation_recovery_requires_one_complete_match() -> None:
+    uri = "https://docs.example/manual"
+    link = _link(uri + ".", uri=uri)
+    variant = uri.replace(".", ",")
+    assert _found(locate([link], {"b1": f"See {variant}."})) == [(variant, 0)]
+    assert _found(locate([link], {"b1": f"See {variant} or {variant}."})) == [("", 0)]
+    assert _found(locate([link], {"b1": f"See {variant}-other."})) == [("", 0)]
+    assert _found(locate([_link("Project page", uri=uri)], {"b1": variant})) == [("", 0)]
+
+
+def test_overlapping_figure_and_subfigure_links_use_distinct_parts() -> None:
+    main = _link("5(", kind="figure").model_copy(update={"rect": Rect.of((20, 30, 28, 40)), "dest_page": 1})
+    sub = _link("5(a)", kind="figure").model_copy(update={"rect": Rect.of((25, 30, 38, 40)), "dest_page": 2})
+    target = "见图15(a)和图5（a），另见正文（a）。"
+    assert _found(locate([main, sub], {"b1": target})) == [("5", 1), ("（a）", 0)]
+    assert _found(locate([main, sub], {"b1": "见图15(a)和正文(a)。"})) == [("", 0), ("", 0)]
+
+
+def test_export_occurrence_index_counts_overlapping_text() -> None:
+    run = Placed("ababa", 20, 40, pymupdf.Font("helv"), 10)
+    assert _rects([run], "aba", 1) == [run.span(2, 5)]

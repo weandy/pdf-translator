@@ -106,6 +106,28 @@ def test_fuse_dedupes_physical_orphan_after_linking_columns():
     assert source.continues_from is None and continuation.continues_from == source.id
 
 
+@pytest.mark.parametrize(("raised", "expected"), [(True, "<sup>15</sup>"), (False, "15")])
+def test_fuse_restores_superscript_in_separate_numeric_span(raised: bool, expected: str) -> None:
+    chars = _native_row("See the samples.15", 50, 100)
+    if raised:
+        for char in chars[-2:]:
+            char.size, char.origin_y = 7.5, 104.5
+            char.bbox = char.bbox.model_copy(update={"y0": 98, "y1": 105})
+    box = Rect.of([50, 98, chars[-1].bbox.x1, 110])
+    line = LayoutLine(
+        bbox=box,
+        spans=[
+            LayoutSpan(kind="text", content="See the samples.", bbox=Rect.of([50, 100, chars[-2].bbox.x0, 110])),
+            LayoutSpan(kind="text", content="15", bbox=Rect.of([chars[-2].bbox.x0, 98, box.x1, 110])),
+        ],
+    )
+    block = LayoutBlock(order=0, type=BlockType.TEXT, bbox=box, lines=[line])
+    page = CharPage(index=0, width=600, height=800, chars=chars)
+    doc, _ = fuse("synthetic", single_page_layout(block), [page], used_cloud=False)
+    (body,) = doc.blocks()
+    assert body.spans[-1].text == expected
+
+
 # (页, x, 基线 y, 文字)：与夹具中各行的框对应
 TEXTS = [
     (0, 52, 56, "A Synthetic Title"),

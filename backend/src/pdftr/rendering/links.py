@@ -8,7 +8,9 @@
 """
 
 import re
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import pairwise
 from pathlib import Path
 
 import pymupdf
@@ -17,12 +19,15 @@ from pydantic import BaseModel
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document
 
-VERSION = 9  # 用原文括号组或上标识别简短命名目标的数字引文
+VERSION = 10  # 排除链接框擦边纳入的字形，重建原文锚点
 _PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
 _COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
 _SPACE = re.compile(r"\s+")
 _EDGE = " \t\n[]()（）【】,，;；:：.–—-−∗*†‡\u200b\ufeff"
 _NUMBER = re.compile(r"\d+(?:[.\-–]\d+)*[a-z]?")
+_SUBFIGURE = re.compile(r"(\d+(?:[.-]\d+)*)[（(]([A-Za-z])[）)]")
+_URI_HOST = re.compile(r"https?://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/[^/?#]", re.I)
+_URI_END = re.compile(r"[.,;:!?)}\]]*(?:$|[\s。，、；：！？）】])")
 _REF_LABELS = {
     "table tab": "表{}",
     "figure fig": "图{}",
@@ -37,6 +42,7 @@ _REF_LABELS = {
     "corollary cor": "推论{}",
 }
 _REF_NAMES = {name: label for names, label in _REF_LABELS.items() for name in names.split()}
+_NUMBERED_DESTS = frozenset(_REF_NAMES) | {"subsection", "subsubsection"}
 _REF_PREFIX = re.compile(
     rf"(?:(?a:\b(?:{'|'.join(_REF_NAMES)})s?\.?)|图|表|节|式|方程|算法|附录|定理|引理|命题|定义|推论|章|例)\s*$",
     re.I,
@@ -145,6 +151,12 @@ def _char_overlap(area: _Box, box: _Box) -> tuple[bool, float, float]:
     return True, v_ov / min_h, v_ov
 
 
+def _covers_char_x(area: _Box, box: _Box) -> bool:
+    """过滤正常宽框擦到的邻字，同时保留刻意只覆盖部分字宽的窄框。"""
+    overlap = min(area[2], box[2]) - max(area[0], box[0])
+    return overlap >= min(0.2 * (box[2] - box[0]), 0.45 * (area[2] - area[0]))
+
+
 def _overlap_area(a: pymupdf.Rect, b: Rect) -> float:
     """链接框与文字块的交集面积；长 URL 跨出块边界时仍可找到主要所属块。"""
     return max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0)) * max(0.0, min(a.y1, b.y1) - max(a.y0, b.y0))
@@ -186,7 +198,7 @@ def _link_anchor(lines: list[_TextLine], rect: pymupdf.Rect) -> str:
         hits: list[tuple[_Box, str, float, float]] = []
         for box, ch, _ in chars:
             ok, ratio, v_ov = _char_overlap(area, box)
-            if ok:
+            if ok and _covers_char_x(area, box):
                 hits.append((box, ch, ratio, v_ov))
         if not hits:
             continue
@@ -312,7 +324,7 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
     return out
 
 
-def _occurrences(text: str, needle: str) -> list[int]:
+def occurrences(text: str, needle: str) -> list[int]:
     out, i = [], text.find(needle)
     while i >= 0 and needle:
         out.append(i)
@@ -324,6 +336,104 @@ def _numbers(text: str, number: str) -> list[int]:
     """text 里作为完整编号出现的 number：前后不紧挨数字，也不是小数的一部分（“et al.2026”里的句点不算）。"""
     pat = re.compile(rf"(?<!\d)(?<!\d\.){re.escape(number)}(?!\d|\.\d)")
     return [m.start() for m in pat.finditer(text)]
+
+
+def _number_positions(text: str, number: str, sup_ranges: Sequence[tuple[int, int]]) -> list[int]:
+    # 上标与正文紧贴时也各自成号，例如 2.2.<sup>5</sup> 不能当作 2.2.5。
+    boundaries = [0, *(p for bounds in sup_ranges for p in bounds), len(text)]
+    return [lo + p for lo, hi in pairwise(boundaries) for p in _numbers(text[lo:hi], number)]
+
+
+def _uri_parts(links: Sequence[PdfLink]) -> dict[int, tuple[int, int]]:
+    """只有原文锚点依次拼成整个 URI 才按注释分段定位。"""
+    groups: dict[tuple[int, str, str], list[PdfLink]] = defaultdict(list)
+    for link in links:
+        if link.block_id is not None and link.uri:
+            groups[link.page, link.block_id, link.uri].append(link)
+    result = {}
+    for (_, _, uri), group in groups.items():
+        parts: list[tuple[PdfLink, int, int]] = []
+        end = 0
+        for link in group:
+            anchor = compact(link.anchor)
+            for part in (anchor, anchor.rstrip(".,;)）")):
+                if part and uri.startswith(part, end):
+                    parts.append((link, end, end + len(part)))
+                    end += len(part)
+                    break
+            else:
+                parts = []
+                end = 0
+                if anchor and len(anchor) < len(uri) and uri.startswith(anchor):
+                    parts.append((link, 0, len(anchor)))
+                    end = len(anchor)
+            if end == len(uri):
+                if len(parts) > 1:
+                    result.update((id(item), (lo, hi)) for item, lo, hi in parts)
+                parts, end = [], 0
+    return result
+
+
+def _uri_part_candidates(
+    text: str, uri: str, lo: int, hi: int, spaced: str, offsets: Sequence[int]
+) -> list[tuple[int, str]]:
+    if positions := occurrences(text, uri):
+        return [(p + lo, uri[lo:hi]) for p in positions]
+    host = _URI_HOST.match(uri)
+    if host is None:
+        return []
+    # 只容忍域名内一个句点转成逗号或漏字；协议和完整路径必须另有原文注释证据。
+    candidates = []
+    for i in range(host.start(1), host.end(1)):
+        if uri[i] != ".":
+            continue
+        for replacement in (",", ""):
+            variant = uri[:i] + replacement + uri[i + 1 :]
+            start, stop = (lo - int(not replacement and i < lo), hi - int(not replacement and i < hi))
+            candidates.extend(
+                (p + start, variant[start:stop])
+                for p in occurrences(text, variant)
+                if start < stop and _URI_END.match(spaced, offsets[p + len(variant) - 1] + 1)
+            )
+    return candidates if len(candidates) == 1 else []
+
+
+def _subfigure_part(link: PdfLink, peers: Sequence[PdfLink]) -> tuple[str, str] | None:
+    if link.uri or link.dest_page is None:
+        return None
+    anchor = compact(link.anchor).rstrip(".,，;；")
+    match = _SUBFIGURE.fullmatch(anchor)
+    if match is None:
+        return None
+    number, letter = match.groups()
+    for other in peers:
+        if (
+            other.page == link.page
+            and other.dest_page is not None
+            and other.kind not in SKIP_DESTS
+            and (other.dest_page, other.dest_x, other.dest_top) != (link.dest_page, link.dest_x, link.dest_top)
+            and compact(other.anchor).strip(_EDGE) == number
+            and other.rect.x0 < link.rect.x0 < other.rect.x1 < link.rect.x1
+            and (overlap := other.rect.intersection(link.rect)) is not None
+            and overlap.height >= 0.5 * min(other.rect.height, link.rect.height)
+        ):
+            return number, letter
+    return None
+
+
+def _subfigure_candidates(
+    text: str, part: tuple[str, str], sup_ranges: Sequence[tuple[int, int]]
+) -> list[tuple[int, str]]:
+    number, letter = part
+    # 主图编号与子图各有独立目标；只给同一完整编号后的子图括号加热点。
+    start = len(number)
+    suffix = re.compile(rf"(?:\({re.escape(letter)}\)|（{re.escape(letter)}）)")
+    return [
+        (m.start(), m[0])
+        for p in _number_positions(text, number, sup_ranges)
+        if not _in_sup(sup_ranges, p, start)
+        if (m := suffix.match(text, p + start))
+    ]
 
 
 def _inside_delimiters(text: str, pos: int, marks: re.Pattern[str]) -> bool:
@@ -366,29 +476,38 @@ def _literal_candidates(
     """（要加链接的文字, 它在 text 里可能的位置）。"""
     if link.uri:  # 先找完整网址（链接文字可能被换行截断、带着脚注编号或句末标点），再找去掉协议的网址、链接文字
         for core in (link.uri, re.sub(r"^(?:https?://|mailto:)", "", link.uri), compact(link.anchor).rstrip(".,;)）")):
-            if core and (spots := _occurrences(text, core)):
+            if core and (spots := occurrences(text, core)):
                 return core, spots
+        if (
+            spaced is not None
+            and compact(link.anchor).rstrip(".,;)）") == link.uri
+            and (matches := _uri_part_candidates(text, link.uri, 0, len(link.uri), spaced, offsets))
+        ):
+            pos, needle = matches[0]
+            return needle, [pos]
         return "", []
     core = compact(link.anchor).strip(_EDGE)
     if not core or link.kind in SKIP_DESTS:
         return "", []
     if link.kind in _FOOTNOTE_DESTS:
         if re.fullmatch(r"\d{1,2}", core):
-            return core, [p for p in _numbers(text, core) if _in_sup(sup_ranges, p, len(core))]
+            return core, [p for p in _number_positions(text, core, sup_ranges) if _in_sup(sup_ranges, p, len(core))]
         if fn_tail := re.fullmatch(r"[A-Za-z](\d{1,2})", core):
             num = fn_tail[1]
-            return num, [p for p in _numbers(text, num) if _in_sup(sup_ranges, p, len(num))]
+            return num, [p for p in _number_positions(text, num, sup_ranges) if _in_sup(sup_ranges, p, len(num))]
         return "", []
     if core.endswith("-") and len(core) > 3:  # 行末断词（如“Rad-”），下一行的“ford et al.”是另一个链接
         core = core[:-1]
     if _NUMBER.fullmatch(core):
-        spots = _numbers(text, core)
+        spots = _number_positions(text, core, sup_ranges)
         if link.kind == "cite":
             return core, [
                 p
                 for p in spots
                 if _in_brackets(text, p) or _in_sup(sup_ranges, p, len(core)) or _has_cite_prefix(text, p)
             ]
+        if link.kind in _NUMBERED_DESTS:
+            spots = [p for p in spots if not _in_sup(sup_ranges, p, len(core))]
         if _short_numbered_ref(link.kind, core):
             words = text if spaced is None else spaced
             labelled, outside = [], []
@@ -411,13 +530,13 @@ def _literal_candidates(
     if link.kind == "cite" and (sup_tail := re.fullmatch(r"[A-Za-z](\d{1,3})", core)):
         # APS/REVTeX 等 1pt 扁平上标链接框常擦到前一个词尾字母（如 s37、O2），仅在上标区间内回退匹配数字。
         num = sup_tail[1]
-        if sup_spots := [p for p in _numbers(text, num) if _in_sup(sup_ranges, p, len(num))]:
+        if sup_spots := [p for p in _number_positions(text, num, sup_ranges) if _in_sup(sup_ranges, p, len(num))]:
             return num, sup_spots
-    spots = _occurrences(text, core)
+    spots = occurrences(text, core)
     if not spots and link.kind == "cite":  # 作者-年份引用：“et al.”可能被译成“等”，退而找姓氏
         surname = re.match(r"[A-Za-z][A-Za-z'\-]{2,}", core)
         if surname:
-            return surname.group(0), _occurrences(text, surname.group(0))
+            return surname.group(0), occurrences(text, surname.group(0))
     return core, spots
 
 
@@ -453,13 +572,24 @@ def locate(
     used: dict[str, set[tuple[int, int]]] = {}
     last: dict[str, int] = {}
     prepared = {bid: _prepare_text(raw) for bid, raw in pieces.items()}
+    ordered = sorted(out, key=lambda lk: (lk.page, round(lk.rect.y0), lk.rect.x0))
+    uri_parts = _uri_parts(ordered)
+    by_block: dict[str | None, list[PdfLink]] = defaultdict(list)
+    for link in links:
+        by_block[link.block_id].append(link)
 
-    def take(link: PdfLink, block_id: str) -> bool:
+    def take(link: PdfLink, block_id: str, subfigure: tuple[str, str] | None) -> bool:
         if block_id not in prepared:
             return False
         text, sup_ranges, spaced, offsets = prepared[block_id]
-        spots = _candidates(link, text, sup_ranges, spaced, offsets)
-        if not spots and link.whole and block_id == link.block_id and text:
+        uri_part = uri_parts.get(id(link))
+        if uri_part is not None:
+            spots = _uri_part_candidates(text, link.uri, *uri_part, spaced, offsets)
+        elif subfigure is not None:
+            spots = _subfigure_candidates(text, subfigure, sup_ranges)
+        else:
+            spots = _candidates(link, text, sup_ranges, spaced, offsets)
+        if not spots and uri_part is None and subfigure is None and link.whole and block_id == link.block_id and text:
             if link.kind == "cite" or link.kind in SKIP_DESTS or link.kind in _FOOTNOTE_DESTS:
                 return False
             if _short_numbered_ref(link.kind, compact(link.anchor).strip(_EDGE)):
@@ -472,13 +602,16 @@ def locate(
         pos, needle = next((spot for spot in free if spot[0] >= last.get(block_id, 0)), free[0])
         taken.add((pos, pos + len(needle)))
         last[block_id] = pos + len(needle)
-        link.block_id, link.text, link.nth = block_id, needle, _occurrences(text, needle).index(pos)
+        link.block_id, link.text, link.nth = block_id, needle, occurrences(text, needle).index(pos)
         return True
 
-    for link in sorted(out, key=lambda lk: (lk.page, round(lk.rect.y0), lk.rect.x0)):
-        if link.block_id is None or take(link, link.block_id):
+    for link in ordered:
+        if link.block_id is None:
+            continue
+        subfigure = _subfigure_part(link, by_block[link.block_id])
+        if take(link, link.block_id, subfigure):
             continue
         for other in (siblings or {}).get(link.block_id, []):
-            if other != link.block_id and take(link, other):
+            if other != link.block_id and take(link, other, subfigure):
                 break
     return out
