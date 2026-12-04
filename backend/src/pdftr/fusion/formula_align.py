@@ -21,7 +21,7 @@ from pdftr.domain.chars import Char
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
-from pdftr.domain.text import RICH_ATOM, RICH_TAG, is_pua
+from pdftr.domain.text import RICH_ATOM, RICH_TAG, UNIT_SYMBOL, is_pua
 from pdftr.fusion.text_fix import chars_in, main_metrics, script_glyph, text_of
 
 _FORMULA = re.compile(r"\$\$?([^$]+?)\$\$?")
@@ -1876,7 +1876,11 @@ def _trim_trailing_prose_punct(line: LayoutLine, row: Sequence[Char]) -> LayoutL
         body = _native_letters(owned[:-1])
         if _delimiters(span.content)[1] or _delimiters(body)[1]:
             continue
-        if tail.c == "." and (body[-1] in ".0123456789" or re.search(r"(?:^|[^A-Za-z])[A-Za-z]$", body)):
+        if tail.c == "." and (
+            body[-1] in ".0123456789"
+            or re.search(r"(?:^|[^A-Za-z])[A-Za-z]$", body)
+            or (span.content.rstrip().endswith("const.}") and re.search(r"(?<![A-Za-z])const$", body))
+        ):
             continue
         prev_x1 = max(c.bbox.x1 for c in owned[:-1])
         crop_limit = tail.bbox.x0 - 0.35
@@ -2202,7 +2206,10 @@ _TRAILING_TEX_COMMAND = re.compile(r"\\[A-Za-z]+$")
 _RECOVERY_MATH_FONT = re.compile(rf"{MATH_FONT.pattern}|MTMI|MTSYN|TeX-matha", re.I)
 _CALLIGRAPHIC_FONT = re.compile(r"CMSY\d+", re.I)
 _MATH_OPERAND = r"(?:[^\W\d_]|\d+(?:\.\d+)?)"
-_SCRIPTED_EQUATION = re.compile(rf"(?:∇|∂)?[^\W\d_][=<>≤≥≠≈≉≪≫]{_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*")
+_SCRIPTED_EQUATION = re.compile(
+    rf"(?:∇|∂)?[^\W\d_][=<>≤≥≠≈≉≪≫](?:(?P<constant>const\.)|{_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*)"
+)
+_RATE_UNIT = re.compile(rf"(?:{UNIT_SYMBOL})/(?:{UNIT_SYMBOL})(?![A-Za-z/])")
 _ACCENT_COMMANDS = {
     **dict.fromkeys(_DOT_GLYPHS, r"\dot"),
     **dict.fromkeys(_BAR_GLYPHS, r"\bar"),
@@ -2358,7 +2365,10 @@ def _recover_partially_omitted_math(
             or any(b.bbox.x0 - a.bbox.x1 > 0.8 * size for a, b in pairwise(glyphs[start:end]))
         ):
             continue
-        latex = _native_math_run_to_latex(glyphs[start:end])
+        expr_end = base[equation.start("constant")] if equation["constant"] else end
+        latex = _native_math_run_to_latex(glyphs[start:expr_end])
+        if constant := equation["constant"]:
+            latex += rf" \mathrm{{{constant}}}"
         if parts := _replace_math_hole(span, glyphs, start, end, latex):
             return parts
 
@@ -2389,7 +2399,7 @@ def _recover_partially_omitted_math(
             latex = f"{_ACCENT_COMMANDS[mark.c]}{{{latex}}}"
         if (
             end + 1 < len(glyphs)
-            and glyphs[end].c in {"≤", "≥", "≪", "≫"}
+            and glyphs[end].c in {"=", "≤", "≥", "≪", "≫"}
             and _RECOVERY_MATH_FONT.search(glyphs[end].font)
             and glyphs[end + 1].c.isdecimal()
             and glyphs[end].bbox.x0 - ch.bbox.x1 <= 0.5 * size
@@ -2404,6 +2414,11 @@ def _recover_partially_omitted_math(
             if number := _native_letters(glyphs[number_start:end]).rstrip("."):
                 end = number_start + len(number)
                 latex = f"{latex} {_native_glyph_latex(relation)} {number}"
+                # 只吸收与数值紧邻的完整复合单位，避免把后面的正文词和标点纳入裁图。
+                unit_end = next((i for i in range(end + 1, len(glyphs)) if space_before[i]), len(glyphs))
+                if unit := _RATE_UNIT.match(_native_letters(glyphs[end:unit_end])):
+                    end += unit.end()
+                    latex += rf"\,\mathrm{{{unit[0]}}}"
         if parts := _replace_math_hole(span, glyphs, start, end, latex, accent=True):
             return parts
     return None

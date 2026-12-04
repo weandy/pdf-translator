@@ -26,6 +26,7 @@ from pdftr.translation.batching import (
     NumberedResponseError,
     bold_problems,
     citation_problems,
+    control_character_problems,
     equation_reference_problems,
     estimate_tokens,
     italic_problems,
@@ -328,7 +329,7 @@ def _target_problems(
     next_source: str = "",
     next_target: str = "",
 ) -> list[str]:
-    if problems := _protocol_tag_problems(source, target):
+    if problems := control_character_problems(target) or _protocol_tag_problems(source, target):
         return problems
     if problems := placeholder_problems(source, target):
         return ["公式占位符不一致：" + "；".join(problems)]

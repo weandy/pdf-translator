@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from pdftr.domain.chars import Char
 from pdftr.domain.geometry import Rect
-from pdftr.domain.text import RICH_TAG, is_bad_char
+from pdftr.domain.text import ILLEGAL_CONTROL, RICH_TAG, is_bad_char
 
 MIN_SIMILARITY = 0.85
 _SCRIPT = re.compile(r"<(sub|sup)>([^<>]+)</\1>")
@@ -618,11 +618,19 @@ def _restore_tags(original: str, replacement: str) -> str:
     matcher = difflib.SequenceMatcher(None, plain, replacement, autojunk=False)
     old_to_new: dict[int, set[int]] = {}
     unchanged: set[int] = set()
-    for a, b, count in matcher.get_matching_blocks():
-        if count:
-            unchanged.update(range(a, a + count))
-            for i in range(count + 1):
-                old_to_new.setdefault(a + i, set()).add(b + i)
+    for op, a, a_end, b, b_end in matcher.get_opcodes():
+        if op == "equal":
+            unchanged.update(range(a, a_end))
+        elif not (
+            op == "replace"
+            and a_end - a == b_end - b
+            and ILLEGAL_CONTROL.fullmatch(plain[a:a_end]) is not None
+            and all(not c.isspace() and not _bad(c) for c in replacement[b:b_end])
+        ):
+            continue
+        # 原位恢复的字形也能锚定强调标签，尤其是独占片段首尾时。
+        for i in range(a_end - a + 1):
+            old_to_new.setdefault(a + i, set()).add(b + i)
     script_start: int | None = None
     script_new_start: int | None = None
     tags: list[tuple[int, str]] = []

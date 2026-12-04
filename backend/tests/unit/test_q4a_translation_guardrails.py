@@ -308,6 +308,22 @@ def _segment(
     )
 
 
+@pytest.mark.parametrize("control", ["\x00", "\x03", "\x0b", "\x0c", "\x1c", "\x1f"])
+def test_invalid_c0_output_retries_before_stripping(control):
+    segment = _segment(0, "The result converges.")
+    chat = _Chat(ChatResult(text=f"1|结果收敛。{control}"), ChatResult(text="1|结果收敛。"))
+    cache = _Cache()
+    translated, report = asyncio.run(translate([segment], chat=chat, cache=cache, ctx=DocContext()))
+    assert report.requests == 2
+    assert translated[0].target == "结果收敛。"
+    assert f"U+{ord(control):04X}" in chat.calls[1][1]
+    assert list(cache.data.values()) == ["结果收敛。"]
+
+
+def test_numbered_response_keeps_normal_layout_whitespace():
+    assert parse_numbered("1|\t结果\r\n继续。", batch_size=1) == {1: "结果继续。"}
+
+
 def test_context_uses_full_document_and_is_stable_across_retries_batches_and_cache_hits():
     other = _segment(0, "A nearby observation.")
     before = _segment(1, "Earlier sentence. <b>Dr.</b> Kim used\nEq. 3.14 and <m1/>.", page=1).model_copy(
@@ -431,7 +447,7 @@ def test_cache_key_is_deterministic_and_covers_semantic_inputs():
     seg = _segment(1, "A paragraph.")
     version = cache_key(seg, "m", {"b": "乙", "a": "甲"}, "default", reference_terms={"y": "乙", "x": "甲"})
     assert version == cache_key(seg, "m", {"a": "甲", "b": "乙"}, "default", reference_terms={"x": "甲", "y": "乙"})
-    assert VALIDATION_VERSION == 10
+    assert VALIDATION_VERSION == 11
     default = cache_key(seg, "m", {}, "default")
     keys = [
         default,

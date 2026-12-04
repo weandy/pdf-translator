@@ -3,6 +3,8 @@
 import re
 
 RICH_TAG = re.compile(r"</?(?:b|i|sup|sub)>")
+ILLEGAL_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+UNIT_SYMBOL = r"s|ms|ns|us|min|h|Hz|kHz|MHz|GHz|m|cm|mm|km|kg|g|mg|K|Pa|kPa"
 RICH_ATOM = re.compile(r"</?(?:b|i|sup|sub)>|<m[0-9]+/>|[\s\S]")
 INLINE_ABSTRACT = re.compile(r"^(?:abstract|index\s+terms|key\s*words?)\s*[.:：—–\-]\s*", re.I)
 SECTION_NUMBER = re.compile(r"^(?:[IVXLCDM]+[.)]|\d+(?:\.\d+)*[.)])\s*", re.I)
@@ -27,8 +29,8 @@ def is_pua(c: str) -> bool:
 
 
 def is_bad_char(c: str) -> bool:
-    """替换符或私用区字符：通常是 PDF 字体缺少 ToUnicode 映射，提取出来的不是真实文字。"""
-    return c == "\ufffd" or is_pua(c)
+    """替换符、私用区或非法控制字符通常是 PDF 字体缺少可靠的 Unicode 映射。"""
+    return c == "\ufffd" or ILLEGAL_CONTROL.fullmatch(c) is not None or is_pua(c)
 
 
 def _norm_ascii_word(word: str) -> str:

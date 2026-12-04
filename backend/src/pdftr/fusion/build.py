@@ -28,7 +28,7 @@ from pdftr.domain.ir import (
     Span,
 )
 from pdftr.domain.layout import LayoutBlock, LayoutResult
-from pdftr.domain.text import INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, is_pua
+from pdftr.domain.text import ILLEGAL_CONTROL, INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, is_pua
 from pdftr.fusion.align import align
 from pdftr.fusion.emphasis import bold_ranges, italic_ranges
 from pdftr.fusion.formula_align import (
@@ -42,7 +42,7 @@ from pdftr.fusion.formula_align import (
     restore_detached_integral_limits,
     visual_lines,
 )
-from pdftr.fusion.native_lines import footnote_fragments, prose_in_code_block, restore_native_lines
+from pdftr.fusion.native_lines import footnote_fragments, json_block_orders, prose_in_code_block, restore_native_lines
 from pdftr.fusion.relocate import RelocationReport, dedupe_page_blocks, relocate
 from pdftr.fusion.structure import margin_marks, split_layout
 from pdftr.fusion.style import block_style
@@ -212,6 +212,7 @@ def _fuse_relocated(
         blocks: list[Block] = []
         chart_captions: set[str] = set()
         marks = margin_marks(orphans) if cp.kind is PageKind.NATIVE else []
+        json_orders = json_block_orders(lp.blocks, orphans)
         kept_on_background: set[int] = set()
         inserted = 0
         owners = footnote_fragments(lp.blocks, per_block, linked_orders[cp.index]) if cp.kind is PageKind.NATIVE else {}
@@ -229,7 +230,9 @@ def _fuse_relocated(
         for lb, chars in sorted(zip(lp.blocks, per_block, strict=True), key=lambda pair: pair[0].order):
             if owners.get(lb.order) in restored_notes:
                 continue
-            if lb.order in restored_notes:
+            if lb.order in json_orders:
+                lb = lb.model_copy(update={"type": BlockType.CODE})
+            elif lb.order in restored_notes:
                 lb, chars = restored_notes[lb.order]
             elif cp.kind is PageKind.NATIVE:
                 lb = restore_native_lines(prose_in_code_block(lb, chars), chars)
@@ -785,6 +788,12 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
             if lb.type is BlockType.CAPTION and li == 0 and s is line.spans[0]:
                 recovered = restore_caption_label(recovered, pdf_text)
             text, replaced = choose(recovered, pdf_text)
+            if ILLEGAL_CONTROL.search(text):
+                if not RICH_TAG.sub("", ILLEGAL_CONTROL.sub("", text)).strip():
+                    continue
+                # 混入正文的未知字形只能在原页保留，避免把控制码送进翻译。
+                text = ILLEGAL_CONTROL.sub("\ufffd", text)
+                unresolved = True
             if cp.kind is PageKind.NATIVE and span_chars:
                 restored = restore_citation_superscripts(restore_dropped_subscripts(text, span_chars), span_chars)
                 if re.fullmatch(r"\d{1,3}", restored) and spans and spans[-1].line == li and spans[-1].kind == "text":

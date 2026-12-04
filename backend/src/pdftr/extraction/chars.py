@@ -1,13 +1,16 @@
 """用 PyMuPDF 提取字符级坐标与样式（S4：PyMuPDF 的坐标与 MinerU layout.json 一致）。"""
 
+import re
 from pathlib import Path
 from typing import Any, cast
 
 import pymupdf
+from pymupdf.mupdf import fz_unicode_from_glyph_name
 
 from pdftr.domain.chars import Char, CharPage
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import PageKind
+from pdftr.domain.text import ILLEGAL_CONTROL
 from pdftr.extraction.classify import classify, image_coverage, invisible_ratio
 
 _FLAG_ITALIC = 1 << 1
@@ -16,6 +19,9 @@ _FLAG_BOLD = 1 << 4
 _BOLD_NAMES = ("Bold", "Black", "Heavy", "Semibold", "SemiBold")
 # TeX-matha 的 ≉ 可能沿用旧字形名 /ff，被 PDF ToUnicode 误标为 U+FB00。
 _MATH_CHAR_MAP = {"tex-matha10": {"ﬀ": "≉"}}
+# MathTime 的斜体大写 Γ 使用专有字形名。
+_GLYPH_ALIASES = {"mtmi": {"Gamma1": "Gamma"}}
+_ENCODING_TOKENS = re.compile(r"/[^/\s\[\]]+|[0-9]+")
 
 
 def _font_is_bold(font: str) -> bool:
@@ -54,8 +60,43 @@ def _vector_swatches(page: pymupdf.Page) -> list[Rect]:
     return swatches
 
 
+def _control_glyphs(page: pymupdf.Page, font: str) -> dict[str, str]:
+    """ToUnicode 漏映射时，按当前字体资源的字形名找回被提取为控制码的字符。"""
+    doc = page.parent
+    if doc is None:
+        return {}
+    maps: list[dict[str, str]] = []
+    aliases = _GLYPH_ALIASES.get(font, {})
+    for xref, _, _, base, *_ in page.get_fonts():
+        if not xref or base.split("+", 1)[-1].lower() != font:
+            continue
+        mapping: dict[str, str] = {}
+        kind, differences = doc.xref_get_key(xref, "Encoding/Differences")
+        if kind == "array":
+            code = 256
+            for token in _ENCODING_TOKENS.findall(differences):
+                if not token.startswith("/"):
+                    code = int(token) if len(token) <= 3 else 256
+                    continue
+                if code < 32 and ILLEGAL_CONTROL.fullmatch(chr(code)):
+                    glyph = token[1:]
+                    unicode_value = fz_unicode_from_glyph_name(aliases.get(glyph, glyph))
+                    if 0 <= unicode_value <= 0x10FFFF:
+                        value = chr(unicode_value)
+                        if value.isprintable() and value != "\ufffd":
+                            mapping[chr(code)] = value
+                code += 1
+        maps.append(mapping)
+    if not maps:
+        return {}
+    # rawdict 省略字体子集前缀。同名资源有歧义时保留未知字形。
+    first, *others = maps
+    return {c: value for c, value in first.items() if all(m.get(c) == value for m in others)}
+
+
 def _page(page: pymupdf.Page) -> CharPage:
     chars: list[Char] = []
+    control_maps: dict[str, dict[str, str]] = {}
     line_no = 0
     # PyMuPDF 的类型声明把 get_text 的返回值标成 str，"rawdict" 模式实际返回 dict
     raw = cast(dict[str, Any], page.get_text("rawdict"))
@@ -71,6 +112,10 @@ def _page(page: pymupdf.Page) -> CharPage:
                 char_map = _MATH_CHAR_MAP.get(normalized_font, {})
                 for ch in span["chars"]:
                     value: str = ch["c"]
+                    if ILLEGAL_CONTROL.fullmatch(value):
+                        if normalized_font not in control_maps:
+                            control_maps[normalized_font] = _control_glyphs(page, normalized_font)
+                        value = control_maps[normalized_font].get(value, "\ufffd")
                     origin = ch.get("origin") or span.get("origin")
                     chars.append(
                         Char(

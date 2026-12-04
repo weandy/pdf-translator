@@ -172,3 +172,94 @@ def test_restores_detached_integral_limit_with_the_native_subscript() -> None:
     assert caption.source == "Energy from <m1/> matches <m2/>"
     assert caption.formulas == {"m1": r"\int_{\Omega_{1}} F\,dV", "m2": r"\Pi_p"}
     assert doc.pages[0].blocks[0].formulas[0].bbox.y1 >= chars[-1].bbox.y1
+
+
+@pytest.mark.parametrize("code", [3, 18])
+def test_recovers_math_glyph_from_font_encoding_without_tounicode(tmp_path: Path, code: int) -> None:
+    original = tmp_path / "glyph.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=300, height=150)
+        xref = page.insert_font("symb")
+        pdf.xref_set_key(xref, "BaseFont", "/MTMI")
+        pdf.xref_set_key(xref, "Encoding", f"<< /Differences [{code} /Gamma1] >>")
+        stream = pdf.get_new_xref()
+        pdf.update_object(stream, "<<>>")
+        pdf.update_stream(stream, f"BT /symb 12 Tf 20 80 Td <{code:02x}> Tj ET".encode("ascii"))
+        page.set_contents(stream)
+        pdf.save(original)
+    with pymupdf.open(original) as pdf:
+        assert str(pdf[0].get_text()).strip() == chr(code)
+    native = extract(original)[0]
+    assert [g.c for g in native.chars] == ["Γ"]
+
+
+@pytest.mark.parametrize("prefix", ["", "At a rate of "])
+def test_restores_stacked_accent_relation_and_rate_as_one_crop(prefix: str) -> None:
+    rhs, suffix = " = 350 cm/s", ", the specimen failed."
+    x = 20 + len(prefix) * 5
+    atom = _char("v", x, 60, font="MTMI").model_copy(update={"italic": True})
+    marks = [_char(mark, x + 1, y, font="MTSYN") for mark, y in (("˙", 57.5), ("¯", 60))]
+    tail = [_char(c, x + 5 + 4 * i, 60, font="MTSYN" if c == "=" else "Times-Roman") for i, c in enumerate(rhs)]
+    trailing = [_char(c, x + 5 + 4 * len(rhs) + 5 * i, 60) for i, c in enumerate(suffix)]
+    chars = [*[_char(c, 20 + i * 5, 60) for i, c in enumerate(prefix)], atom, *marks, *tail, *trailing]
+    box = Rect.of((19, 49, 280, 64))
+    layout = LayoutBlock(type=BlockType.TEXT, order=0, bbox=box,
+                         lines=[LayoutLine(bbox=box, spans=[_text(prefix + "˙v 350 cm/s" + suffix, box)])])  # fmt: skip
+    doc = _fuse([layout], CharPage(index=0, width=300, height=160, chars=chars))
+    (result,) = segment(doc)
+    assert result.source == f"{prefix}<m1/>{suffix}"
+    assert result.formulas == {"m1": r"\dot{\bar{v}} = 350\,\mathrm{cm/s}"}
+    (formula,) = doc.pages[0].blocks[0].formulas
+    assert formula.located and all(formula.bbox.contains_point(*c.bbox.center) for c in [atom, *marks, *tail])
+    assert not formula.bbox.contains_point(*trailing[0].bbox.center)
+
+
+@pytest.mark.parametrize(("rhs", "restored"), [("const.", True), ("context", False)])
+def test_scripted_calligraphic_constant_requires_a_complete_rhs(rhs: str, restored: bool) -> None:
+    left, right = "With ", " the measured force remains steady."
+    x = 20 + len(left) * 5
+    tail = f" = {rhs}{right}"
+    chars = [_char(c, 20 + i * 5, 60) for i, c in enumerate(left)]
+    chars.extend((_char("F", x, 60, font="CMSY10"), _char("k", x + 5, 62, size=7)))
+    chars.extend(_char(c, x + 9 + 5 * i, 60, font="MTSYN" if c == "=" else "Times-Roman") for i, c in enumerate(tail))
+    box = Rect.of((19, 49, 325, 65))
+    layout = LayoutBlock(
+        type=BlockType.TEXT,
+        order=0,
+        bbox=box,
+        lines=[LayoutLine(bbox=box, spans=[_text(f"{left}<sub>k</sub> {rhs}{right}", box)])],
+    )
+    doc = _fuse([layout], CharPage(index=0, width=340, height=160, chars=chars))
+    (result,) = segment(doc)
+    if restored:
+        assert result.source == f"{left}<m1/>{right}"
+        assert result.formulas == {"m1": r"\mathcal{F}_{k} = \mathrm{const.}"}
+        assert doc.pages[0].blocks[0].formulas[0].located
+    else:
+        assert not result.formulas and rhs in result.source
+
+
+@pytest.mark.parametrize("closing", [True, False])
+def test_only_complete_cross_column_json_protects_a_quoted_field(closing: bool) -> None:
+    head, tail, prose = (
+        'RESULT: {"entry": {"count": 3,',
+        '"label": "a wrapped value"',
+        "USER: Explain how the result was calculated.",
+    )
+    left = Rect.of((20, 200, 140, 215))
+    right = Rect.of((170, 35, 285, 49))
+    next_box = Rect.of((160, 81, 298, 94))
+    layout = [
+        LayoutBlock(type=kind, order=i, bbox=box, lines=[LayoutLine(bbox=box, spans=[_text(text, box)])])
+        for i, (kind, text, box) in enumerate(
+            ((BlockType.CODE, head, left), (BlockType.TEXT, tail, right), (BlockType.TEXT, prose, next_box))
+        )
+    ]
+    chars = [_char("}", 171, 59, row=1), _char("}", 171, 70, row=2)] if closing else []
+    doc = _fuse(layout, CharPage(index=0, width=320, height=250, chars=chars))
+    first, continuation, next_block = doc.pages[0].blocks
+    assert first.type is BlockType.CODE and not first.translatable
+    assert continuation.type is (BlockType.CODE if closing else BlockType.TEXT)
+    assert continuation.translatable is not closing
+    assert continuation.spans[0].text == tail
+    assert next_block.type is BlockType.TEXT and next_block.translatable

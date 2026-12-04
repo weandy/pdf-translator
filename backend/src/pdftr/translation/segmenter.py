@@ -12,7 +12,7 @@ from collections.abc import Collection, Iterable
 from pdftr.domain.document_name import paper_title_blocks
 from pdftr.domain.ids import segment_id
 from pdftr.domain.ir import Block, BlockType, Document, FormulaRef, Segment, SegmentPart, SegmentStatus, Span
-from pdftr.domain.text import INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, visible_length
+from pdftr.domain.text import INLINE_ABSTRACT, PUBLICATION_DATE, RICH_TAG, SECTION_NUMBER, UNIT_SYMBOL, visible_length
 
 # MinerU 会把序数词的上标（如 1^{st}、2^{nd}）识别成公式；模型会正确地把它译成“一阶”“二阶”，
 # 占位符随之“消失”导致校验失败（M3 实测）。这类公式还原成普通文字再翻译。
@@ -57,8 +57,7 @@ _AFFILIATION_HINT = re.compile(
 )
 BAD_SOURCE_MESSAGE = "原文包含大量异常上下标，请重新上传文档以使用新版解析"
 _UNIT = re.compile(
-    r"(?P<wrapped>\{)?\\(?:mathrm|mathbf)\{(?P<symbol>s|ms|ns|us|min|h|Hz|kHz|MHz|GHz|m|cm|mm|km|kg|g|mg|K|Pa|kPa)"
-    r"\}(?(wrapped)\})(?P<mark>[,;:.]?)"
+    rf"(?P<wrapped>\{{)?\\(?:mathrm|mathbf)\{{(?P<symbol>{UNIT_SYMBOL})\}}(?(wrapped)\}})(?P<mark>[,;:.]?)"
 )
 _LATIN_TEXT_MACRO = re.compile(r"\\(?:operatorname|mathrm|text|textrm|textit|emph)\{([^{}]+)\}")
 _LATIN_ABBR_FORMULA = re.compile(r"^(?P<open>\()?((?:e\.g\.|i\.e\.))(?P<comma>,)?$", re.I)

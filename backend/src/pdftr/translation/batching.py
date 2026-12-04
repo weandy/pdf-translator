@@ -10,10 +10,10 @@ from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 
 from pdftr.domain.ir import BlockType
-from pdftr.domain.text import RICH_TAG
+from pdftr.domain.text import ILLEGAL_CONTROL, RICH_TAG
 
 BATCH_TOKENS = 1500
-VALIDATION_VERSION = 10
+VALIDATION_VERSION = 11
 _PLACEHOLDER = re.compile(r"<m\d+/>")
 _SPACED_FORMULA_PLACEHOLDER = re.compile(r"<(m\d+)\s+/>")
 _RICH_TAG = re.compile(r"<(/?)(b|i|sup|sub)>")
@@ -107,8 +107,17 @@ _START_TRANSLATIONS = re.compile(r"^<translations\s*>\s*", re.I)
 _END_TRANSLATIONS = re.compile(r"</translations\s*>", re.I)
 
 
+def control_character_problems(text: str) -> list[str]:
+    if control := ILLEGAL_CONTROL.search(text):
+        return [f"译文包含非法控制字符 U+{ord(control[0]):04X}，请移除该字符并重新输出"]
+    return []
+
+
 def parse_numbered(text: str, *, batch_size: int | None = None, sources: Sequence[str] | None = None) -> dict[int, str]:
     """解析「编号|译文」。没有编号的行视为上一行的续行（模型偶尔会在段内换行）。"""
+    # splitlines 和 strip 会吞掉部分非法控制符，必须在拆行前检查。
+    if problems := control_character_problems(text):
+        raise NumberedResponseError(problems[0])
     out: dict[int, str] = {}
     last: int | None = None
     for raw in text.splitlines():

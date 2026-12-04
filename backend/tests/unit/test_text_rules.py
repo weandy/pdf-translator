@@ -215,3 +215,8 @@ def test_q4_shared_domain_defaults():
     assert seg.role is None
     assert seg.model_copy(update={"role": BlockType.TITLE}).role is BlockType.TITLE
     assert ChatResult(text="1|你好").compatibility_fallback is False
+
+
+def test_bad_native_control_cannot_replace_a_recognized_greek_letter():
+    assert choose("Γ-limit", "\x03-limit") == ("Γ-limit", False)
+    assert choose("<i>\x03</i>-limit", "Γ-limit") == ("<i>Γ</i>-limit", True)

@@ -232,7 +232,7 @@ def test_crop_formula_removes_top_and_left_neighbor_specks_on_real_pdf(tmp_path:
 
 
 def test_mono_export_strips_broken_named_links_and_keeps_valid_links(tmp_path: Path) -> None:
-    assert EXPORT_CACHE_VERSION == 27
+    assert EXPORT_CACHE_VERSION == 28
     orig_pdf = tmp_path / "orig.pdf"
     bg_pdf = tmp_path / "bg.pdf"
     out_mono = tmp_path / "mono.pdf"

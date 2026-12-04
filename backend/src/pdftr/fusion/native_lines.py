@@ -1,13 +1,15 @@
 """仅在原文字形能证实归属时修复解析器遗漏、拆散的正文行。"""
 
+import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from difflib import SequenceMatcher
 from itertools import pairwise
 from statistics import median
 
 from pdftr.domain.chars import Char
+from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
 from pdftr.domain.text import RICH_TAG
@@ -27,6 +29,75 @@ _DIALOGUE_START = re.compile(r"^\s*(?:user|assistant|human|question|answer)\s*:\
 _SPEAKER = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:\s*")
 _EXERCISE = re.compile(r"^(?:solve|find|derive|calculate|compute|evaluate|prove|determine|what|how|why)\b", re.I)
 _MONOSPACE = re.compile(r"mono|courier|typewriter|nimbusmon", re.I)
+
+
+_JSON_START = re.compile(r"(?:(?:[A-Za-z][\w.-]*):[ \t]*)?(?=[{\[])")
+_JSON_FIELD = re.compile(r'"(?:[^"\\]|\\.)*"\s*:')
+_JSON_CLOSING = re.compile(r"[\]},]+")
+
+
+def _json_text(block: LayoutBlock) -> str:
+    if block.type not in (BlockType.TEXT, BlockType.CODE) or block.discarded:
+        return ""
+    if block.content is not None:
+        return " ".join(block.content.splitlines()).strip()
+    if any(s.kind != "text" for line in block.lines for s in line.spans):
+        return ""
+    return " ".join("".join(s.content for s in line.spans).strip() for line in block.lines).strip()
+
+
+def _json_closures(block: LayoutBlock, rows: Sequence[tuple[Rect, str, float]]) -> list[str]:
+    """只接上同栏紧随的原生括号行，解析器可能没有为它们返回块。"""
+    endings: list[str] = []
+    bottom = block.bbox.y1
+    for box, text, size in rows:
+        if block.bbox.x0 - 0.5 * size <= box.x0 <= block.bbox.x1 and -0.15 * size <= box.y0 - bottom <= size:
+            endings.append((endings[-1] if endings else "") + text)
+            bottom = box.y1
+    return endings
+
+
+def _valid_json(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), (dict, list))
+    except (ValueError, RecursionError):
+        return False
+
+
+def json_block_orders(blocks: Sequence[LayoutBlock], orphans: Sequence[Char]) -> set[int]:
+    """仅在完整 JSON 可解析时，保护跨块的结构化内容。"""
+    ordered = sorted(blocks, key=lambda b: b.order)
+    texts = [_json_text(block) for block in ordered]
+    heads = [
+        (i, m.end()) for i, text in enumerate(texts) if (m := _JSON_START.match(text)) and _JSON_FIELD.search(text)
+    ]
+    if not heads:
+        return set()
+    by_line: dict[int, list[Char]] = defaultdict(list)
+    for ch in orphans:
+        if ch.upright and ch.c.strip():
+            by_line[ch.line].append(ch)
+    rows = []
+    for glyphs in by_line.values():
+        if _JSON_CLOSING.fullmatch(text := "".join(c.c for c in glyphs)):
+            rows.append((_box(glyphs), text, glyphs[0].size))
+    rows.sort(key=lambda row: row[0].y0)
+
+    protected: set[int] = set()
+    for start, offset in heads:
+        payload = texts[start][offset:]
+        for end in range(start, len(ordered)):
+            if end > start:
+                tail = texts[end]
+                if not (_JSON_FIELD.match(tail) or tail.startswith(("{", "[", "}", "]", ","))):
+                    break
+                payload += " " + tail
+            if _valid_json(payload) or any(
+                _valid_json(payload + close) for close in _json_closures(ordered[end], rows)
+            ):
+                protected.update(b.order for b in ordered[start : end + 1])
+                break
+    return protected
 
 
 def _prose_or_equation(line: str) -> bool:
