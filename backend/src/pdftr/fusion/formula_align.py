@@ -2183,6 +2183,10 @@ _NATIVE_MATH_SYM: dict[str, str] = {
     "⊤": r"\top",
     "≠": r"\neq",
     "≈": r"\approx",
+    "≉": r"\not\approx",
+    "∇": r"\nabla",
+    "Ω": r"\Omega",
+    "η": r"\eta",
     "∈": r"\in",
     "±": r"\pm",
     "∑": r"\sum",
@@ -2195,9 +2199,10 @@ _NATIVE_MATH_SYM: dict[str, str] = {
 }
 _OMITTED_MATH_OP_CHARS = frozenset("=·∑∫∏∈≤≥≠≈±×+−")
 _TRAILING_TEX_COMMAND = re.compile(r"\\[A-Za-z]+$")
-_RECOVERY_MATH_FONT = re.compile(rf"{MATH_FONT.pattern}|MTMI|MTSYN", re.I)
+_RECOVERY_MATH_FONT = re.compile(rf"{MATH_FONT.pattern}|MTMI|MTSYN|TeX-matha", re.I)
+_CALLIGRAPHIC_FONT = re.compile(r"CMSY\d+", re.I)
 _MATH_OPERAND = r"(?:[^\W\d_]|\d+(?:\.\d+)?)"
-_SCRIPTED_EQUATION = re.compile(rf"[^\W\d_]={_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*")
+_SCRIPTED_EQUATION = re.compile(rf"(?:∇|∂)?[^\W\d_][=<>≤≥≠≈≉≪≫]{_MATH_OPERAND}(?:[+−·×⊗]{_MATH_OPERAND})*")
 _ACCENT_COMMANDS = {
     **dict.fromkeys(_DOT_GLYPHS, r"\dot"),
     **dict.fromkeys(_BAR_GLYPHS, r"\bar"),
@@ -2208,8 +2213,10 @@ _ACCENT_COMMANDS = {
 def _native_glyph_latex(ch: Char) -> str:
     if re.search(r"CMEX", ch.font, re.I) and ch.c in _CMEX_BIG_OPS:
         return _CMEX_BIG_OPS[ch.c]
+    if ch.c.isascii() and ch.c.isupper() and _CALLIGRAPHIC_FONT.fullmatch(ch.font):
+        return rf"\mathcal{{{ch.c}}}"
     latex = _NATIVE_MATH_SYM.get(ch.c, unicodedata.normalize("NFKC", ch.c))
-    return rf"\boldsymbol{{{latex}}}" if ch.bold and ch.c.isalpha() else latex
+    return rf"\boldsymbol{{{latex}}}" if ch.bold and ch.c.isalnum() else latex
 
 
 def _native_math_run_to_latex(glyphs: Sequence[Char], *, depth: int = 0) -> str:
@@ -2275,6 +2282,9 @@ def _native_math_run_to_latex(glyphs: Sequence[Char], *, depth: int = 0) -> str:
 
 
 def _has_omitted_math_signal(run: Sequence[Char]) -> bool:
+    if len(run) == 1:
+        ch = run[0]
+        return ch.c.isascii() and ch.c.isupper() and _CALLIGRAPHIC_FONT.fullmatch(ch.font) is not None
     if len(run) < 3:
         return False
     return any(
@@ -2449,6 +2459,11 @@ def _recover_omitted_math_in_span(
     cur_glyph_idx = 0
     pending_prefix = ""
 
+    def append_text(content: str, lo: int, hi: int) -> None:
+        remaining = span.model_copy(update={"content": content, "bbox": _box(vis[lo:hi])})
+        spans.extend(_recover_partially_omitted_math(remaining, vis[lo:hi], space_before[lo:hi], size, baseline)
+                     or [remaining])  # fmt: skip
+
     for ms, me in runs:
         if ms < cur_glyph_idx:
             continue
@@ -2504,7 +2519,7 @@ def _recover_omitted_math_in_span(
         if left_punct and not RICH_TAG.sub("", left_content).rstrip().endswith(left_punct):
             left_content += left_punct
         if RICH_TAG.sub("", left_content).strip():
-            spans.append(span.model_copy(update={"content": left_content, "bbox": _box(left_glyphs)}))
+            append_text(left_content, cur_glyph_idx, ms)
         spans.append(LayoutSpan(kind="inline_formula", content=latex, bbox=_box(math_glyphs), located=True))
         cur_text_pos = gap_end
         cur_glyph_idx = me
@@ -2517,7 +2532,7 @@ def _recover_omitted_math_in_span(
         rest_content = pending_prefix + rest_content
     rest_glyphs = vis[cur_glyph_idx:]
     if RICH_TAG.sub("", rest_content).strip() and rest_glyphs:
-        spans.append(span.model_copy(update={"content": rest_content, "bbox": _box(rest_glyphs)}))
+        append_text(rest_content, cur_glyph_idx, len(vis))
     return spans
 
 
@@ -2545,7 +2560,18 @@ def recover_omitted_native_math_spans(block: LayoutBlock, chars: Sequence[Char])
         added: list[int] = []
         for span in line.spans:
             if span.kind == "text" and span.located:
-                parts = _recover_omitted_math_in_span(span, available, size, baseline)
+                # 宽文本框偶尔罩住独立短片段。对齐缺字时只用本片段独占的字形。
+                siblings = [
+                    s.bbox
+                    for s in line.spans
+                    if s.kind == "text"
+                    and s is not span
+                    and s.located
+                    and s.bbox.width < span.bbox.width
+                    and span.bbox.intersection(s.bbox)
+                ]
+                own = [c for c in available if not any(b.contains_point(*c.bbox.center, 1) for b in siblings)]
+                parts = _recover_omitted_math_in_span(span, own, size, baseline)
                 if len(parts) > 1 or parts[0] is not span:
                     added.extend(k for k, part in enumerate(parts, len(spans)) if part.kind == "inline_formula")
                 spans.extend(parts)
@@ -2683,6 +2709,79 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
                     index += 1
         lines.extend(finish(row) for row in refined.lines)
     return block.model_copy(update={"lines": lines})
+
+
+_INTEGRAL_HEAD = re.compile(r"^\\(?:i{1,3}nt|oint)\b\s*(?:\\(?:no)?limits\b\s*)?")
+
+
+def restore_detached_integral_limits(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBlock:
+    """把被误拆成小字行的积分域归回唯一相邻积分，使用实际字形框补全裁图。"""
+    if len(block.lines) < 2 or not any(
+        span.kind == "inline_formula" and _INTEGRAL_HEAD.match(span.content)
+        for line in block.lines for span in line.spans
+    ):  # fmt: skip
+        return block
+    rows = [row for row in visual_lines(chars) if any(c.c.strip() for c in row)]
+    if not rows:
+        return block
+    centers = [statistics.median(c.bbox.center[1] for c in row) for row in rows]
+    lines = block.lines.copy()
+    consumed: set[int] = set()
+    for i, fragment in enumerate(lines):
+        if len(fragment.spans) != 1 or fragment.spans[0].kind != "text":
+            continue
+        literal = "".join(RICH_TAG.sub("", fragment.spans[0].content).split())
+        if not literal or len(literal) > 8 or not literal.isalnum():
+            continue
+        row = rows[_line_row(fragment, chars, centers)]
+        glyphs = [c for c in row if c.c.strip() and fragment.bbox.x0 - 1 <= c.bbox.center[0] <= fragment.bbox.x1 + 1]
+        if not glyphs or len(glyphs) > 8 or not all(c.c.isalnum() for c in glyphs):
+            continue
+        native = "".join(c.c for c in glyphs)
+        if not native.startswith(literal):
+            continue
+        bounds = _box(glyphs)
+        limit_size, limit_base = main_metrics(glyphs)
+        if limit_base is None:
+            continue
+        candidates = []
+        for j in (i - 1, i + 1):
+            if j < 0 or j >= len(lines):
+                continue
+            host = lines[j]
+            host_row = rows[_line_row(host, chars, centers)]
+            size, baseline = main_metrics(host_row)
+            if baseline is None or limit_size > 0.85 * size or bounds.width > 2.5 * size:
+                continue
+            delta = limit_base - baseline
+            if not 0.55 * size <= abs(delta) <= 1.55 * size:
+                continue
+            marker = "_" if delta > 0 else "^"
+            for k, span in enumerate(host.spans):
+                match = _INTEGRAL_HEAD.match(span.content) if span.kind == "inline_formula" and span.located else None
+                if (
+                    match
+                    and not span.content[match.end() :].startswith(("_", "^"))
+                    and span.bbox.x0 - 0.6 * size <= bounds.x0 <= span.bbox.x0 + 0.6 * size
+                    and bounds.x1 <= span.bbox.x1
+                ):
+                    candidates.append((j, k, match.end(), marker))
+        if len(candidates) != 1:
+            continue
+        j, k, split, marker = candidates[0]
+        host = lines[j]
+        spans = host.spans.copy()
+        formula = spans[k]
+        limit = _native_math_run_to_latex(glyphs)
+        latex = f"{formula.content[:split].rstrip()}{marker}{{{limit}}} {formula.content[split:]}"
+        spans[k] = formula.model_copy(update={"content": latex, "bbox": _union_box(formula.bbox, bounds)})
+        lines[j] = host.model_copy(update={"spans": spans})
+        consumed.add(i)
+    return (
+        block.model_copy(update={"lines": [line for i, line in enumerate(lines) if i not in consumed]})
+        if consumed
+        else block
+    )
 
 
 _SCRIPTS = re.compile(r"<(sup|sub)>([^<>]+)</\1>")

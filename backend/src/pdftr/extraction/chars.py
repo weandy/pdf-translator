@@ -14,6 +14,8 @@ _FLAG_ITALIC = 1 << 1
 _FLAG_BOLD = 1 << 4
 # Medium 是常规字重（项目生成的黑体文件也使用这个名字），不能按粗体处理。
 _BOLD_NAMES = ("Bold", "Black", "Heavy", "Semibold", "SemiBold")
+# TeX-matha 的 ≉ 可能沿用旧字形名 /ff，被 PDF ToUnicode 误标为 U+FB00。
+_MATH_CHAR_MAP = {"tex-matha10": {"ﬀ": "≉"}}
 
 
 def _font_is_bold(font: str) -> bool:
@@ -36,6 +38,22 @@ def extract(pdf: Path) -> list[CharPage]:
     return pages
 
 
+def _vector_swatches(page: pymupdf.Page) -> list[Rect]:
+    """提取可能成对出现的图例短线和色块，保留与文字同坐标系的边界。"""
+    swatches = []
+    for path in page.get_cdrawings() or ():
+        items = path["items"]
+        if len(items) != 1:
+            continue
+        rect = Rect.of(path["rect"])
+        if 4 <= rect.width <= 72 and (
+            (items[0][0] == "l" and path.get("color") is not None and rect.height <= 0.75)
+            or (items[0][0] in {"re", "qu"} and path.get("fill") is not None and 1.5 <= rect.height <= 16)
+        ):
+            swatches.append(rect)
+    return swatches
+
+
 def _page(page: pymupdf.Page) -> CharPage:
     chars: list[Char] = []
     line_no = 0
@@ -50,11 +68,13 @@ def _page(page: pymupdf.Page) -> CharPage:
                 normalized_font = font.lower()
                 bold = bool(span["flags"] & _FLAG_BOLD) or _font_is_bold(font)
                 italic = bool(span["flags"] & _FLAG_ITALIC) or _font_is_italic(normalized_font)
+                char_map = _MATH_CHAR_MAP.get(normalized_font, {})
                 for ch in span["chars"]:
+                    value: str = ch["c"]
                     origin = ch.get("origin") or span.get("origin")
                     chars.append(
                         Char(
-                            c=ch["c"],
+                            c=char_map.get(value, value),
                             bbox=Rect.of(ch["bbox"]),
                             font=font,
                             size=span["size"],
@@ -78,6 +98,7 @@ def _page(page: pymupdf.Page) -> CharPage:
         kind=kind,
         has_images=coverage > 0,
         chars=[] if kind is PageKind.SCANNED else chars,  # 扫描页的隐形 OCR 文字不可靠，一律用解析服务的识别结果
+        vector_swatches=_vector_swatches(page) if kind is PageKind.NATIVE else [],
     )
 
 

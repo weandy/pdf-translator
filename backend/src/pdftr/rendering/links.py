@@ -8,6 +8,7 @@
 """
 
 import re
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import pairwise
@@ -19,40 +20,53 @@ from pydantic import BaseModel
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document
 
-VERSION = 11  # 重建引用与相邻译段的链接定位
+VERSION = 12  # 提取原生引用类别并据此定位译文编号
 _PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
 _COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
 _SPACE = re.compile(r"\s+")
 _EDGE = " \t\n[]()（）【】,，;；:：.–—-−∗*†‡\u200b\ufeff"
-_NUMBER = re.compile(r"\d+(?:[.\-–]\d+)*[a-z]?")
+_NUMBER_ID = r"\d+(?:[.\-–]\d+)*[a-z]?"
+_NUMBER = re.compile(_NUMBER_ID, re.I)
 _EQUATION_ANCHOR = re.compile(r"[（(](\d+(?:\.\d+)*[a-z]?)[）)]")
 _ET_AL = re.compile(r"([A-Z][A-Za-z'’\-]+(?:\s+[A-Z][A-Za-z'’\-]+)*)\s+et\s+al\.?")
 _SUBFIGURE = re.compile(r"(\d+(?:[.-]\d+)*)[（(]([A-Za-z])[）)]")
 _URI_HOST = re.compile(r"https?://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/[^/?#]", re.I)
 _URI_END = re.compile(r"[.,;:!?)}\]]*(?:$|[\s。，、；：！？）】])")
 _REF_LABELS = {
-    "table tab": "表{}",
-    "figure fig": "图{}",
-    "section sec": "第{}节|{}节|节{}",
-    "algorithm alg": "算法{}",
-    "equation eq": "公式{}|方程{}|式{}",
-    "appendix app": "附录{}",
-    "theorem thm": "定理{}",
-    "lemma": "引理{}",
-    "proposition prop": "命题{}",
-    "definition def": "定义{}",
-    "corollary cor": "推论{}",
+    "table tab": "表",
+    "figure fig": "图",
+    "section sec sect subsection subsubsection chapter": "节 章",
+    "algorithm alg": "算法",
+    "equation eq": "公式 方程 式",
+    "appendix app": "附录",
+    "theorem thm": "定理",
+    "lemma": "引理",
+    "proposition prop": "命题",
+    "definition def": "定义",
+    "corollary cor": "推论",
+    "example ex": "例",
 }
-_REF_NAMES = {name: label for names, label in _REF_LABELS.items() for name in names.split()}
-_NUMBERED_DESTS = frozenset(_REF_NAMES) | {"subsection", "subsubsection"}
+_REF_NAMES = {
+    name: english.split()[0] for english, chinese in _REF_LABELS.items() for name in (english + " " + chinese).split()
+}
+_REF_WORDS = "|".join(name for name in _REF_NAMES if name.isascii())
 _REF_PREFIX = re.compile(
-    rf"(?:(?a:\b(?:{'|'.join(_REF_NAMES)})s?\.?)|图|表|节|式|方程|算法|附录|定理|引理|命题|定义|推论|章|例)\s*$",
+    rf"(?:(?a:\b(?P<en>{_REF_WORDS})s?\.?)|(?P<zh>{'|'.join(n for n in _REF_NAMES if not n.isascii())}))"
+    r"\s*(?:[（(]\s*)?$",
     re.I,
 )
 _REF_SUFFIX = re.compile(r"\s*[章节]")
+_REF_CLOSE = re.compile(r"\s*[)）]")
+_REF_NUMBER_TAIL = re.compile(r"[A-Za-z0-9]|[.–-]\d")
 _SQUARE_BRACKETS = re.compile(r"[\[\]［］]")
 _PARENTHESES = re.compile(r"[()（）]")
-_REF_ANCHOR = re.compile(rf"({'|'.join(_REF_NAMES)})\.?(\d+(?:[.-]\d+)*[a-z]?|[A-Z](?:\.\d+)*)", re.I)
+_REFERENCE_ID = rf"{_NUMBER_ID}|[A-Z](?:\.\d+)*"
+_REF_SERIES = re.compile(
+    rf"(?<![\d.])(?:[（(]?\s*(?:{_REFERENCE_ID})\s*[）)]?(?:\s*[,，、]\s*|\s+(?:and|or|to)\s+|\s*[和与及至–—]\s*))+$",
+    re.I,
+)
+_SUBFIGURE_LETTER = re.compile(r"[a-z](?![A-Za-z0-9])", re.I)
+_REF_ANCHOR = re.compile(rf"({_REF_WORDS})s?\.?[（(]?({_REFERENCE_ID})", re.I)
 _LABELS = "图表节式算法附录定理引理推论定义章例"  # 中文译文里图表、章节编号前面的字
 SKIP_DESTS = ("page",)  # 页码跳转：编号很短，译文里容易配错，不加
 _FOOTNOTE_DESTS = frozenset({"Hfootnote", "footnote"})  # 脚注仅在 <sup> 上标区间内精准匹配 1-2 位编号
@@ -272,6 +286,31 @@ def _short_named_citation(lines: list[_TextLine], rect: pymupdf.Rect, number: st
     return False
 
 
+def _reference_prefix(text: str, end: int) -> tuple[str, int] | None:
+    match = _REF_PREFIX.search(text, 0, end)
+    return (_REF_NAMES[(match["en"] or match["zh"]).casefold()], match.start()) if match else None
+
+
+def _source_reference_kind(lines: list[_TextLine], rect: pymupdf.Rect, number: str) -> str:
+    """有的链接框只覆盖数字，引用类别须从同一原生行的邻字确认。"""
+    area = (rect.x0, rect.y0, rect.x1, rect.y1)
+    kinds: set[str] = set()
+    for bounds, chars in lines:
+        if not _overlaps(area, bounds):
+            continue
+        text = "".join(ch for _, ch, _ in chars)
+        for start in _numbers(text, number):
+            end = start + len(number)
+            if not all(
+                not sup and _char_overlap(area, box)[0] and _covers_char_x(area, box)
+                for box, _, sup in chars[start:end]
+            ):
+                continue
+            if label := _label_at(text, start, end):
+                kinds.add(label[0])
+    return next(iter(kinds)) if len(kinds) == 1 else ""
+
+
 def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[PdfLink]:
     """读出原文 PDF 的全部链接；translated：被替换成译文的块 id（这些块里的链接要在译文里重新定位）。"""
     ids = set(translated)
@@ -297,6 +336,14 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                     core.isdecimal() and kind.casefold() == f"r{core}" and _short_named_citation(lines, r, core)
                 ):
                     kind = "cite"
+                elif (
+                    raw["kind"] != pymupdf.LINK_URI
+                    and kind.casefold() not in _REF_NAMES
+                    and kind not in SKIP_DESTS
+                    and kind not in _FOOTNOTE_DESTS
+                    and _NUMBER.fullmatch(core)
+                ):
+                    kind = _source_reference_kind(lines, r, core) or kind
                 link = PdfLink(page=page_no, rect=Rect(x0=r.x0, y0=r.y0, x1=r.x1, y1=r.y1),
                                anchor=anchor, kind=kind)  # fmt: skip
                 if raw["kind"] == pymupdf.LINK_URI:
@@ -512,8 +559,6 @@ def _literal_candidates(
                 for p in spots
                 if _in_brackets(text, p) or _in_sup(sup_ranges, p, len(core)) or _has_cite_prefix(text, p)
             ]
-        if link.kind in _NUMBERED_DESTS:
-            spots = [p for p in spots if not _in_sup(sup_ranges, p, len(core))]
         if _short_numbered_ref(link.kind, core):
             words = text if spaced is None else spaced
             labelled, outside = [], []
@@ -557,24 +602,82 @@ def _literal_candidates(
     return core, spots
 
 
-def _candidates(
+def _reference_spec(link: PdfLink) -> tuple[str, str] | None:
+    if link.uri or link.kind == "cite" or link.kind in _FOOTNOTE_DESTS or link.kind in SKIP_DESTS:
+        return None
+    core = compact(link.anchor).strip(_EDGE)
+    kind = _REF_NAMES.get(link.kind.casefold())
+    if ref := _REF_ANCHOR.fullmatch(core):
+        return kind or _REF_NAMES[ref[1].casefold()], ref[2]
+    if kind and re.fullmatch(_REFERENCE_ID, core):
+        return kind, core
+    return None
+
+
+def _label_at(spaced: str, start: int, end: int) -> tuple[str, int, int] | None:
+    if prefix := _reference_prefix(spaced, start):
+        category, left = prefix
+        if spaced[left:start].rstrip().endswith(("(", "（")) and (closer := _REF_CLOSE.match(spaced, end)):
+            end = closer.end()
+        return category, left, end
+    if suffix := _REF_SUFFIX.match(spaced, end):
+        left = start
+        while left and spaced[left - 1].isspace():
+            left -= 1
+        if left and spaced[left - 1] == "第":
+            left -= 1
+        return "section", left, suffix.end()
+    # 并列引用共用一个类别词，后号的热点只覆盖自己的编号。
+    if (series := _REF_SERIES.search(spaced, max(0, start - 64), start)) and (
+        prefix := _reference_prefix(spaced, series.start())
+    ):
+        return prefix[0], start, end
+    return None
+
+
+def _reference_candidates(
     link: PdfLink,
-    text: str,
-    sup_ranges: Sequence[tuple[int, int]],
-    spaced: str | None = None,
-    offsets: Sequence[int] = (),
+    reference: tuple[str, str],
+    prepared: tuple[str, list[tuple[int, int]], str, list[int]],
+    *,
+    bare: bool,
 ) -> list[tuple[int, str]]:
-    core, positions = _literal_candidates(link, text, sup_ranges, spaced, offsets)
-    ref = _REF_ANCHOR.fullmatch(core) if not link.uri and link.kind != "cite" else None
-    if not ref:
-        return [(p, core) for p in positions]
-    # 原样定位优先，英文和中文都须吃完整编号，不能把 5 配到 50 或 5.1。
-    number = rf"(?<![0-9])(?<!\d\.){re.escape(ref[2])}(?![0-9A-Za-z]|[.-]\d)"
-    exact = re.compile(re.escape(core[: ref.start(2)]) + number)
-    if matches := [(m.start(), m[0]) for m in exact.finditer(text)]:
-        return matches
-    pattern = _REF_NAMES[ref[1].lower()].replace("{}", number)
-    return [(m.start(), m[0]) for m in re.finditer(pattern, text)]
+    category, number = reference
+    text, sup_ranges, spaced, offsets = prepared
+    core = compact(link.anchor).strip(_EDGE)
+    full_label = _REF_ANCHOR.fullmatch(core) is not None
+    parenthesized = _EQUATION_ANCHOR.fullmatch(compact(link.anchor)) is not None
+    matches = []
+    for pos in _number_positions(text, number, sup_ranges):
+        if _in_sup(sup_ranges, pos, len(number)) or _inside_delimiters(text, pos, _SQUARE_BRACKETS):
+            continue
+        start, end = offsets[pos], offsets[pos + len(number) - 1] + 1
+        label = _label_at(spaced, start, end)
+        if label and label[0] != category:
+            continue
+        # 源注释可以只覆盖 Fig. 6a 的主图编号。须有同类前缀，且后面只紧接一个面板字母。
+        panel = not full_label and category == "figure" and label and _SUBFIGURE_LETTER.match(spaced, end)
+        if (
+            not panel
+            and (tail := _REF_NUMBER_TAIL.match(spaced, end))
+            and not _in_sup(sup_ranges, pos + len(number) + len(tail[0]) - 1, 1)
+        ):
+            continue
+        brackets = text[pos - 1 : pos + len(number) + 1] if pos else ""
+        parens_match = parenthesized and _EQUATION_ANCHOR.fullmatch(brackets) is not None
+        if bare:
+            if label or full_label or (parenthesized and not parens_match):
+                continue
+            if not parenthesized and _inside_delimiters(text, pos, _PARENTHESES):
+                continue
+        elif label is None:
+            continue
+        if full_label and label:
+            lo, hi = bisect_left(offsets, label[1]), bisect_left(offsets, label[2])
+            matches.append((lo, text[lo:hi]))
+        else:
+            matches.append((pos, number))
+    return matches
 
 
 def locate(
@@ -606,6 +709,8 @@ def locate(
         subfigure: tuple[str, str] | None,
         *,
         moved: tuple[int, str] | None = None,
+        reference: tuple[str, str] | None = None,
+        bare: bool = False,
     ) -> bool:
         if block_id not in prepared:
             return False
@@ -617,9 +722,15 @@ def locate(
             spots = _uri_part_candidates(text, link.uri, *uri_part, spaced, offsets)
         elif subfigure is not None:
             spots = _subfigure_candidates(text, subfigure, sup_ranges)
+        elif reference is not None:
+            spots = _reference_candidates(link, reference, prepared[block_id], bare=bare)
         else:
-            spots = _candidates(link, text, sup_ranges, spaced, offsets)
-        if not spots and uri_part is None and subfigure is None and link.whole and block_id == link.block_id and text:
+            needle, positions = _literal_candidates(link, text, sup_ranges, spaced, offsets)
+            spots = [(p, needle) for p in positions]
+        if (
+            not spots and uri_part is None and subfigure is None and reference is None
+            and link.whole and block_id == link.block_id and text
+        ):  # fmt: skip
             if link.kind == "cite" or link.kind in SKIP_DESTS or link.kind in _FOOTNOTE_DESTS:
                 return False
             if _short_numbered_ref(link.kind, compact(link.anchor).strip(_EDGE)):
@@ -640,12 +751,14 @@ def locate(
         if link.block_id is None:
             continue
         subfigure = _subfigure_part(link, by_block[link.block_id])
-        if take(link, link.block_id, subfigure):
+        reference = _reference_spec(link) if subfigure is None else None
+        blocks = [link.block_id, *(b for b in (siblings or {}).get(link.block_id, []) if b != link.block_id)]
+        if any(take(link, bid, subfigure, reference=reference) for bid in blocks):
             continue
-        if not any(
-            other != link.block_id and take(link, other, subfigure) for other in (siblings or {}).get(link.block_id, [])
-        ):
-            pending.append(link)
+        # 译文按块分配时编号可能换栏。先查整段的同类前缀，再退回无类别的编号。
+        if reference is not None and any(take(link, bid, None, reference=reference, bare=True) for bid in blocks):
+            continue
+        pending.append(link)
     if adjacent and sources:
         moves: dict[tuple[str, int, str], list[PdfLink]] = defaultdict(list)
         for link in pending:
@@ -661,6 +774,10 @@ def locate(
                 for bid in adjacent.get(link.block_id, ())
                 if bid in prepared and not _equation_spots(number, compact(sources.get(bid, "")))
                 for pos, word in _equation_spots(number, prepared[bid][0])
+                if (
+                    (label := _reference_prefix(prepared[bid][2], prepared[bid][3][pos + 1])) is None
+                    or label[0] == "equation"
+                )
             ]
             if len(spots) == 1:
                 moves[spots[0]].append(link)

@@ -39,6 +39,7 @@ from pdftr.fusion.formula_align import (
     promote_native_math_spans,
     recover_omitted_native_math_spans,
     refine_block,
+    restore_detached_integral_limits,
     visual_lines,
 )
 from pdftr.fusion.native_lines import footnote_fragments, prose_in_code_block, restore_native_lines
@@ -245,6 +246,8 @@ def _fuse_relocated(
                 recovered = recover_omitted_native_math_spans(lb, chars)
                 if recovered is not lb:
                     lb = clean_formula_lines(recovered, chars)
+            if cp.kind is PageKind.NATIVE and chars:
+                lb = restore_detached_integral_limits(lb, chars)
             first = len(blocks)
             pieces, matched = split_layout(lb, chars, marks, cp.width)
             if matched:
@@ -265,7 +268,7 @@ def _fuse_relocated(
         if kept_on_background:
             orphans = [c for c in orphans if id(c) not in kept_on_background]
         _reorder_displaced_titles(blocks)
-        protected_captions = _protect_layout_scope(blocks, chart_captions)
+        protected_captions = _protect_layout_scope(blocks, chart_captions, cp.vector_swatches)
         start = max((b.order for b in blocks), default=-1) + 1
         if cp.kind is PageKind.NATIVE:
             protected, orphans = _orphan_formulas(cp, orphans, start)
@@ -555,43 +558,68 @@ def _even_scan_sizes(pages: list[Page]) -> None:
             span.size = size
 
 
-def _protect_layout_scope(blocks: list[Block], chart_captions: set[str]) -> list[Rect]:
+def _legend_swatches(legend: Block, swatches: Sequence[Rect]) -> bool:
+    box, size = legend.bbox, legend.style.font_size
+    # 标记应位于标签左侧、同一文字行内。要求至少两组，排除孤立下划线和分数线。
+    return (
+        sum(
+            box.contains_point(*mark.center)
+            and 0.8 * size <= mark.width <= 5 * size
+            and any(
+                span.kind == "text"
+                and -0.2 * size <= span.bbox.x0 - mark.x1 <= 2 * size
+                and abs(span.bbox.center[1] - mark.center[1]) <= 0.6 * size
+                for span in legend.spans
+            )
+            for mark in swatches
+        )
+        >= 2
+    )
+
+
+def _protect_layout_scope(blocks: list[Block], chart_captions: set[str], swatches: Sequence[Rect]) -> list[Rect]:
     figures = [b.bbox for b in blocks if b.type is BlockType.FIGURE]
     code = [b.bbox for b in blocks if b.type is BlockType.CODE]
+    labels = {
+        b.id: RICH_TAG.sub("", _plain(b)).strip() for b in blocks if b.type in (BlockType.CAPTION, BlockType.TEXT)
+    }
+    captions = [b for b in blocks if has_caption_label(labels.get(b.id, ""))]
+    caption_ids = {b.id for b in captions}
+    next_block = {a.id: b.id for a, b in pairwise(blocks)}
     protected_captions: list[Rect] = []
-    for legend, caption in pairwise(blocks):
-        if (
-            legend.id not in chart_captions
-            or caption.id not in chart_captions
-            or not any(not formula.located for formula in legend.formulas)
-        ):
-            continue
-        label = RICH_TAG.sub("", _plain(legend)).strip()
-        if (
-            has_caption_label(label)
-            or _SUBCAPTION.match(label)
-            or not has_caption_label(RICH_TAG.sub("", _plain(caption)).strip())
-        ):
-            continue
-        box = legend.bbox
-        if (
-            0 <= caption.bbox.y0 - box.y1 <= legend.style.font_size
-            and min(box.x1, caption.bbox.x1) > max(box.x0, caption.bbox.x0)
-            and any(
-                0 <= box.y0 - figure.y1 <= 2 * legend.style.font_size
-                and min(box.x1, figure.x1) > max(box.x0, figure.x0) for figure in figures
-            )
-        ):  # fmt: skip
-            # MinerU 独立识别出的图例含无法定位的图内符号，下方已有真正的编号图题。
-            legend.translatable = False
-            protected_captions.append(box)
+
+    def overlaps_x(a: Rect, b: Rect) -> bool:
+        return min(a.x1, b.x1) > max(a.x0, b.x0)
+
     for block in blocks:
         box = block.bbox
-        if block.type is BlockType.CAPTION and any(
-            (overlap := box.intersection(figure)) is not None and overlap.area >= 0.5 * box.area for figure in figures
-        ):
-            block.translatable = False
-            protected_captions.append(box)
+        label = labels.get(block.id, "")
+        size = block.style.font_size
+        if block.id not in caption_ids and block.type in (BlockType.CAPTION, BlockType.TEXT):
+            inside_figure = block.type is BlockType.CAPTION and any(
+                (overlap := box.intersection(figure)) is not None and overlap.area >= 0.5 * box.area
+                for figure in figures
+            )
+            near_figure = any(
+                box.y1 >= figure.y0 and box.y0 <= figure.y1 + 2 * size and overlaps_x(box, figure) for figure in figures
+            )
+            next_captions = [
+                caption
+                for caption in captions
+                if 0 <= caption.bbox.y0 - box.y1 <= size and overlaps_x(box, caption.bbox)
+            ]
+            chart_legend = (
+                block.id in chart_captions
+                and next_block.get(block.id) in chart_captions
+                and any(c.id == next_block[block.id] for c in next_captions)
+                and any(not formula.located for formula in block.formulas)
+            )
+            if inside_figure or (
+                label and not _SUBCAPTION.match(label) and near_figure and next_captions
+                and (chart_legend or _legend_swatches(block, swatches))
+            ):  # fmt: skip
+                block.translatable = False
+                protected_captions.append(box)
         if not block.translatable:
             continue
         text = RICH_TAG.sub("", _plain(block))

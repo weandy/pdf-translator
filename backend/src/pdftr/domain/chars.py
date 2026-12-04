@@ -27,3 +27,4 @@ class CharPage(BaseModel):
     kind: PageKind = PageKind.NATIVE
     has_images: bool = False
     chars: list[Char] = Field(default_factory=list)
+    vector_swatches: list[Rect] = Field(default_factory=list)

@@ -146,7 +146,7 @@ def _native_line(
 def footnote_fragments(blocks: Sequence[LayoutBlock], glyphs: Sequence[list[Char]], linked: set[int]) -> dict[int, int]:
     """吸收落在同一脚注正文行内的单行小框，保留另起的脚注。"""
     notes = [(b, chars) for b, chars in zip(blocks, glyphs, strict=True) if b.type is BlockType.FOOTNOTE and chars]
-    hosts = [(b, chars) for b, chars in notes if len(b.lines) > 1 and not b.discarded]
+    hosts = [(b, chars) for b, chars in notes if not b.discarded and (len(b.lines) > 1 or len(visual_lines(chars)) > 1)]
     owners: dict[int, int] = {}
     for fragment, chars in notes:
         if len(fragment.lines) != 1 or fragment.order in linked or fragment.discarded or fragment.bbox.area == 0:
@@ -163,13 +163,21 @@ def footnote_fragments(blocks: Sequence[LayoutBlock], glyphs: Sequence[list[Char
             child = {id(c) for c in chars if c.c.strip()}
             if not child:
                 continue
-            if any(
-                child.issubset(id(c) for c in row)
-                and any(c.c.isalpha() and c.bbox.center[0] < fragment.bbox.x0 for c in row)
-                and any(c.c.isalpha() and c.bbox.center[0] > fragment.bbox.x1 for c in row)
-                for row in visual_lines([*host_chars, *chars])
-            ):
-                matches.append(host.order)
+            for row in visual_lines([*host_chars, *chars]):
+                if not child.issubset(id(c) for c in row):
+                    continue
+                left = [c for c in row if id(c) not in child and c.c.isalpha() and c.bbox.center[0] < fragment.bbox.x0]
+                right = any(c.c.isalpha() and id(c) not in child and c.bbox.center[0] > fragment.bbox.x1 for c in row)
+                size, baseline = main_metrics(row)
+                terminal_math = (
+                    any(c.c in "=<>≤≥≠≈≉" for c in chars)
+                    and any(c.c.isalnum() and script_glyph(c, size, baseline) for c in chars)
+                    and bool(left)
+                    and min(c.bbox.x0 for c in chars if c.c.strip()) - left[-1].bbox.x1 <= 0.6 * size
+                )
+                if left and (right or terminal_math):
+                    matches.append(host.order)
+                    break
         if len(matches) == 1:
             owners[fragment.order] = matches[0]
     return owners
@@ -195,6 +203,22 @@ def restore_native_lines(
     fragments_ids = {id(c) for c in attached if c.c.strip()}
     fragment_rows = {i for i, row in enumerate(rows) if any(id(c) in fragments_ids for c in row)}
     replacements: dict[int, LayoutLine] = {}
+    start = mapped[0]
+    if note and start == 1 and _same_text(parsed[0], raw[1]):
+        size, baseline = main_metrics(rows[0])
+        head = next(c for c in rows[0] if c.c.strip())
+        if (
+            head.c.isdecimal()
+            and script_glyph(head, size, baseline)
+            and head.origin_y is not None and baseline is not None and head.origin_y < baseline
+            and len(_WORD.findall(raw[0])) >= 3
+            and abs(rows[1][0].bbox.x0 - head.bbox.x0) <= size
+            and abs(main_metrics(rows[1])[0] - size) <= 0.15 * size
+            and 0.7 * size <= centers[1] - centers[0] <= 1.65 * size
+        ):  # fmt: skip
+            # 有脚注号的原生首行与已定位的次行连续，解析器可能只保留了次行。
+            replacements[0] = _native_line(rows[0], footnote=True, fragments=fragments)
+            start = 0
     for i, (a, b) in enumerate(pairwise(mapped)):
         if b <= a + 1 or not (_same_text(parsed[i], raw[a]) and _same_text(parsed[i + 1], raw[b])):
             continue
@@ -247,7 +271,7 @@ def restore_native_lines(
     if not replacements or fragment_rows - replacements.keys():
         return block
     all_lines: list[LayoutLine] = []
-    for n in range(mapped[0], mapped[-1] + 1):
+    for n in range(start, mapped[-1] + 1):
         if n in replacements:
             all_lines.append(replacements[n])
         else:

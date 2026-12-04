@@ -457,7 +457,7 @@ def purge_expired(
 
 
 # 导出 PDF 的生成方式（排版、字体、链接等）变了就加一，让已缓存的导出文件失效
-EXPORT_CACHE_VERSION = 26  # 保留原生数学符号及可译对话的版面
+EXPORT_CACHE_VERSION = 27  # 保全交叉引用、图例、脚注和积分域
 _EXPORT_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 

@@ -131,8 +131,8 @@ def test_short_named_citations_keep_grouped_and_repeated_links(tmp_path: Path) -
         ("共计21次", ("21", 0)),
     ],
 )
-def test_short_named_table_link_uses_table_number(tmp_path: Path, target: str, expected: tuple[str, int]) -> None:
-    links = _short_named_links(tmp_path / "numbered-table.pdf", "(see Table 21)", ("21",))
+def test_untyped_short_named_link_uses_target_context(tmp_path: Path, target: str, expected: tuple[str, int]) -> None:
+    links = _short_named_links(tmp_path / "numbered-destination.pdf", "See 21", ("21",))
     assert [(link.anchor, link.kind, link.dest_page) for link in links] == [("21", "r21", 1)]
     assert _found(locate(links, {"b1": target})) == [expected]
 
@@ -149,6 +149,47 @@ def test_short_named_citation_uses_source_superscript(tmp_path: Path) -> None:
     links = _short_named_links(tmp_path / "superscript.pdf", "See earlier work.", ("21",), superscript="21")
     assert [link.anchor for link in links] == ["21"]
     assert _found(locate(links, {"b1": "见表21。另见<sup>21</sup>"})) == [("21", 1)]
+
+
+def test_extract_link_kind_from_number_only_annotation(tmp_path: Path) -> None:
+    links = _short_named_links(tmp_path / "figure.pdf", "Shown in Figure 21.", ("21.",))
+    assert [(link.anchor, link.kind) for link in links] == [("21.", "figure")]
+    target = "参照式(21)计算，结果见图21。"
+    assert _found(locate(links, {"b1": target})) == [("21", 1)]
+    assert _found(locate(links, {"b1": "参照式(21)计算。"})) == [("", 0)]
+
+
+@pytest.mark.parametrize(
+    ("kind", "label"),
+    [("figure", "Fig. 3"), ("equation", "方程（3）"), ("table", "表3"), ("section", "第3节")],
+)
+def test_numbered_link_ignores_other_reference_types(kind: str, label: str) -> None:
+    links = [_link("3", kind=kind)]
+    before = "、".join(item for item in ("Fig. 3", "方程（3）", "表3", "第3节") if item != label)
+    assert _found(locate(links, {"b1": before})) == [("", 0)]
+    assert _found(locate(links, {"b1": before + "，见" + label})) == [("3", 3)]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("See Fig. 6a", ("6", 0)),
+        ("参见图6b", ("6", 0)),
+        ("(see Figs. 3 and 6)", ("6", 0)),
+        ("（见图3、6）", ("6", 0)),
+        ("（见表3、6）", ("", 0)),
+        ("not Fig. 6abc", ("", 0)),
+    ],
+)
+def test_short_figure_link_accepts_panel_letters_and_coordinated_numbers(text: str, expected: tuple[str, int]) -> None:
+    assert _found(locate([_link("6", kind="figure")], {"b1": text})) == [expected]
+
+
+def test_labelled_reference_can_move_past_bare_number_to_a_sibling() -> None:
+    links = [_link("3", kind="figure"), _link("Eq. (3)", kind="", x=10)]
+    target = {"b1": "重复3次，见式(3)。", "b2": "结果见Figure 3。"}
+    got = locate(links, target, {"b1": ["b1", "b2"]})
+    assert [(link.block_id, link.text, link.nth) for link in got] == [("b2", "3", 0), ("b1", "式(3)", 0)]
 
 
 def test_author_year_split_links_and_hyphenation():
