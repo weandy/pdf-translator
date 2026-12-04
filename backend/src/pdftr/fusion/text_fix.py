@@ -660,3 +660,21 @@ def choose(parser_text: str, pdf_text: str) -> tuple[str, bool]:
         if scripts and all(any(_bad(c) for c in m[2]) for m in scripts):
             return pdf_text, True
     return text, text != parser_text
+
+
+_RESOURCE_ID = re.compile(r"(?:https?://|doi:\s*)[^\s<>]+", re.I)
+_RESOURCE_DOTS = re.compile(r"^(?:https?://[A-Za-z0-9-]+(?:[.,][A-Za-z0-9-]+)+|doi:\s*10[.,]\d{4,9})(?=[/:?#]|$)", re.I)
+
+
+def restore_url_punctuation(text: str, native: str) -> str:
+    """仅当完整标识符与同一行原生文字对应时，修正域名或 DOI 前缀的 OCR 逗号。"""
+    native_ids = {m[0].rstrip(".,;!?)]}。") for m in _RESOURCE_ID.finditer(native)}
+
+    def restore(match: re.Match[str]) -> str:
+        resource = match[0].rstrip(".,;!?)]}。")
+        if resource in native_ids or not (prefix := _RESOURCE_DOTS.match(resource)) or "," not in prefix[0]:
+            return match[0]
+        fixed = prefix[0].replace(",", ".") + resource[prefix.end() :]
+        return fixed + match[0][len(resource) :] if fixed in native_ids else match[0]
+
+    return _RESOURCE_ID.sub(restore, text)

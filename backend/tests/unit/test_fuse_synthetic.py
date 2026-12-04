@@ -12,6 +12,7 @@ from pdftr.domain.ir import BlockType, PageKind, SegmentStatus
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutPage, LayoutResult, LayoutSpan
 from pdftr.extraction.chars import extract
 from pdftr.fusion.build import fuse
+from pdftr.fusion.text_fix import restore_url_punctuation
 from pdftr.parsing.mineru_normalize import normalize
 from pdftr.rendering.background import make_background
 from pdftr.rendering.export import _formula_images, _safe_bottom, export_pdf_to_path
@@ -36,6 +37,79 @@ def _native_row(text: str, x: int, y: int, line: int = 0) -> list[Char]:
         Char(c=c, bbox=Rect.of([x + i * 5, y, x + i * 5 + 5, y + 10]), line=line, size=10, font="Times", origin_y=y + 8)
         for i, c in enumerate(text)
     ]
+
+
+def test_missing_prose_line_is_restored_inside_its_layout_block() -> None:
+    texts = ("The first report lists the", "composition and process history.", "The second report is complete.")
+    rows = [_native_row(text, 50, 100 + 12 * i, i) for i, text in enumerate(texts)]
+    body = layout_block(0, BlockType.TEXT, [50, 100, 260, 134])
+    body.lines = [
+        layout_block(0, BlockType.TEXT, [50, y, 250, y + 10], texts[i]).lines[0] for i, y in ((0, 100), (2, 124))
+    ]
+    page = CharPage(index=0, width=600, height=800, chars=[c for row in rows for c in row])
+    doc, _ = fuse("synthetic", single_page_layout(body), [page], used_cloud=True)
+    (seg,) = segment(doc)
+    assert seg.source == " ".join(texts)
+
+    # 相同字形在未识别的另一栏，不能作为当前段落的中间行。
+    for c in rows[1]:
+        c.bbox = c.bbox.model_copy(update={"x0": c.bbox.x0 + 45, "x1": c.bbox.x1 + 45})
+    doc, _ = fuse("synthetic", single_page_layout(body), [page], used_cloud=True)
+    assert "composition" not in segment(doc)[0].source
+
+
+@pytest.mark.parametrize("verified_row", [True, False])
+def test_inline_footnote_fragment_resumes_its_sentence_with_scripts(verified_row: bool) -> None:
+    texts = ("The preceding case is shown below.", "With Qz > 3 the derivative is the same.", "Both cases agree.")
+    rows = [_native_row(text, 50, 100 + 12 * i, i) for i, text in enumerate(texts)]
+    atom, subscript = rows[1][5:7]
+    atom.italic = True
+    subscript.size, subscript.origin_y = 7.5, 122
+    subscript.bbox = subscript.bbox.model_copy(update={"y0": 116, "y1": 124})
+    footnote = layout_block(1, BlockType.FOOTNOTE, [50, 100, 270, 134])
+    footnote.lines = [
+        layout_block(1, BlockType.FOOTNOTE, [50, y, 260, y + 10], texts[i]).lines[0] for i, y in ((0, 100), (2, 124))
+    ]
+    if not verified_row:
+        footnote.lines[-1].spans[0].content = "The layout does not match the native line."
+    fragment = layout_block(0, BlockType.FOOTNOTE, [74, 112, 103, 124], "Q<sub>z</sub> > 3")
+    page = CharPage(index=0, width=600, height=800, chars=[c for row in rows for c in row])
+    doc, _ = fuse("synthetic", single_page_layout(fragment, footnote), [page], used_cloud=True)
+    if not verified_row:
+        assert {b.id for b in doc.blocks()} == {"p0-b0", "p0-b1"}
+        return
+    (seg,) = segment(doc)
+    assert seg.source == "The preceding case is shown below. With <m1/> the derivative is the same. Both cases agree."
+    assert seg.block_ids == ["p0-b1"] and seg.formulas == {"m1": "Q_{z} > 3"}
+
+
+@pytest.mark.parametrize(("text", "font", "translatable"), [
+    ("6. Solving the equation, we get:\nz = 25 / 5,\nz = 5.\nThere were five packets in the container.", "Times", True),
+    ("The number can be obtained by multiplication. Then the result is 7 × 4 = 28.", "Times", True),
+    ("echo There were five packets in the container.", "Times", False),
+    ("if the value is positive then report the result.", "Times", False),
+    ("print('There were five packets in the container.')", "Times", False),
+    ("The result is a natural language sentence.", "Courier", False),
+])  # fmt: skip
+def test_code_body_requires_clear_prose_and_native_evidence(text: str, font: str, translatable: bool) -> None:
+    glyphs = [c for i, line in enumerate(text.splitlines()) for c in _native_row(line, 50, 100 + 12 * i, i)]
+    for c in glyphs:
+        c.font = font
+    code = layout_block(0, BlockType.CODE, [50, 100, 596, 152], text)
+    code.source_type = "code_body"
+    page = CharPage(index=0, width=600, height=800, chars=glyphs)
+    doc, _ = fuse("synthetic", single_page_layout(code), [page], used_cloud=True)
+    assert doc.blocks()[0].translatable is translatable
+    assert bool(segment(doc)) is translatable
+
+
+def test_url_punctuation_uses_an_exact_native_resource() -> None:
+    assert (
+        restore_url_punctuation("See https://doi,example.test/10.99/a,b", "See https://doi.example.test/10.99/a,b.")
+        == "See https://doi.example.test/10.99/a,b"
+    )
+    assert restore_url_punctuation("doi:10,1234/test", "doi:10.1234/test") == "doi:10.1234/test"
+    assert restore_url_punctuation("https://a,b.test/one", "https://a.b.test/two") == "https://a,b.test/one"
 
 
 @pytest.mark.parametrize("block_only", [False, True])

@@ -457,7 +457,7 @@ def purge_expired(
 
 
 # 导出 PDF 的生成方式（排版、字体、链接等）变了就加一，让已缓存的导出文件失效
-EXPORT_CACHE_VERSION = 24  # 重建修复原生数学字形与重排链接热点后的导出文件
+EXPORT_CACHE_VERSION = 25  # 重建公式裁图、背景去字与译文链接
 _EXPORT_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 
@@ -760,7 +760,7 @@ class DocumentView(BaseModel):
     active_expansion: ExpansionOp | None = None
 
 
-_LETTERS = re.compile(r"[^0-9a-z]+")
+_RUN_IN_HEADING = re.compile(r"^\s*<b>([^<]+)</b>")
 _TOP_UNNUMBERED_HEADING = re.compile(
     r"^(?:abstract|references|bibliography|acknowledg(?:e)?ments?|appendix|conclusions?|summary|introduction|"
     r"摘要|引言|结论|参考文献|致谢)[:：]?$",
@@ -769,15 +769,17 @@ _TOP_UNNUMBERED_HEADING = re.compile(
 
 
 def _norm(text: str) -> str:
-    return _LETTERS.sub("", text.lower())
+    return "".join(c for c in RICH_TAG.sub("", text).casefold() if c.isalnum())
 
 
 def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[OutlineItem]:
     """目录以原文为准：优先用 PDF 书签；没有书签时用识别出的标题，按编号（“3.1” → 二级）定层级。
     每项尽量配上对应标题段落的译文。"""
     first = {s.block_ids[0]: s for s in segments}
-    paper_blocks = {b.id for b in paper_title_blocks(doc.pages)}
+    paper = paper_title_blocks(doc.pages)
+    paper_blocks = {b.id for b in paper}
     heads = []
+    run_ins = []
     for block in doc.blocks():
         seg = first.get(block.id)
         text = " ".join(s.text for s in block.spans if s.kind == "text").strip()
@@ -788,6 +790,8 @@ def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[Out
             and _norm(text) != _norm(doc.meta.title)
         ):
             heads.append((block, seg, text))
+        if block.type is BlockType.TEXT and seg and (heading := _RUN_IN_HEADING.match(seg.source)):
+            run_ins.append((block, seg, heading[1]))
 
     def translated(seg: Segment | None) -> str:
         if seg is None or not seg.target or seg.status is SegmentStatus.FAILED:
@@ -796,9 +800,27 @@ def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[Out
 
     items = pdf_outline(pdf)
     if items:
-        for item in items:  # 书签标题常不带编号：在同页附近的标题里找文字包含它的
+        for item in items:
             key = _norm(item.title)
-            match = next((h for h in heads if key and key in _norm(h[2]) and abs(h[0].page - item.page) <= 1), None)
+            if key and key == _norm(doc.meta.title):
+                # 书签可能指向首页顶端。论文标题的译文只能来自论文标题块。
+                title_segs = [first[b.id] for b in paper if b.id in first and abs(b.page - item.page) <= 1]
+                item.translated = " ".join(text for seg in title_segs if (text := translated(seg)))
+                item.segment_id = title_segs[0].id if title_segs else None
+                continue
+            matches = [h for h in heads if key and key in _norm(h[2]) and abs(h[0].page - item.page) <= 1]
+            match = min(
+                matches,
+                key=lambda h: (abs(h[0].page - item.page), _norm(h[2]) != key, abs(h[0].bbox.y0 - item.top)),
+                default=None,
+            )
+            if match is None:
+                inline = [h for h in run_ins if h[0].page == item.page and _norm(h[2]) == key]
+                if len(inline) == 1:
+                    seg = inline[0][1]
+                    heading = _RUN_IN_HEADING.match(translated(seg))
+                    item.translated, item.segment_id = heading[1].strip() if heading else "", seg.id
+                    continue
             if match is None:  # 文字对不上（如书签是缩写）：同一页离书签位置最近的标题，上下 60 点内
                 near = [h for h in heads if h[0].page == item.page and abs(h[0].bbox.y0 - item.top) <= 60]
                 match = min(near, key=lambda h: abs(h[0].bbox.y0 - item.top), default=None)

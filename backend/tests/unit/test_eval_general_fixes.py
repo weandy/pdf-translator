@@ -53,6 +53,31 @@ def _col_inks(pix: pymupdf.Pixmap) -> list[int]:
     ]
 
 
+def test_background_erases_an_isolated_bitonal_text_line_and_preserves_other_images(tmp_path: Path) -> None:
+    source, output = tmp_path / "original.pdf", tmp_path / "background.pdf"
+    raster = pymupdf.Rect(35, 50, 155, 61)
+    logo = pymupdf.Rect(170, 50, 290, 61)
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=320, height=150)
+        page.draw_rect(page.rect, fill=(0.8, 0.8, 0.8), color=None)
+        bitmap = pymupdf.Pixmap(pymupdf.csGRAY, 120, 11, bytes(120 * 11), False)
+        ref = page.insert_image(raster, pixmap=bitmap, keep_proportion=False)
+        pdf.xref_set_key(ref, "BitsPerComponent", "1")
+        pdf.update_stream(ref, bytes(15 * 11))
+        page.insert_image(logo, xref=ref, keep_proportion=False)
+        page.insert_text((36, 46), "A native text line.", fontsize=10)
+        pdf.save(source)
+    text = Span(text="This line was recognized from the bitmap.", bbox=Rect.of([34, 50, 151, 60]), size=10)
+    b = Block(id="article", page=0, type=BlockType.TEXT, order=0, bbox=Rect.of([30, 35, 165, 61]),
+              spans=[text], style=BlockStyle(font_size=10), translatable=True)  # fmt: skip
+    make_background(source, [b], output)
+    with pymupdf.open(output) as pdf:
+        page = pdf[0]
+        assert not str(page.get_text()).strip()
+        assert [tuple(image["bbox"]) for image in page.get_image_info()] == [(logo.x0, logo.y0, logo.x1, logo.y1)]
+        assert page.get_pixmap(clip=raster).pixel(60, 5) == (204, 204, 204)
+
+
 def test_strip_neighbor_ink_clears_2d_edge_specks_while_protecting_formula_strokes() -> None:
     clip = pymupdf.Rect(100.0, 200.0, 140.0, 212.0)  # 40x12 pt -> 160x48 px @ 4x
     ext_glyphs = [
@@ -207,7 +232,7 @@ def test_crop_formula_removes_top_and_left_neighbor_specks_on_real_pdf(tmp_path:
 
 
 def test_mono_export_strips_broken_named_links_and_keeps_valid_links(tmp_path: Path) -> None:
-    assert EXPORT_CACHE_VERSION == 24
+    assert EXPORT_CACHE_VERSION == 25
     orig_pdf = tmp_path / "orig.pdf"
     bg_pdf = tmp_path / "bg.pdf"
     out_mono = tmp_path / "mono.pdf"

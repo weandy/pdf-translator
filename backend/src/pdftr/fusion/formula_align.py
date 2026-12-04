@@ -508,12 +508,15 @@ def _neighbor_limit(
         return centers[other]
     size, baseline = main_metrics(rows[index])
     tall = [c.bbox for c in owned if c.bbox.height > 1.4 * c.size and not script_glyph(c, size, baseline)]
+    cy = centers[index]
     if above:
         edge = max(b.y1 for b in neighbors)
         if any(b.y0 <= normal.y0 + 0.5 and b.y0 < edge for b in tall):
             return midpoint
         limit = edge + 0.2 if normal.y0 >= edge + 0.2 else max(min(midpoint, edge + 0.2), (normal.y0 + edge) / 2)
-        return max(centers[other], limit)
+        # 邻行的字体框会盖过本行上标。保留确认归属的小字，裁图再按邻字墨迹收边。
+        upper = min((c.bbox.y0 for c in owned if _is_strict_superscript(c, size, baseline, cy)), default=limit)
+        return min(max(centers[other], limit), upper)
     edge = min(b.y0 for b in neighbors)
     if any(b.y1 >= normal.y1 - 0.5 and b.y1 > edge for b in tall):
         return midpoint
@@ -1660,7 +1663,7 @@ def _expand_math_token_bounds(line: LayoutLine, row: Sequence[Char]) -> LayoutLi
             )
             separator = hi + 1 in separators and row[hi + 2].bbox.center[0] < right_limit
             script = (
-                c.c.isalnum()
+                (c.c.isalnum() or c.c in {"⊤", "′", "″"})
                 and script_glyph(c, size, baseline)
                 and (edge.c.isalnum() or edge.c in ")]}" or hi in separators)
                 and gap <= 0.25 * size
@@ -1705,6 +1708,153 @@ def _expand_math_token_bounds(line: LayoutLine, row: Sequence[Char]) -> LayoutLi
             if spans[idx + 1] is after:
                 spans[idx + 1] = _trim_internal_script_copy(after, row[lo : hi + 1], row[hi + 1 :], size, baseline)
     return line.model_copy(update={"spans": [s for s in spans if s.kind != "text" or s.content.strip()]})
+
+
+_CLOSING_MATH_DELIMITER = re.compile(r"(\\\}|[)\]])\s*$")
+_TRAILING_POWER = re.compile(r"\^\s*\{(?:[^{}]|\{[^{}]*\})*\}\s*$")
+_NATIVE_PRODUCT = {"·": r"\cdot", "⋅": r"\cdot", "∗": r"\ast", "×": r"\times"}
+
+
+def _repair_native_formula_edges(line: LayoutLine, row: Sequence[Char]) -> LayoutLine:
+    """以同一原生行的算符、操作数和闭括号补边。"""
+    glyphs = [c for c in row if c.c.strip()]
+    if not glyphs:
+        return line
+    size, baseline = main_metrics(row)
+    spans = line.spans.copy()
+    for i in range(len(spans) - 1, -1, -1):
+        span = spans[i]
+        if span.kind != "inline_formula" or not span.located:
+            continue
+        box, latex = span.bbox, span.content.rstrip()
+        end = next((k for k, c in enumerate(glyphs) if c.bbox.center[0] > box.x1 + 0.15), len(glyphs))
+        if end == 0 or glyphs[end - 1].bbox.center[0] <= box.x0:
+            continue
+        last = glyphs[end - 1]
+        after = spans[i + 1] if i + 1 < len(spans) else None
+        next_glyph = glyphs[end] if end < len(glyphs) else None
+        if closer := _CLOSING_MATH_DELIMITER.search(latex):
+            expected = closer[1].lstrip("\\")
+            if (
+                last.c != expected and next_glyph and next_glyph.c == expected
+                and not _delimiters(latex)[1] and next_glyph.bbox.x0 - last.bbox.x1 <= 0.25 * size
+                and (after is None or next_glyph.bbox.center[0] < after.bbox.x0)
+            ):  # fmt: skip
+                last = next_glyph
+                end += 1
+        power = _TRAILING_POWER.search(latex)
+        if (
+            last.c == "⊤" and _is_strict_superscript(last, size, baseline, line.bbox.center[1])
+            and (power is None or r"\top" not in power[0])
+        ):  # fmt: skip
+            latex = latex[:-1] + r" \top}" if power else latex + r"^{\top}"
+            box = _union_box(box, last.bbox)
+        if last.c in ")]}" and closer and last.c == closer[1].lstrip("\\"):
+            box = _union_box(box, last.bbox)
+        next_glyph = glyphs[end] if end < len(glyphs) else None
+        if (
+            after and after.located and next_glyph and (op := _NATIVE_PRODUCT.get(next_glyph.c))
+            and _RECOVERY_MATH_FONT.search(next_glyph.font)
+            and next_glyph.bbox.x0 - last.bbox.x1 <= 0.5 * size
+            and end + 1 < len(glyphs)
+        ):  # fmt: skip
+            operand = glyphs[end + 1]
+            if (
+                after.kind == "inline_formula"
+                and next_glyph.bbox.center[0] < after.bbox.x0 <= operand.bbox.center[0] <= after.bbox.x1
+                and operand.bbox.x0 - next_glyph.bbox.x1 <= 0.5 * size
+            ):
+                left = latex if latex.endswith(op) else f"{latex} {op}"
+                spans[i : i + 2] = [
+                    span.model_copy(update={"bbox": _union_box(box, after.bbox), "content": f"{left} {after.content}"})
+                ]
+                continue
+            if (
+                after.kind == "text"
+                and operand.c.isalpha()
+                and (operand.bold or operand.italic or _is_math_glyph(operand))
+                and operand.bbox.x0 - next_glyph.bbox.x1 <= 0.5 * size
+                and (end + 2 == len(glyphs) or not glyphs[end + 2].c.isalnum())
+            ):
+                trimmed = _trim_absorbed_text(after, [operand], head=True)
+                if trimmed is not after:
+                    spans[i + 1] = trimmed
+                    letter = rf"\mathbf{{{operand.c}}}" if operand.bold else _native_glyph_latex(operand)
+                    latex = f"{latex} {op} {letter}"
+                    box = _union_box(_union_box(box, next_glyph.bbox), operand.bbox)
+        if box != span.bbox or latex != span.content.rstrip():
+            spans[i] = span.model_copy(update={"bbox": box, "content": latex})
+    return line.model_copy(update={"spans": [s for s in spans if s.kind != "text" or s.content.strip()]})
+
+
+_SCALAR = r"[+\-−]?\d+(?:\.\d+)?"
+_PARAMETER_LIST = re.compile(rf"\([A-Za-z]\s*=\s*{_SCALAR}(?:\s*,\s*{_SCALAR})+\s*\)")
+_PARAMETER_END = re.compile(rf"\s*{_SCALAR}\s*\)")
+_BROKEN_CITE_HEAD = re.compile(r"\[\d+(?:,\d+)*,")
+_BROKEN_CITE_TEX = re.compile(r"(?:\^\{)?(\[\d+(?:,\d+)*,?)\}?")
+_BROKEN_CITE_TAIL = re.compile(r"\s*\d+(?:\s*,\s*\d+)*\s*\]")
+
+
+def _restore_split_numeric_groups(line: LayoutLine, row: Sequence[Char], next_line: LayoutLine | None) -> LayoutLine:
+    """将跨解析边界的数值列表或纯数字引用还给正文。"""
+    spans = line.spans.copy()
+    glyphs = [c for c in row if c.c.strip()]
+    surface = _native_letters(glyphs)
+    if len(surface) != len(glyphs):
+        return line
+    for i, formula in enumerate(spans):
+        if formula.kind != "inline_formula" or not formula.located:
+            continue
+        if i + 1 < len(spans) and (after := spans[i + 1]).kind == "text":
+            unmatched = _delimiters(formula.content)[1]
+            plain = RICH_TAG.sub("", after.content)
+            if len(unmatched) != 1 or unmatched[0][1] != "(" or not (tail := _PARAMETER_END.match(plain)):
+                continue
+            left = formula.content[: unmatched[0][0]].rstrip()
+            size, _ = main_metrics(row)
+            for match in _PARAMETER_LIST.finditer(surface):
+                open_char = glyphs[match.start()]
+                if (
+                    not left or not formula.bbox.contains_point(*open_char.bbox.center, 0.5)
+                    or not match[0].endswith("".join(tail[0].split())) or match.start() == 0
+                ):  # fmt: skip
+                    continue
+                end_char = glyphs[match.start() - 1]
+                if not 0.2 * size <= open_char.bbox.x0 - end_char.bbox.x1 <= size:
+                    continue
+                group = glyphs[match.start() : match.end()]
+                spans[i] = formula.model_copy(
+                    update={"content": left, "bbox": formula.bbox.model_copy(update={"x1": end_char.bbox.x1})}
+                )
+                spans[i + 1] = after.model_copy(
+                    update={
+                        "content": text_of(
+                            [c for c in row if group[0].bbox.x0 <= c.bbox.center[0] <= group[-1].bbox.x1]
+                        )
+                        + _rich_slice(after.content, tail.end(), len(plain)),
+                        "bbox": _union_box(after.bbox, _box(group)),
+                    }
+                )
+                break
+        elif i == len(spans) - 1 and next_line and next_line.spans:
+            tail = next_line.spans[0]
+            cite = _BROKEN_CITE_TEX.fullmatch("".join(formula.content.split()))
+            start = surface.rfind("[")
+            if (
+                tail.kind != "text" or not _BROKEN_CITE_TAIL.match(RICH_TAG.sub("", tail.content))
+                or not cite or start < 0
+            ):  # fmt: skip
+                continue
+            head = _BROKEN_CITE_HEAD.fullmatch(surface[start:])
+            if not head or head[0].rstrip(",") != cite[1].rstrip(","):
+                continue
+            selected = glyphs[-len(head[0]) :]
+            if any(_is_math_glyph(c) or c.italic for c in selected) or not formula.bbox.contains_point(
+                *selected[0].bbox.center, 0.5
+            ):
+                continue
+            spans[i] = LayoutSpan(kind="text", content=text_of(selected), bbox=_box(selected))
+    return line.model_copy(update={"spans": spans})
 
 
 def _trim_trailing_prose_punct(line: LayoutLine, row: Sequence[Char]) -> LayoutLine:
@@ -2028,6 +2178,9 @@ _NATIVE_MATH_SYM: dict[str, str] = {
     "−": "-",
     "≤": r"\le",
     "≥": r"\ge",
+    "≪": r"\ll",
+    "≫": r"\gg",
+    "⊤": r"\top",
     "≠": r"\neq",
     "≈": r"\approx",
     "∈": r"\in",
@@ -2224,6 +2377,23 @@ def _recover_partially_omitted_math(
         latex = _native_glyph_latex(ch)
         for mark in sorted(glyphs[start + 1 : end], key=lambda c: c.bbox.y0, reverse=True):
             latex = f"{_ACCENT_COMMANDS[mark.c]}{{{latex}}}"
+        if (
+            end + 1 < len(glyphs)
+            and glyphs[end].c in {"≤", "≥", "≪", "≫"}
+            and _RECOVERY_MATH_FONT.search(glyphs[end].font)
+            and glyphs[end + 1].c.isdecimal()
+            and glyphs[end].bbox.x0 - ch.bbox.x1 <= 0.5 * size
+        ):
+            relation = glyphs[end]
+            end += 1
+            number_start = end
+            while end < len(glyphs) and (glyphs[end].c.isdecimal() or glyphs[end].c == "."):
+                if end > number_start and space_before[end]:
+                    break
+                end += 1
+            if number := _native_letters(glyphs[number_start:end]).rstrip("."):
+                end = number_start + len(number)
+                latex = f"{latex} {_native_glyph_latex(relation)} {number}"
         if parts := _replace_math_hole(span, glyphs, start, end, latex, accent=True):
             return parts
     return None
@@ -2428,8 +2598,16 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
     """MinerU 已给行级公式时，只重新定位确实吞字的行，其余沿用原坐标。"""
     block_rows = visual_lines(chars)
     block_centers = [statistics.median(c.bbox.center[1] for c in row) for row in block_rows]
+
+    def finish(line: LayoutLine) -> LayoutLine:
+        if block_rows and any(s.kind == "inline_formula" for s in line.spans):
+            row = block_rows[_line_row(line, chars, block_centers)]
+            line = _repair_native_formula_edges(line, row)
+        return _clamp_line_formulas(line, chars, block_centers, block_rows)
+
     lines: list[LayoutLine] = []
     for li, line in enumerate(block.lines):
+        next_line = block.lines[li + 1] if li + 1 < len(block.lines) else None
         if len(line.spans) >= 3 and chars:
             line = merge_torn_formulas(line, chars)
         if chars and any(s.kind == "inline_formula" and s.located for s in line.spans):
@@ -2442,13 +2620,13 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
             line = _trim_trailing_prose_punct(line, row)
             line = _recover_left_underscore_identifier(line, row)
             line = _trim_trailing_citation_brackets(line, row)
+            line = _restore_split_numeric_groups(line, row, next_line)
             line = _sanitize_native_formula_spans(line, chars, row)
         if not any(span.kind == "inline_formula" for span in line.spans) or any(
             span.kind == "text" and "$" in span.content for span in line.spans
         ):
-            lines.append(_clamp_line_formulas(line, chars, block_centers, block_rows))
+            lines.append(finish(line))
             continue
-        next_line = block.lines[li + 1] if li + 1 < len(block.lines) else None
         next_text = (
             next_line.spans[0].content if next_line and next_line.spans and next_line.spans[0].kind == "text" else ""
         )
@@ -2460,7 +2638,7 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
         unchanged: dict[int, int] = {}
         cleaned = _content_parts(content, unchanged, trailing_after=next_text)
         if cleaned == _FORMULA.split(content):
-            lines.append(_clamp_line_formulas(line, chars, block_centers, block_rows))
+            lines.append(finish(line))
             continue
         line_chars = chars_in(chars, line.bbox, tol=1.0)
         if chars and block_rows:
@@ -2493,7 +2671,7 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
             clean_rel[op] > orig_rel[op] and restored_rel[op] < clean_rel[op] for op in _RELATION_CHARS
         )
         if line_chars and (total != found or scripts != restored or relation_missed):
-            lines.append(_clamp_line_formulas(line, chars, block_centers, block_rows))
+            lines.append(finish(line))
             continue
         originals = [s for s in line.spans if s.kind == "inline_formula" and s.content.strip()]
         index = 0
@@ -2503,7 +2681,7 @@ def clean_formula_lines(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBloc
                     if index in unchanged:
                         new_line.spans[j] = originals[unchanged[index]]
                     index += 1
-        lines.extend(_clamp_line_formulas(row, chars, block_centers, block_rows) for row in refined.lines)
+        lines.extend(finish(row) for row in refined.lines)
     return block.model_copy(update={"lines": lines})
 
 

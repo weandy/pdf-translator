@@ -22,8 +22,10 @@ COVER_PAD = 1.0  # 扫描页盖住原文的矩形向外扩一点：解析器的�
 
 # PyMuPDF 运行时有这些常量，但类型声明里没有；取值见官方文档 Page.apply_redactions
 _IMAGE_NONE = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
+_IMAGE_REMOVE = getattr(pymupdf, "PDF_REDACT_IMAGE_REMOVE", 1)
 _LINE_ART_REMOVE_IF_COVERED = getattr(pymupdf, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED", 1)
 _TEXT_REMOVE = getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0)
+_TEXT_NONE = getattr(pymupdf, "PDF_REDACT_TEXT_NONE", 1)
 _LINE_ART_NONE = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
 
 
@@ -128,6 +130,29 @@ def _safe_body_rects(page: pymupdf.Page, rects: list[Rect]) -> list[Rect]:
     return [piece for group in pieces for piece in group]
 
 
+def _raster_text_rects(page: pymupdf.Page, spans: Sequence[tuple[Rect, float]]) -> list[pymupdf.Rect]:
+    """在原生页中找与 OCR 文字行重合的独立二值图，保留图表和页面底纹。"""
+    images = [(info, pymupdf.Rect(info["bbox"])) for info in page.get_image_info()]
+    candidates = [
+        rect
+        for i, (info, rect) in enumerate(images)
+        if info["bpc"] == info["colorspace"] == 1
+        and rect.width >= 4 * rect.height > 0
+        and not any(i != j and rect.intersects(other) for j, (_, other) in enumerate(images))
+        and any(
+            rect.height <= 1.5 * size
+            and abs(rect.x0 - box.x0) <= 0.5 * size
+            and abs(rect.y0 - box.y0) <= 0.4 * size and abs(rect.y1 - box.y1) <= 0.4 * size
+            and 0.75 * rect.width <= box.width <= 1.15 * rect.width
+            for box, size in spans
+        )
+    ]  # fmt: skip
+    if not candidates:
+        return []
+    native = [pymupdf.Point(*box.center) for row in _glyph_rows(page) for box in row]
+    return [rect for rect in candidates if not any(point in rect for point in native)]
+
+
 def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[int] | None = None) -> int:
     """返回实际去字的块数。
 
@@ -138,6 +163,7 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
     by_page: dict[int, list[Rect]] = defaultdict(list)
     overflows: dict[int, list[Rect]] = defaultdict(list)
     labels: dict[int, list[Rect]] = defaultdict(list)
+    text_rows: dict[int, list[tuple[Rect, float]]] = defaultdict(list)
     for b in blocks:
         if b.type is BlockType.FIGURE_TEXT:
             labels[b.page].append(_label_band(b.bbox))
@@ -159,6 +185,8 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
                 ):
                     overflows[b.page].append(f.bbox)
             for span in b.spans:
+                if span.kind == "text" and sum(c.isalpha() for c in span.text) >= 4 and b.page not in scanned:
+                    text_rows[b.page].append((span.bbox, span.size))
                 if span.bbox.x1 > b.bbox.x1 and span.bbox.height > 0:
                     overflows[b.page].append(
                         Rect(x0=b.bbox.x1 - 1.0, y0=span.bbox.y0, x1=span.bbox.x1 + 0.5, y1=span.bbox.y1)
@@ -176,6 +204,7 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
             body_rects = [*by_page[page_no], *overflows[page_no]]
             if body_rects and page_no not in scanned:
                 body_rects = _safe_body_rects(page, body_rects)
+            raster_text = _raster_text_rects(page, text_rows[page_no]) if text_rows[page_no] else []
             for rects, graphics in ((labels[page_no], _LINE_ART_NONE), (body_rects, _LINE_ART_REMOVE_IF_COVERED)):
                 if not rects:
                     continue
@@ -185,6 +214,10 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
                         # 电子版有自己的纸色和底纹，去字时直接露出背景。扫描页另行覆盖原图。
                         page.add_redact_annot(clip, fill=(), cross_out=False)
                 page.apply_redactions(images=_IMAGE_NONE, graphics=graphics, text=_TEXT_REMOVE)
+            if raster_text:
+                for rect in raster_text:
+                    page.add_redact_annot(rect, fill=(), cross_out=False)
+                page.apply_redactions(images=_IMAGE_REMOVE, graphics=_LINE_ART_NONE, text=_TEXT_NONE)
             for box, color in covers:
                 page.draw_rect(box, color=None, fill=color, overlay=True)
         doc.save(tmp, garbage=3, deflate=True)

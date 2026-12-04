@@ -19,12 +19,14 @@ from pydantic import BaseModel
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document
 
-VERSION = 10  # 排除链接框擦边纳入的字形，重建原文锚点
+VERSION = 11  # 重建引用与相邻译段的链接定位
 _PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
 _COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
 _SPACE = re.compile(r"\s+")
 _EDGE = " \t\n[]()（）【】,，;；:：.–—-−∗*†‡\u200b\ufeff"
 _NUMBER = re.compile(r"\d+(?:[.\-–]\d+)*[a-z]?")
+_EQUATION_ANCHOR = re.compile(r"[（(](\d+(?:\.\d+)*[a-z]?)[）)]")
+_ET_AL = re.compile(r"([A-Z][A-Za-z'’\-]+(?:\s+[A-Z][A-Za-z'’\-]+)*)\s+et\s+al\.?")
 _SUBFIGURE = re.compile(r"(\d+(?:[.-]\d+)*)[（(]([A-Za-z])[）)]")
 _URI_HOST = re.compile(r"https?://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/[^/?#]", re.I)
 _URI_END = re.compile(r"[.,;:!?)}\]]*(?:$|[\s。，、；：！？）】])")
@@ -466,6 +468,10 @@ def _short_numbered_ref(kind: str, core: str) -> bool:
     return core.isdecimal() and kind.casefold() == f"r{core}"
 
 
+def _equation_spots(number: str, text: str) -> list[tuple[int, str]]:
+    return [(m.start(), m[0]) for m in re.finditer(rf"[（(]{re.escape(number)}[）)]", text)]
+
+
 def _literal_candidates(
     link: PdfLink,
     text: str,
@@ -533,6 +539,17 @@ def _literal_candidates(
         if sup_spots := [p for p in _number_positions(text, num, sup_ranges) if _in_sup(sup_ranges, p, len(num))]:
             return num, sup_spots
     spots = occurrences(text, core)
+    if not spots and spaced is not None and (author := _ET_AL.fullmatch(link.anchor.strip(_EDGE))):
+        # 叙述式作者年份引用也出现在没有 cite 命名的出版商书签里。
+        surname = r"\s+".join(re.escape(word) for word in author[1].split())
+        names = list(
+            re.finditer(rf"(?<![A-Za-z'’\-]){surname}\s*等(?:人)?(?=\s*[（(]\s*\d{{4}}[a-z]?\s*[）)])", spaced)
+        )
+        if len(names) == 1:
+            pos = offsets.index(names[0].start())
+            return compact(names[0][0]), [pos]
+        if names:
+            return "", []
     if not spots and link.kind == "cite":  # 作者-年份引用：“et al.”可能被译成“等”，退而找姓氏
         surname = re.match(r"[A-Za-z][A-Za-z'\-]{2,}", core)
         if surname:
@@ -561,7 +578,12 @@ def _candidates(
 
 
 def locate(
-    links: Sequence[PdfLink], pieces: dict[str, str], siblings: dict[str, list[str]] | None = None
+    links: Sequence[PdfLink],
+    pieces: dict[str, str],
+    siblings: dict[str, list[str]] | None = None,
+    *,
+    adjacent: Mapping[str, Sequence[str]] | None = None,
+    sources: Mapping[str, str] | None = None,
 ) -> list[PdfLink]:
     """在每块的译文（pieces：块 id → 这一块的译文）里定位链接文字，填 text 与 nth。
 
@@ -578,12 +600,20 @@ def locate(
     for link in links:
         by_block[link.block_id].append(link)
 
-    def take(link: PdfLink, block_id: str, subfigure: tuple[str, str] | None) -> bool:
+    def take(
+        link: PdfLink,
+        block_id: str,
+        subfigure: tuple[str, str] | None,
+        *,
+        moved: tuple[int, str] | None = None,
+    ) -> bool:
         if block_id not in prepared:
             return False
         text, sup_ranges, spaced, offsets = prepared[block_id]
         uri_part = uri_parts.get(id(link))
-        if uri_part is not None:
+        if moved is not None:
+            spots = [moved]
+        elif uri_part is not None:
             spots = _uri_part_candidates(text, link.uri, *uri_part, spaced, offsets)
         elif subfigure is not None:
             spots = _subfigure_candidates(text, subfigure, sup_ranges)
@@ -605,13 +635,37 @@ def locate(
         link.block_id, link.text, link.nth = block_id, needle, occurrences(text, needle).index(pos)
         return True
 
+    pending: list[PdfLink] = []
     for link in ordered:
         if link.block_id is None:
             continue
         subfigure = _subfigure_part(link, by_block[link.block_id])
         if take(link, link.block_id, subfigure):
             continue
-        for other in (siblings or {}).get(link.block_id, []):
-            if other != link.block_id and take(link, other, subfigure):
-                break
+        if not any(
+            other != link.block_id and take(link, other, subfigure) for other in (siblings or {}).get(link.block_id, [])
+        ):
+            pending.append(link)
+    if adjacent and sources:
+        moves: dict[tuple[str, int, str], list[PdfLink]] = defaultdict(list)
+        for link in pending:
+            anchor = _EQUATION_ANCHOR.fullmatch(compact(link.anchor))
+            if not link.block_id or link.kind not in {"equation", "eq"} or not anchor:
+                continue
+            origin = compact(sources.get(link.block_id, ""))
+            number = anchor[1]
+            if len(_equation_spots(number, origin)) != 1:
+                continue
+            spots = [
+                (bid, pos, word)
+                for bid in adjacent.get(link.block_id, ())
+                if bid in prepared and not _equation_spots(number, compact(sources.get(bid, "")))
+                for pos, word in _equation_spots(number, prepared[bid][0])
+            ]
+            if len(spots) == 1:
+                moves[spots[0]].append(link)
+        # 先完成正常定位。跨译段只接收唯一的新位置，多个原锚点竞争时保留未定位。
+        for (bid, pos, word), matches in moves.items():
+            if len(matches) == 1:
+                take(matches[0], bid, None, moved=(pos, word))
     return out

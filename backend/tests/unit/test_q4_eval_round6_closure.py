@@ -45,8 +45,8 @@ from pdftr.translation.service import (
 
 def test_r6_regression_uses_current_versions():
     assert VALIDATION_VERSION == 8
-    assert LINKS_VERSION == 10
-    assert EXPORT_CACHE_VERSION == 24
+    assert LINKS_VERSION == 11
+    assert EXPORT_CACHE_VERSION == 25
     assert PROMPT_VERSION == "v9"
 
 

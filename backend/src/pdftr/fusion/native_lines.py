@@ -1,0 +1,229 @@
+"""仅在原文字形能证实归属时修复解析器遗漏、拆散的正文行。"""
+
+import re
+from collections import Counter
+from collections.abc import Sequence
+from difflib import SequenceMatcher
+from itertools import pairwise
+from statistics import median
+
+from pdftr.domain.chars import Char
+from pdftr.domain.ir import BlockType
+from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
+from pdftr.domain.text import RICH_TAG
+from pdftr.fusion.formula_align import _RECOVERY_MATH_FONT, _box, _line_row, _native_math_run_to_latex, visual_lines
+from pdftr.fusion.text_fix import main_metrics, script_glyph, text_of
+
+_WORD = re.compile(r"[A-Za-z]{2,}")
+_CODE_MARK = re.compile(r"[{}\[\];\x60\\]|[#!](?:\s|!)|(?::=|=>|==|!=|<-|&&|\|\||\w_\w)|(?<!\w)--[a-z]")
+_CODE_START = re.compile(
+    r"^(?:[$>#]|(?:def|class|function|procedure|import|return|begin|end|repeat|foreach|if|else|while|set|"
+    r"echo|printf|print|sudo|cd|git|python\d?|pip\d?|npm|curl|wget|export)\b|[a-z]\w*\s*\()",
+    re.I,
+)
+_ARITHMETIC_LINE = re.compile(r"[a-z0-9\s+*/×÷=−.,():<>≤≥-]+")
+_PROSE = re.compile(r"\b(?:is|are|was|were|can|could|has|have|would|will)\b[^.!?]*[.!?](?:\s|$)", re.I)
+
+
+def prose_in_code_block(block: LayoutBlock, chars: Sequence[Char]) -> LayoutBlock:
+    if block.type is not BlockType.CODE or block.source_type != "code_body" or not chars:
+        return block
+    text = "\n".join(span.content for line in block.lines for span in line.spans)
+    lines = [re.sub(r"^\s*\d+[.)]\s+", "", line).strip() for line in text.splitlines() if line.strip()]
+    if (
+        not _PROSE.search(text)
+        or any(re.search(r"mono|courier|typewriter", c.font, re.I) for c in chars)
+        or _CODE_MARK.search(text)
+        or any(
+            _CODE_START.match(line)
+            or (len(_WORD.findall(line)) < 4 and not (_ARITHMETIC_LINE.fullmatch(line) and "=" in line))
+            for line in lines
+        )
+    ):
+        return block
+    rows = [row for row in visual_lines(chars) if any(c.c.strip() for c in row)]
+    if not _same_text(text, " ".join(map(text_of, rows))):
+        return block
+    return block.model_copy(update={"type": BlockType.TEXT, "lines": [_native_line(row) for row in rows]})
+
+
+def _same_text(parser: str, native: str) -> bool:
+    def key(text: str) -> str:
+        return "".join(c for c in RICH_TAG.sub("", text).casefold() if c.isalnum())
+
+    left, right = key(parser), key(native)
+    return min(len(left), len(right)) >= 8 and SequenceMatcher(None, left, right, autojunk=False).ratio() >= 0.84
+
+
+def _native_line(
+    row: Sequence[Char], *, footnote: bool = False, fragments: Sequence[Sequence[Char]] = ()
+) -> LayoutLine:
+    positions = [i for i, c in enumerate(row) if c.c.strip()]
+    glyphs = [row[i] for i in positions]
+    box = _box(glyphs)
+    if not footnote:
+        return LayoutLine(bbox=box, spans=[LayoutSpan(kind="text", content=text_of(row), bbox=box)])
+    size, baseline = main_metrics(glyphs)
+    spans: list[LayoutSpan] = []
+    math_runs: dict[int, int] = {}
+    for fragment in fragments:
+        ids = {id(c) for c in fragment if c.c.strip()}
+        found = [n for n, c in enumerate(glyphs) if id(c) in ids]
+        if (
+            found and len(found) == len(ids) == found[-1] - found[0] + 1
+            and any(c.c in "=<>≤≥≠" for c in fragment)
+            and any(c.c.isalnum() and script_glyph(c, size, baseline) for c in fragment)
+        ):  # fmt: skip
+            math_runs[found[0]] = found[-1] + 1
+
+    def append_text(start: int, stop: int) -> None:
+        spans.append(
+            LayoutSpan(
+                kind="text", content=text_of(row[positions[start] : positions[stop - 1] + 1]),
+                bbox=_box(glyphs[start:stop]),
+            )
+        )  # fmt: skip
+
+    i = 0
+    while i < len(glyphs) and glyphs[i].c.isdecimal() and script_glyph(glyphs[i], size, baseline):
+        i += 1
+    if i:
+        spans.append(LayoutSpan(kind="text", content=f"<sup>{text_of(glyphs[:i])}</sup>", bbox=_box(glyphs[:i])))
+    start = i
+    while i < len(glyphs):
+        atom = glyphs[i]
+        end = math_runs.get(i, i + 1)
+        if i not in math_runs and (
+            atom.c.isalpha()
+            and (atom.italic or not atom.c.isascii() or _RECOVERY_MATH_FONT.search(atom.font))
+            and not script_glyph(atom, size, baseline)
+        ):
+            while end < len(glyphs):
+                ch = glyphs[end]
+                if not ch.c.isalnum() or not script_glyph(ch, size, baseline):
+                    break
+                if ch.bbox.x0 - glyphs[end - 1].bbox.x1 > 0.2 * size:
+                    break
+                end += 1
+        if end > i + 1:
+            if i > start:
+                append_text(start, i)
+            math = glyphs[i:end]
+            spans.append(LayoutSpan(kind="inline_formula", content=_native_math_run_to_latex(math), bbox=_box(math)))
+            start = end
+        i = end
+    if start < len(glyphs):
+        append_text(start, len(glyphs))
+    return LayoutLine(bbox=box, spans=spans)
+
+
+def footnote_fragments(blocks: Sequence[LayoutBlock], glyphs: Sequence[list[Char]], linked: set[int]) -> dict[int, int]:
+    """吸收落在同一脚注正文行内的单行小框，保留另起的脚注。"""
+    notes = [(b, chars) for b, chars in zip(blocks, glyphs, strict=True) if b.type is BlockType.FOOTNOTE and chars]
+    hosts = [(b, chars) for b, chars in notes if len(b.lines) > 1 and not b.discarded]
+    owners: dict[int, int] = {}
+    for fragment, chars in notes:
+        if len(fragment.lines) != 1 or fragment.order in linked or fragment.discarded or fragment.bbox.area == 0:
+            continue
+        matches = []
+        for host, host_chars in hosts:
+            overlap = fragment.bbox.intersection(host.bbox)
+            if (
+                overlap is None
+                or overlap.area < 0.9 * fragment.bbox.area
+                or fragment.bbox.width > 0.55 * host.bbox.width
+            ):
+                continue
+            child = {id(c) for c in chars if c.c.strip()}
+            if not child:
+                continue
+            if any(
+                child.issubset(id(c) for c in row)
+                and any(c.c.isalpha() and c.bbox.center[0] < fragment.bbox.x0 for c in row)
+                and any(c.c.isalpha() and c.bbox.center[0] > fragment.bbox.x1 for c in row)
+                for row in visual_lines([*host_chars, *chars])
+            ):
+                matches.append(host.order)
+        if len(matches) == 1:
+            owners[fragment.order] = matches[0]
+    return owners
+
+
+def restore_native_lines(
+    block: LayoutBlock, chars: Sequence[Char], fragments: Sequence[Sequence[Char]] = ()
+) -> LayoutBlock:
+    if block.type not in {BlockType.TEXT, BlockType.FOOTNOTE} or not block.lines or not chars or block.discarded:
+        return block
+    attached = [c for fragment in fragments for c in fragment]
+    owned = [*chars, *attached]
+    rows = [row for row in visual_lines(owned) if any(c.c.strip() for c in row)]
+    note = block.type is BlockType.FOOTNOTE
+    if not rows or (len(rows) <= len(block.lines) and not note):
+        return block
+    centers = [median(c.bbox.center[1] for c in row) for row in rows]
+    mapped = [_line_row(line, owned, centers) for line in block.lines]
+    if mapped != sorted(mapped):
+        return block
+    raw = [text_of(row) for row in rows]
+    parsed = [" ".join(s.content for s in line.spans if s.kind == "text") for line in block.lines]
+    fragments_ids = {id(c) for c in attached if c.c.strip()}
+    fragment_rows = {i for i, row in enumerate(rows) if any(id(c) in fragments_ids for c in row)}
+    replacements: dict[int, LayoutLine] = {}
+    for i, (a, b) in enumerate(pairwise(mapped)):
+        if b <= a + 1 or not (_same_text(parsed[i], raw[a]) and _same_text(parsed[i + 1], raw[b])):
+            continue
+        # 缺失行须夹在已识别的两行之间，保持同一栏的字号、左边缘和行距。
+        size, _ = main_metrics(rows[a])
+        if all(
+            abs(main_metrics(rows[n])[0] - size) <= 0.15 * size
+            and abs(rows[n][0].bbox.x0 - rows[a][0].bbox.x0) <= size
+            and 0.7 * size <= centers[n] - centers[n - 1] <= 1.65 * size
+            for n in range(a + 1, b + 1)
+        ):
+            for n in range(a + 1, b):
+                if len(_WORD.findall(raw[n])) >= 3:
+                    replacements[n] = _native_line(rows[n], footnote=note, fragments=fragments)
+
+    if note:
+        duplicates = Counter(mapped)
+        formula_rows = {
+            n
+            for n, line in zip(mapped, block.lines, strict=True)
+            if any(s.kind == "inline_formula" for s in line.spans)
+        }
+        for n in set(mapped) - formula_rows:
+            row = rows[n]
+            size, baseline = main_metrics(row)
+            lost_head = (
+                n == mapped[0] and len(mapped) > 1 and row[0].c.isdecimal()
+                and script_glyph(row[0], size, baseline)
+                and not re.match(r"\s*(?:<sup>)?\d", parsed[0])
+                and _same_text(parsed[0], raw[n])
+            )  # fmt: skip
+            if len(_WORD.findall(raw[n])) >= 3 and (duplicates[n] > 1 or lost_head or n in fragment_rows):
+                replacements[n] = _native_line(row, footnote=True, fragments=fragments)
+
+        # 受影响脚注的其他行也可能有漏抽的上下标。只有正文能和原生行对齐时才补。
+        if replacements:
+            for n, source in zip(mapped, parsed, strict=True):
+                if n in replacements or n in formula_rows or not _same_text(source, raw[n]):
+                    continue
+                line = _native_line(rows[n], footnote=True)
+                if any(
+                    s.kind == "inline_formula"
+                    and "".join(text_of([c for c in rows[n] if s.bbox.contains_point(*c.bbox.center)]).split())
+                    not in "".join(RICH_TAG.sub("", source).split())
+                    for s in line.spans
+                ):
+                    replacements[n] = line
+
+    # 只有每个内嵌片段都进入了重建行，调用方才能收掉独立的解析块。
+    if not replacements or fragment_rows - replacements.keys():
+        return block
+    all_lines: list[LayoutLine] = []
+    for n in range(mapped[0], mapped[-1] + 1):
+        if n in replacements:
+            all_lines.append(replacements[n])
+        else:
+            all_lines.extend(line for j, line in zip(mapped, block.lines, strict=True) if j == n)
+    return block.model_copy(update={"lines": all_lines})

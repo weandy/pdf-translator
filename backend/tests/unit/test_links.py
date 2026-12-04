@@ -7,8 +7,8 @@ import pymupdf
 import pytest
 
 from pdftr.domain.geometry import Rect
-from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page
-from pdftr.rendering.export import _rects, export_pdf_to_path
+from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, Page, Segment, SegmentStatus
+from pdftr.rendering.export import _rects, export_pdf_to_path, place_links
 from pdftr.rendering.links import PdfLink, _link_anchor, _text_lines, compact, extract_links, locate
 from pdftr.rendering.typesetter import Placed
 
@@ -156,6 +156,40 @@ def test_author_year_split_links_and_hyphenation():
     got = locate([_link("Peters et al.", x=0), _link("2018a;", x=10), _link("Rad-", x=20), _link("ford et al.,", y=10),
                   _link("2018)", y=10, x=10)], pieces)  # fmt: skip
     assert _found(got) == [("Petersetal", 0), ("2018a", 0), ("Rad", 0), ("fordetal", 0), ("2018", 1)]
+
+
+def test_narrative_author_year_accepts_chinese_et_al_for_publisher_links() -> None:
+    link = _link("Han-Smith et al.", kind="publisher")
+    assert _found(locate([link], {"b1": "见Han-Smith 等（2025）的结果。"})) == [("Han-Smith等", 0)]
+    for text in ("P-Han-Smith等（2025）", "Han-Smith 等多项工作", "Han-Smith等（2025）和Han-Smith等（2026）"):
+        assert _found(locate([link], {"b1": text})) == [("", 0)]
+
+
+def test_equation_link_can_follow_a_moved_exact_reference_into_an_adjacent_segment() -> None:
+    a = Block(id="a", page=0, order=0, type=BlockType.TEXT, bbox=Rect.of([10, 40, 180, 60]),
+              style=BlockStyle(font_size=10), translatable=True)  # fmt: skip
+    b = Block(id="b", page=0, order=2, type=BlockType.TEXT, bbox=Rect.of([10, 100, 150, 120]),
+              style=BlockStyle(font_size=10), translatable=True)  # fmt: skip
+    blocks = Page(index=0, width=300, height=400, blocks=[a, b])
+    doc = Document(job_id="job", pages=[blocks])
+    first = Segment(id="first", job_id="job", block_ids=["a"], source="The resulting value",
+                    target="由平衡式（72）得到的结果", status=SegmentStatus.DONE)  # fmt: skip
+    next_seg = Segment(id="next", job_id="job", block_ids=["b"], source="satisfies the relation (72).",
+                       target="满足该关系。", status=SegmentStatus.DONE)  # fmt: skip
+    link = _link("(72)", kind="equation", block="b")
+    (moved,) = place_links([link], doc, [first, next_seg])
+    assert (moved.block_id, moved.text) == ("a", "（72）")
+    assert moved.dest_page == link.dest_page and moved.rect == link.rect
+
+    for source, target in (
+        ("The value derived from (72)", "由平衡式（72）得到的结果"),
+        ("The resulting value", "结果是72"),
+        ("The resulting value", "式（72）和(72)"),
+        ("The text above is complete.", "本段已经给出式（72）。"),
+    ):
+        candidate = first.model_copy(update={"source": source, "target": target})
+        (unmatched,) = place_links([link], doc, [candidate, next_seg])
+        assert not unmatched.text and unmatched.block_id == "b"
 
 
 def test_figure_numbers_prefer_chinese_labels_and_skip_decimals():

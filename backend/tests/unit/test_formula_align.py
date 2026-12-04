@@ -8,6 +8,7 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
 from pdftr.fusion.formula_align import (
     _content_parts,
+    _repair_native_formula_edges,
     _rich_slice,
     clean_formula_lines,
     exclude_formula_chars,
@@ -32,6 +33,115 @@ def _chars(lines: list[str], size: float = 10.0) -> list[Char]:
 
 def _text(chars, idx) -> str:
     return "".join(chars[k].c for k in idx)
+
+
+def test_native_product_moves_the_last_bold_operand_out_of_prose() -> None:
+    glyphs = _chars(["Q=R·S, then words"])
+    glyphs[3].font, glyphs[4].bold = "MTSYN", True
+    box = Rect.of([10, 0, 90, 10])
+    line = LayoutLine(bbox=box, spans=[
+        LayoutSpan(kind="inline_formula", content="Q=R", bbox=Rect.of([10, 0, 25, 10])),
+        LayoutSpan(kind="text", content="S, then words", bbox=Rect.of([30, 0, 90, 10])),
+    ])  # fmt: skip
+    formula, after = _repair_native_formula_edges(line, glyphs).spans
+    assert formula.content == r"Q=R \cdot \mathbf{S}"
+    assert formula.bbox.x1 == glyphs[4].bbox.x1 == after.bbox.x0
+    assert after.content == ", then words"
+    glyphs[4].bold = False
+    assert _repair_native_formula_edges(line, glyphs).spans == line.spans
+
+
+def test_native_operator_between_adjacent_formulas_combines_their_boxes() -> None:
+    glyphs = _chars(["(a)∗f(b)"])
+    glyphs[3].font = "CMSY10"
+    line = LayoutLine(bbox=Rect.of([10, 0, 50, 10]), spans=[
+        LayoutSpan(kind="inline_formula", content="(a)", bbox=Rect.of([10, 0, 25, 10])),
+        LayoutSpan(kind="inline_formula", content="f(b)", bbox=Rect.of([30, 0, 50, 10])),
+    ])  # fmt: skip
+    (formula,) = _repair_native_formula_edges(line, glyphs).spans
+    assert formula.content == r"(a) \ast f(b)"
+    assert formula.bbox == line.bbox
+
+
+def test_native_closing_brace_completes_cropping_without_next_word() -> None:
+    glyphs = _chars(["{2,4} next"])
+    line = LayoutLine(bbox=Rect.of([10, 0, 60, 10]), spans=[
+        LayoutSpan(kind="inline_formula", content=r"\{2,4\}", bbox=Rect.of([10, 0, 31, 10])),
+        LayoutSpan(kind="text", content="next", bbox=Rect.of([40, 0, 60, 10])),
+    ])  # fmt: skip
+    formula, text = _repair_native_formula_edges(line, glyphs).spans
+    assert formula.bbox.x1 == glyphs[4].bbox.x1 == 35
+    assert text.content == "next"
+
+
+def test_native_superscript_survives_neighbor_line_and_preserves_transpose() -> None:
+    chars = _chars(["previous words", "A R eT then"])
+    for c in chars:
+        if c.line == 0:
+            c.bbox = c.bbox.model_copy(update={"y0": 8, "y1": 20})
+            c.origin_y = 16
+        else:
+            c.origin_y = 28
+    power, transpose = chars[18:20]
+    power.bbox = power.bbox.model_copy(update={"y0": 16, "y1": 24})
+    power.size, power.origin_y = 7, 23
+    transpose.c, transpose.size, transpose.origin_y = "⊤", 7, 23
+    transpose.bbox = transpose.bbox.model_copy(update={"y0": 16, "y1": 24})
+    lines = [
+        LayoutLine(bbox=Rect.of([10, 8, 80, 20]), spans=[
+            LayoutSpan(kind="text", content="previous words", bbox=Rect.of([10, 8, 80, 20])),
+        ]),
+        LayoutLine(bbox=Rect.of([10, 20, 65, 30]), spans=[
+            LayoutSpan(kind="text", content="A", bbox=Rect.of([10, 20, 15, 30])),
+            LayoutSpan(kind="inline_formula", content="R^{e}", bbox=Rect.of([20, 19, 40, 30])),
+            LayoutSpan(kind="text", content="then", bbox=Rect.of([45, 20, 65, 30])),
+        ]),
+    ]  # fmt: skip
+    block = LayoutBlock(bbox=Rect.of([10, 8, 80, 30]), type=BlockType.TEXT, order=0, lines=lines)
+    formula = clean_formula_lines(block, chars).lines[1].spans[1]
+    assert formula.content == r"R^{e \top}" and formula.bbox.y0 == transpose.bbox.y0
+
+
+def test_split_numeric_groups_use_the_original_text_and_leave_a_separate_formula() -> None:
+    first, second = "Use X (q=2, 4, 8) here [12,13,", "27] for evidence."
+    chars = _chars([first, second])
+    one = Rect.of([10, 0, 10 + 5 * len(first), 10])
+    two = Rect.of([10, 20, 10 + 5 * len(second), 30])
+    block = LayoutBlock(
+        type=BlockType.TEXT, order=0, bbox=Rect.of([10, 0, one.x1, 30]), lines=[
+            LayoutLine(bbox=one, spans=[
+                LayoutSpan(kind="text", content="Use", bbox=Rect.of([10, 0, 25, 10])),
+                LayoutSpan(kind="inline_formula", content="X (q=2,4,", bbox=Rect.of([30, 0, 85, 10])),
+                LayoutSpan(kind="text", content="8) here", bbox=Rect.of([85, 0, 120, 10])),
+                LayoutSpan(kind="inline_formula", content="^{[12,13}", bbox=Rect.of([120, 0, one.x1, 10])),
+            ]),
+            LayoutLine(bbox=two, spans=[LayoutSpan(kind="text", content=second, bbox=two)]),
+        ],
+    )  # fmt: skip
+    repaired = clean_formula_lines(block, chars)
+    _, formula, params, cite = repaired.lines[0].spans
+    assert formula.content == "X" and formula.bbox.x1 == chars[4].bbox.x1
+    assert params.content == "(q=2, 4, 8) here"
+    assert cite.kind == "text" and cite.content == "[12,13,"
+
+
+def test_native_comparison_after_accent_promotes_the_complete_quantity() -> None:
+    row = _chars(["for v˙¯ ≪ 80 units are used."])
+    row[4].italic = True
+    for i in (5, 6):
+        row[i].font = "MTSYN"
+        row[i].bbox = Rect.of([31, -2 - (6 - i), 35, 7])
+    row[8].font = "MTSYN"
+    # 压掉模拟字形间的多余空格，令算符与变量仍在同一个表达式内。
+    row[8].bbox = Rect.of([38, 0, 43, 10])
+    box = Rect.of([10, -3, row[-1].bbox.x1, 10])
+    block = LayoutBlock(type=BlockType.TEXT, order=0, bbox=box, lines=[LayoutLine(bbox=box, spans=[
+        LayoutSpan(kind="text", content="for ˙v 80 units are used.", bbox=box),
+    ])])  # fmt: skip
+    before, expr, after = recover_omitted_native_math_spans(block, row).lines[0].spans
+    assert before.content.strip() == "for"
+    assert expr.content == r"\dot{\bar{v}} \ll 80"
+    assert after.content.strip() == "units are used."
 
 
 @pytest.mark.parametrize(

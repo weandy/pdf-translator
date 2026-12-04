@@ -10,6 +10,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -818,7 +819,24 @@ def place_links(
     links: list[PdfLink], doc: Document, segments: list[Segment], shown: Callable[[Segment], str] = _exported_text
 ) -> list[PdfLink]:
     siblings = {bid: seg.block_ids for seg in segments for bid in seg.block_ids}
-    return locate(links, block_pieces(doc, segments, shown), siblings)
+    blocks = {b.id: b for b in doc.blocks()}
+    adjacent: dict[str, list[str]] = {}
+    for prev, nxt in pairwise(segments):
+        left, right = blocks.get(prev.block_ids[-1]), blocks.get(nxt.block_ids[0])
+        if (
+            left is None or right is None or left.page != right.page
+            or left.type is not BlockType.TEXT or right.type is not BlockType.TEXT
+            or not re.search(r"[A-Za-z0-9]$", RICH_TAG.sub("", prev.source).rstrip())
+            or not re.match(r"[a-z]", RICH_TAG.sub("", nxt.source).lstrip())
+        ):  # fmt: skip
+            continue
+        overlap = min(left.bbox.x1, right.bbox.x1) - max(left.bbox.x0, right.bbox.x0)
+        if overlap >= 0.5 * min(left.bbox.width, right.bbox.width) and left.bbox.y1 <= right.bbox.y0:
+            # 公式上下的两段正文可能是同一个句子，只有紧接的同栏译段可接收移过去的引用。
+            adjacent.setdefault(left.id, []).append(right.id)
+            adjacent.setdefault(right.id, []).append(left.id)
+    sources = block_pieces(doc, segments, lambda seg: seg.source) if adjacent else None
+    return locate(links, block_pieces(doc, segments, shown), siblings, adjacent=adjacent, sources=sources)
 
 
 def export_pdf(

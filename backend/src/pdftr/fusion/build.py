@@ -41,6 +41,7 @@ from pdftr.fusion.formula_align import (
     refine_block,
     visual_lines,
 )
+from pdftr.fusion.native_lines import footnote_fragments, prose_in_code_block, restore_native_lines
 from pdftr.fusion.relocate import RelocationReport, dedupe_page_blocks, relocate
 from pdftr.fusion.structure import margin_marks, split_layout
 from pdftr.fusion.style import block_style
@@ -54,6 +55,7 @@ from pdftr.fusion.text_fix import (
     restore_caption_label,
     restore_citation_superscripts,
     restore_dropped_subscripts,
+    restore_url_punctuation,
     script_glyph,
     strip_fake_scripts,
     text_of,
@@ -177,6 +179,10 @@ def _fuse_relocated(
     endpoints: dict[tuple[int, int], tuple[Block, Block]] = {}
     native_chars: dict[int, list[Char]] = {}
     by_index = {page.index: page for page in layout.pages}
+    linked_orders: dict[int, set[int]] = defaultdict(set)
+    for link, prev in rel.links.items():
+        for page_index, order in (link, prev):
+            linked_orders[page_index].add(order)
     native_captions: set[str] = set()
     for cp in sorted(char_pages, key=lambda page: page.index):
         if cp.kind is PageKind.NATIVE:
@@ -207,7 +213,25 @@ def _fuse_relocated(
         marks = margin_marks(orphans) if cp.kind is PageKind.NATIVE else []
         kept_on_background: set[int] = set()
         inserted = 0
+        owners = footnote_fragments(lp.blocks, per_block, linked_orders[cp.index]) if cp.kind is PageKind.NATIVE else {}
+        fragments: dict[int, list[list[Char]]] = defaultdict(list)
+        for lb, chars in zip(lp.blocks, per_block, strict=True):
+            if lb.order in owners:
+                fragments[owners[lb.order]].append(chars)
+        restored_notes: dict[int, tuple[LayoutBlock, list[Char]]] = {}
+        for lb, chars in zip(lp.blocks, per_block, strict=True):
+            if (attached := fragments.get(lb.order)) and (note := restore_native_lines(lb, chars, attached)) is not lb:
+                glyphs = sorted(
+                    [*chars, *(ch for group in attached for ch in group)], key=lambda ch: (ch.line, ch.bbox.x0)
+                )
+                restored_notes[lb.order] = note, glyphs
         for lb, chars in sorted(zip(lp.blocks, per_block, strict=True), key=lambda pair: pair[0].order):
+            if owners.get(lb.order) in restored_notes:
+                continue
+            if lb.order in restored_notes:
+                lb, chars = restored_notes[lb.order]
+            elif cp.kind is PageKind.NATIVE:
+                lb = restore_native_lines(prose_in_code_block(lb, chars), chars)
             if lb.content is not None and not lb.lines:  # 块级解析结果：先拆行、推算行内公式位置
                 lb, total, found = refine_block(lb, chars)
                 report.formulas_unlocated += total - found
@@ -722,7 +746,14 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
             )
             pdf_text = text_of(span_chars)
             stripped = strip_fake_scripts(s.content, span_chars)
-            recovered = recover_dropped_chars(stripped, pdf_text)
+            if (
+                lb.type is BlockType.FOOTNOTE and li == 0 and not spans
+                and re.fullmatch(r"<sup>\d+</sup>", s.content)
+                and any(c.c.isdecimal() and script_glyph(c, body_size, line_baseline) for c in span_chars)
+            ):  # fmt: skip
+                stripped = s.content
+            corrected = restore_url_punctuation(stripped, pdf_text)
+            recovered = recover_dropped_chars(corrected, pdf_text)
             if lb.type is BlockType.CAPTION and li == 0 and s is line.spans[0]:
                 recovered = restore_caption_label(recovered, pdf_text)
             text, replaced = choose(recovered, pdf_text)

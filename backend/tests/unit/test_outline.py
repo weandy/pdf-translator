@@ -48,6 +48,24 @@ def test_bookmarks_win_and_get_translations(tmp_path: Path):
     ]
 
 
+def test_bookmarks_use_the_paper_title_and_only_the_run_in_heading_prefix(tmp_path: Path) -> None:
+    pdf = _pdf(tmp_path, [[1, "Paper Title", 1], [2, "Introduction", 1], [2, "Acknowledgments", 2]])
+    doc, segs = _doc([(0, "Paper Title"), (0, "1 Introduction"), (1, "Acknowledgments")])
+    body = doc.pages[1].blocks[0]
+    body.type = BlockType.TEXT
+    segs[0].target = "论文题名"
+    segs[2].source = "<b>Acknowledgments</b> Research time was provided by the lab."
+    segs[2].target = "<b>致谢</b> 实验室提供了研究时间。"
+    items = build_outline(pdf, doc, segs)
+    assert [(i.segment_id, i.translated) for i in items] == [
+        ("s0", "论文题名"),
+        ("s1", "译:1 Introduction"),
+        ("s2", "致谢"),
+    ]
+    segs[0].status = SegmentStatus.FAILED
+    assert build_outline(pdf, doc, segs)[0].translated == ""
+
+
 def test_without_bookmarks_titles_are_levelled_by_numbering(tmp_path: Path):
     doc, segs = _doc([(0, "Paper Title"), (0, "Abstract"), (1, "3. Method"), (1, "3.1. Model"), (2, "A.2 Proofs")])
     items = build_outline(_pdf(tmp_path), doc, segs)
