@@ -675,6 +675,30 @@ a.spread-preview-link:focus-visible {
   font-size: 12.5px;
   line-height: 1.5;
 }
+.fact-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 3px;
+}
+.fact-skeleton-title,
+.fact-skeleton-line {
+  display: block;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink-soft) 14%, transparent);
+  animation: mode-skeleton-pulse 1.4s ease-in-out infinite;
+}
+.fact-skeleton-title {
+  width: 68%;
+  height: 16px;
+}
+.fact-skeleton-line {
+  width: 96%;
+  height: 13px;
+}
+.fact-skeleton-line.short {
+  width: 72%;
+}
 
 /* 上传：方案 A 纯白圆角卡片 + 极简虚线拖拽框 */
 .upload {
@@ -4736,7 +4760,8 @@ a.spread-preview-link:focus-visible {
   animation: mode-skeleton-pulse 1.4s ease-in-out infinite;
 }
 .mode-panel-skeleton .mode-summary-skeleton {
-  min-height: 36px;
+  min-height: 80px;
+  border: 1px solid transparent;
 }
 @keyframes mode-skeleton-pulse {
   0%,
@@ -4748,7 +4773,9 @@ a.spread-preview-link:focus-visible {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .mode-panel-skeleton .mode-tab-skeleton {
+  .mode-panel-skeleton .mode-tab-skeleton,
+  .fact-skeleton-title,
+  .fact-skeleton-line {
     animation: none;
   }
 }

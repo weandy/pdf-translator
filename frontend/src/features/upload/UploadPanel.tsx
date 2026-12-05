@@ -21,7 +21,7 @@ import {
 } from "@/entities/settings/model";
 import { parsePageRange } from "@/features/upload/pages";
 import { api, type Job, type JobOptions } from "@/shared/api/client";
-import { readCachedConfig, writeCachedConfig } from "@/shared/api/configCache";
+import { usePublicConfig } from "@/shared/api/configCache";
 import { useToast } from "@/shared/feedback/Toast";
 import { fingerprint } from "@/shared/file/fingerprint";
 
@@ -77,19 +77,11 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
   const toast = useToast();
   const {
     data: config,
+    confirmedConfig,
     isPending: configLoading,
     isError: configError,
-    isPlaceholderData: configPlaceholder,
     refetch: refetchConfig,
-  } = useQuery({
-    queryKey: ["config"],
-    queryFn: api.config,
-    placeholderData: readCachedConfig,
-  });
-  const confirmedConfig = config && !configPlaceholder ? config : undefined;
-  useEffect(() => {
-    if (confirmedConfig) writeCachedConfig(confirmedConfig);
-  }, [confirmedConfig]);
+  } = usePublicConfig();
   const [{ items, rangeText, pickSeq }, setSelection] = useState({ items: [] as Item[], rangeText: "", pickSeq: 0 });
   const setItems = (update: SetStateAction<Item[]>) =>
     setSelection((previous) => ({ ...previous, items: typeof update === "function" ? update(previous.items) : update }));

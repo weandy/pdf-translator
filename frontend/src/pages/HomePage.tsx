@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 
@@ -9,6 +9,7 @@ import { TermsModal } from "@/features/legal/TermsModal";
 import { UploadPanel } from "@/features/upload/UploadPanel";
 import { HomeTaskCard } from "@/pages/HomeBatch";
 import { api, type Job } from "@/shared/api/client";
+import { usePublicConfig } from "@/shared/api/configCache";
 import { APP_TITLE, notify } from "@/shared/attention/attention";
 import { useConfirm } from "@/shared/feedback/ConfirmDialog";
 import { useToast } from "@/shared/feedback/Toast";
@@ -29,10 +30,8 @@ export function HomePage({ openSettings }: { openSettings: () => void }) {
   const confirm = useConfirm();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const { data: config } = useQuery({
-    queryKey: ["config"],
-    queryFn: api.config,
-  });
+  const { data: config } = usePublicConfig();
+  const [mountedAt] = useState(Date.now);
   const [termsOpen, setTermsOpen] = useState(false);
   const history = useHistory();
   const [batches, setBatches] = useState<BatchEntry[]>(readBatches);
@@ -52,9 +51,15 @@ export function HomePage({ openSettings }: { openSettings: () => void }) {
   const unreadable = new Set(jobsResult.failedIds);
   const trackedIds = new Set(myJobIds());
   const historyById = new Map(history.map((entry) => [entry.id, entry]));
+  const retentionMs = config && config.retention_hours > 0 ? config.retention_hours * 3_600_000 : null;
+  const isLikelyExpiredPending = (id: string): boolean => {
+    if (retentionMs === null || jobsById.has(id) || unreadable.has(id)) return false;
+    const createdMs = Date.parse(historyById.get(id)?.createdAt ?? "");
+    return Number.isFinite(createdMs) && mountedAt - createdMs > retentionMs;
+  };
   const tasks: TaskEntry[] = [];
   for (const batch of batches) {
-    const liveIds = batch.jobIds.filter((id) => !unavailable.has(id));
+    const liveIds = batch.jobIds.filter((id) => !unavailable.has(id) && !isLikelyExpiredPending(id));
     if (liveIds.length >= 2) {
       tasks.push({ key: `group-${batch.id}`, jobIds: liveIds, createdAt: batch.createdAt, batch });
     } else if (liveIds.length === 1 && liveIds[0]) {
@@ -64,7 +69,7 @@ export function HomePage({ openSettings }: { openSettings: () => void }) {
     }
   }
   for (const id of new Set([...trackedIds, ...jobsById.keys()])) {
-    if (batchIds.has(id) || unavailable.has(id)) continue;
+    if (batchIds.has(id) || unavailable.has(id) || isLikelyExpiredPending(id)) continue;
     const createdAt = jobsById.get(id)?.created_at ?? historyById.get(id)?.createdAt;
     tasks.push({ key: id, jobIds: [id], createdAt });
   }
@@ -238,12 +243,22 @@ export function HomePage({ openSettings }: { openSettings: () => void }) {
               <span>逐段审校与术语微调，支持导出中文版或双语 PDF。</span>
             </li>
             <li>
-              <strong>{config?.free_channel?.enabled ? "开箱直译，自备更强" : "自备模型 · Key 仅存本机"}</strong>
-              <span>
-                {config?.free_channel?.enabled
-                  ? "公开论文可免填 Key 直接翻译；接入自备强模型译质更佳，Key 仅存本机。"
-                  : "支持 DeepSeek、Claude、GPT 等强模型，API Key 仅保存在当前浏览器。"}
-              </span>
+              {config ? (
+                <>
+                  <strong>{config.free_channel?.enabled ? "开箱直译，自备更强" : "自备模型 · Key 仅存本机"}</strong>
+                  <span>
+                    {config.free_channel?.enabled
+                      ? "公开论文可免填 Key 直接翻译；接入自备强模型译质更佳，Key 仅存本机。"
+                      : "支持 DeepSeek、Claude、GPT 等强模型，API Key 仅保存在当前浏览器。"}
+                  </span>
+                </>
+              ) : (
+                <div className="fact-skeleton" aria-busy="true" aria-label="正在加载站点模式说明">
+                  <span className="fact-skeleton-title" aria-hidden="true" />
+                  <span className="fact-skeleton-line" aria-hidden="true" />
+                  <span className="fact-skeleton-line short" aria-hidden="true" />
+                </div>
+              )}
             </li>
           </ul>
         </div>

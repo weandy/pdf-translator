@@ -8,6 +8,7 @@ import type { BatchEntry } from "@/entities/batch/model";
 import type { HistoryEntry } from "@/entities/history/model";
 import { HomePage } from "@/pages/HomePage";
 import { api, type Job, type ServerConfig } from "@/shared/api/client";
+import { clearCachedConfig, writeCachedConfig } from "@/shared/api/configCache";
 import { ConfirmProvider } from "@/shared/feedback/ConfirmDialog";
 
 const fixture = vi.hoisted(() => ({
@@ -132,6 +133,7 @@ describe("首页内容", () => {
     fixture.restoreMyJobs.mockClear();
     fixture.deleteJob.mockReset();
     fixture.removeHistory.mockClear();
+    clearCachedConfig();
     vi.restoreAllMocks();
   });
 
@@ -426,6 +428,93 @@ describe("首页内容", () => {
       const closeBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent === "我已了解")!;
       await act(async () => closeBtn.click());
       expect(host.querySelector('[role="dialog"]')).toBeNull();
+    });
+  });
+
+  it("首次无缓存等待配置期间使用占位而非错画关闭态，命中本地快照后首帧直接展示最终文案与示例入口", async () => {
+    const sampleConfig: ServerConfig = {
+      version: "test",
+      default_base_url: "https://api.deepseek.com",
+      default_mineru_base_url: "https://mineru.net",
+      default_model: "deepseek-chat",
+      default_protocol: "openai",
+      admin_path: "/weandy",
+      server_has_llm_key: false,
+      server_has_parser_token: true,
+      server_has_paddle_token: false,
+      max_upload_mb: 50,
+      max_pages: 200,
+      retention_hours: 24,
+      submission_audit_enabled: false,
+      attributions: [],
+      free_channel: { enabled: true, model_display: "上游渠道 1", max_pages: null, notice: "" },
+      paddle_public_enabled: false,
+      maintenance_mode: false,
+      site_notice: "",
+      demo_job_id: "d000000000000002",
+      demo_title: "Demo Paper",
+    };
+
+    // 1. 首次无缓存：config 尚未返回时，不误画「自备模型 · Key 仅存本机」假文案
+    vi.spyOn(api, "config").mockReturnValue(new Promise(() => {}));
+    await renderHome((host) => {
+      expect(host.querySelector(".fact-skeleton")).not.toBeNull();
+      expect(host.textContent).not.toContain("自备模型 · Key 仅存本机");
+      expect(host.textContent).not.toContain("开箱直译，自备更强");
+    });
+
+    // 2. 命中本地公开配置快照：即使接口尚未返回，首帧直接画出最终文案与示例入口，零闪变
+    writeCachedConfig(sampleConfig);
+    await renderHome((host) => {
+      expect(host.querySelector(".fact-skeleton")).toBeNull();
+      expect(host.textContent).toContain("开箱直译，自备更强");
+      expect(host.textContent).not.toContain("自备模型 · Key 仅存本机");
+      expect(host.querySelector('a.spread-preview-link[href="/jobs/d000000000000002"]')).not.toBeNull();
+    });
+  });
+
+  it("已超过保留期且尚未被后端确认存活的本地旧任务在校验期间不闪现我的任务区块", async () => {
+    const expiredAt = new Date(Date.now() - 72 * 3_600_000).toISOString();
+    const freshAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    writeCachedConfig({
+      version: "test",
+      default_base_url: "https://api.deepseek.com",
+      default_mineru_base_url: "https://mineru.net",
+      default_model: "deepseek-chat",
+      default_protocol: "openai",
+      admin_path: "",
+      server_has_llm_key: false,
+      server_has_parser_token: true,
+      server_has_paddle_token: false,
+      max_upload_mb: 50,
+      max_pages: 200,
+      retention_hours: 24,
+      submission_audit_enabled: false,
+      attributions: [],
+      paddle_public_enabled: false,
+      maintenance_mode: false,
+      site_notice: "",
+      demo_job_id: "",
+      demo_title: "",
+    });
+    vi.spyOn(api, "config").mockReturnValue(new Promise(() => {}));
+
+    fixture.trackedIds = ["expired-pending"];
+    fixture.history = [
+      { id: "expired-pending", hash: "h1", filename: "过期旧任务.pdf", pages: 10, createdAt: expiredAt },
+    ];
+    await renderHome((host) => {
+      expect(host.querySelector('[aria-labelledby="jobs-title"]')).toBeNull();
+      expect(host.textContent).not.toContain("过期旧任务.pdf");
+    });
+
+    // 保留期内的近期 pending 任务仍正常展示查询中；若后端确认旧任务存活（如永久 Demo）也会立即展示
+    fixture.trackedIds = ["expired-pending", "fresh-pending"];
+    fixture.history.push({ id: "fresh-pending", hash: "h2", filename: "近期任务.pdf", pages: 5, createdAt: freshAt });
+    await renderHome((host) => {
+      expect(host.querySelector('[aria-labelledby="jobs-title"]')).not.toBeNull();
+      expect(host.textContent).toContain("近期任务.pdf");
+      expect(host.textContent).not.toContain("过期旧任务.pdf");
     });
   });
 });
