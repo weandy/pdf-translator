@@ -154,7 +154,7 @@ describe("共享 MinerU 上传流程", () => {
     await act(async () => tab.click());
     expect(tab.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector(".mode-summary.byok > span")?.textContent).toBe(
-      "建议接入 DeepSeek 等自备模型，译文更准确，长文不受直译通道页数限制",
+      "建议接入 DeepSeek 即可，翻译效果更好，长文不受直译通道页数限制",
     );
     await act(async () => findButton("设置模型与 Key")!.click());
     expect(onNeedSettings).toHaveBeenCalledOnce();

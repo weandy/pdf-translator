@@ -369,7 +369,7 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
             </div>
           ) : (
             <div className="mode-summary byok">
-              <span>建议接入 DeepSeek 等自备模型，译文更准确，长文不受直译通道页数限制</span>
+              <span>建议接入 DeepSeek 即可，翻译效果更好，长文不受直译通道页数限制</span>
               <button type="button" className="link" onClick={onNeedSettings}>
                 设置模型与 Key
               </button>

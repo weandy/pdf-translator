@@ -784,6 +784,7 @@ a.spread-preview-link:focus-visible {
   flex-direction: column;
   align-items: center;
   gap: 4px;
+  width: 100%;
   min-width: 0;
   max-width: 100%;
 }
@@ -4860,11 +4861,18 @@ a.spread-preview-link:focus-visible {
 }
 .mode-badge {
   padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--pen) 22%, transparent);
   border-radius: 999px;
   background: color-mix(in srgb, var(--pen) 12%, var(--paper));
   color: var(--pen);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+}
+.mode-tab.on .mode-badge {
+  background: color-mix(in srgb, var(--pen) 14%, var(--paper));
+  font-weight: 600;
 }
 .mode-tab-sub {
   font-size: 11.5px;
@@ -4892,6 +4900,12 @@ a.spread-preview-link:focus-visible {
 }
 .mode-summary.byok > span {
   flex: 1;
+  min-width: 0;
+  line-height: 1.5;
+}
+.mode-summary.byok .link {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .mode-summary-main {
   display: flex;

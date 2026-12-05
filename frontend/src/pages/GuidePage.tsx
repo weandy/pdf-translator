@@ -54,8 +54,8 @@ export function GuidePage() {
               <strong>直接翻译</strong>：本站开放内置通道时无需填写 API Key，上传公开论文即可体验。
             </li>
             <li>
-              <strong>推荐使用自备模型</strong>。点击右上角“设置”接入 DeepSeek 即可使用，也兼容 OpenAI 和 Anthropic
-              接口。翻译效果更好，可在站点页数上限内翻译整篇论文。API Key 仅保存在当前浏览器。
+              <strong>自备模型（推荐）</strong>：点击右上角“设置”接入 DeepSeek 即可，也兼容 OpenAI 和 Anthropic
+              接口；翻译效果更好，可在站点页数上限内翻译整篇论文，API Key 仅保存在当前浏览器。
             </li>
             <li>
               <strong>解析服务</strong>：默认使用云端 MinerU 识别公式、图表与多栏版面；本站已提供共享解析额度时无需再填
