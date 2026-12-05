@@ -685,6 +685,40 @@ def test_missing_scan_table_html_uses_only_single_column_ocr_paragraphs(tmp_path
     assert all("a + b = c" not in s.source for s in segments)
 
 
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [
+        (
+            (
+                'The possi3lc error in the com:t"rison was I1 percent.',
+                "The drcs and thc v d u were vithi;~lirnits of the estimate.",
+            ),
+            BlockType.TABLE,
+        ),
+        (
+            (
+                "The CO2 chamber was calibrated in 3D with 0.5 mm steps (see Fig. 2).",
+                "For x + y = z, Lee et al. used a low-noise sensor (see A.B.C.D.).",
+            ),
+            BlockType.TEXT,
+        ),
+    ],
+    ids=["damaged-words", "academic-notation"],
+)
+def test_scan_ocr_fallback_requires_readable_text(texts: tuple[str, ...], expected: BlockType) -> None:
+    table = layout_block(0, BlockType.TABLE, [45, 70, 560, 705])
+    table.source_type = "table_body"
+    row_texts = texts * 8
+    rows = [
+        layout_block(0, BlockType.TEXT, [60, 100 + i * 14, 510, 110 + i * 14], text).lines[0]
+        for i, text in enumerate(row_texts)
+    ]
+    page = CharPage(index=0, width=600, height=800, kind=PageKind.SCANNED, ocr_lines=rows)
+    doc, _ = fuse("synthetic", single_page_layout(table), [page], used_cloud=True)
+    assert [b.type for b in doc.blocks()] == [expected]
+    assert [s.source for s in segment(doc)] == ([" ".join(row_texts)] if expected is BlockType.TEXT else [])
+
+
 def test_scan_symbol_definitions_recover_formula_spans_and_leave_code_unchanged() -> None:
     definitions = (
         "c, chord length.\nx, distance along the chord.\ny, distance normal to the surface.\nμ, viscosity of air."

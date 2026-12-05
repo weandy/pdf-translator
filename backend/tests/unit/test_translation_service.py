@@ -6,7 +6,12 @@ import pytest
 from pdftr.domain.ir import BlockType, Segment, SegmentStatus
 from pdftr.domain.llm import ChatError, ChatOptions, ChatResult, ChatUsage
 from pdftr.translation import service
-from pdftr.translation.batching import citation_problems, normalize_cjk_spacing, restore_parenthetical_citations
+from pdftr.translation.batching import (
+    citation_problems,
+    normalize_cjk_spacing,
+    percentage_problems,
+    restore_parenthetical_citations,
+)
 from pdftr.translation.openai_compat import FallbackChat
 from pdftr.translation.prompt import DocContext
 from pdftr.translation.service import TranslateOptions, _target_problems, cache_key, translate
@@ -1104,6 +1109,42 @@ def test_spelled_percentages_and_shared_units_use_the_same_fact_check(source: st
 def test_percent_word_requires_a_unit_and_keeps_omission_check() -> None:
     assert any("新增" in issue for issue in _target_problems("Select the 20th percentile.", "选择20%。"))
     assert any("遗漏" in issue for issue in _target_problems("The rate was 20 to 30 percent.", "比率为30%。"))
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "extra"),
+    [
+        ("The display reads I1 percent.", "显示值为1%。", 1),
+        ("The display reads F1 percent.", "显示值为1%。", 1),
+        ("The label reads L1%.", "标签写着1%。", 1),
+        ("The label reads v2%.", "标签写着2%。", 2),
+        ("The label reads trial_3%.", "标签写着3%。", 3),
+        ("The display reads I1 to 5 percent.", "显示值为1%至5%。", 1),
+        ("The scale lists F1-, 5-, and 10-percent marks.", "刻度列出1%、5%和10%。", 1),
+    ],
+)
+def test_percentage_guard_rejects_numbers_attached_to_identifiers(source: str, target: str, extra: int) -> None:
+    assert percentage_problems(source, target) == [f"译文新增了原文不存在的百分数 {extra}%，请严格忠实原文数值"]
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("The error was about 1 percent.", "误差约1%。"),
+        ("误差约1%，比例为5%，最高达25%，同比增长10.5%。", "The values were 1%, 5%, 25%, and 10.5%."),
+        ("The rate was between 7 and 25 percent.", "比率在7%至25%之间。"),
+        ("The change was 0.5%.", "变化了.5%。"),
+        ("The change was .5%.", "变化了0.5%。"),
+    ],
+)
+def test_percentage_guard_preserves_standalone_numbers(source: str, target: str) -> None:
+    assert percentage_problems(source, target) == []
+
+
+def test_identifier_does_not_allow_omitting_a_separate_percentage() -> None:
+    assert percentage_problems("It is 100% transparent. See the A100-percent label.", "它完全透明，参见标签。") == [
+        "译文遗漏了原文百分数 100%"
+    ]
 
 
 _LONG_FINDING = (

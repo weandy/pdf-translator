@@ -17,6 +17,15 @@ _WORD = re.compile(r"[A-Za-z]{2,}")
 _CONNECTIVE = re.compile(r"\b(?:the|of|in|for|and|is|are|was|were|that|with|from|to|by|which|as|on)\b", re.I)
 _DEFINITION = re.compile(r"^[A-Za-zα-ωΑ-Ω][A-Za-z0-9α-ωΑ-Ω*′]{0,7},\s+")
 _END = re.compile(r"[.!?](?:\s|$)")
+_OCR_EDGE_PUNCT = ".,;:!?\"'()[]{}“”‘’"
+_OCR_INLINE_NOISE = re.compile(r'[A-Za-z]{2}\d*[~;:?"]+[A-Za-z0-9]|[A-Za-z0-9][~;:?"]+\d*[A-Za-z]{2}')
+_OCR_WORD_NOISE = re.compile(
+    # 长小写片段夹数字、形近字母混入数字，以及无元音的小写词。
+    r"(?=[A-Za-z0-9]*[a-z]{3})[A-Za-z0-9]*\d[A-Za-z0-9]*"
+    r"|[Il]\d+|\d+[Il]"
+    r"|(?![a-z]*[aeiouy])[a-z]{3,}"
+)
+_OCR_FRAGMENT_RUN = re.compile(r"(?<!\S)(?:[B-HJ-Zb-z]\s+){2,}[B-HJ-Zb-z](?!\S)")
 _TABLE_WRAPPERS = {"html", "body", "table", "tbody"}
 _CELL_MARKUP = {"p", "br", "b", "i", "strong", "em", "span", "sub", "sup"}
 
@@ -96,6 +105,22 @@ def _row_bounds(rows: Sequence[LayoutLine | LayoutSpan]) -> Rect:
     )
 
 
+def _noisy_ocr(rows: Sequence[LayoutLine]) -> bool:
+    total = noise = 0
+    for row in rows:
+        for span in row.spans:
+            words = span.content.split()
+            total += len(words)
+            noise += sum(
+                bool(_OCR_INLINE_NOISE.search(word) or _OCR_WORD_NOISE.fullmatch(word.strip(_OCR_EDGE_PUNCT)))
+                for word in words
+            )
+            # 连续的单字母才计为碎字，容许正文中单独出现的变量。
+            noise += sum(len(run[0].split()) for run in _OCR_FRAGMENT_RUN.finditer(span.content))
+    # 超过十六分之一的词明显损坏时，整页兜底保留扫描原图。
+    return noise * 16 > total
+
+
 def _ocr_paragraphs(block: LayoutBlock, page: CharPage) -> list[LayoutBlock]:
     # 旧布局缓存不含 HTML，仅在未识别的单栏整页上试用隐形 OCR，正常正文仍由解析器提供。
     box = block.bbox
@@ -113,7 +138,7 @@ def _ocr_paragraphs(block: LayoutBlock, page: CharPage) -> list[LayoutBlock]:
         if len(row.spans) == 1 and row.bbox.width >= 0.55 * box.width
         and len(_WORD.findall(row.spans[0].content)) >= 5 and _CONNECTIVE.search(row.spans[0].content)
     ]  # fmt: skip
-    if len(prose_rows) < 12 or len(prose_rows) * 3 < len(rows) * 2:
+    if len(prose_rows) < 12 or len(prose_rows) * 3 < len(rows) * 2 or _noisy_ocr(rows):
         return []
 
     leading = median(b.bbox.center[1] - a.bbox.center[1] for a, b in pairwise(rows))

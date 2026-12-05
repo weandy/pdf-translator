@@ -807,20 +807,22 @@ def script_value_problems(source: str, target: str) -> list[str]:
 
 _PCT_NUMBER = r"[+-]?(?:\d+(?:[.,]\d+)?|\.\d+)"
 _PCT_VALUE = re.compile(_PCT_NUMBER)
+# 左边界排除标识符后缀，保留与中文相连的数字。
+_PCT_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_.])"
 _PCT_HYPHEN = r"[-‐‑–]"
 _EN_PERCENT = r"per[\s\-‐‑–]*cent(?![A-Za-z0-9_])"
 _PCT_MARK = rf"\s*(?:[%％]|(?:{_PCT_HYPHEN}\s*)?{_EN_PERCENT}|百分(?![之点比率]))"
 _PCT_SERIES = re.compile(
-    rf"(?<![\d.])((?:{_PCT_NUMBER}\s*(?:{_PCT_HYPHEN}\s*,\s*(?:(?:and|or)\s+)?|[、和及或]\s*))+"
+    rf"{_PCT_LEFT_BOUNDARY}((?:{_PCT_NUMBER}\s*(?:{_PCT_HYPHEN}\s*,\s*(?:(?:and|or)\s+)?|[、和及或]\s*))+"
     rf"{_PCT_NUMBER}){_PCT_MARK}",
     re.I,
 )
 _PCT_RANGE = re.compile(
-    rf"(?<![\d.])({_PCT_NUMBER})(?:{_PCT_MARK})?(?:\s*[-‐‑–—~～至到]\s*|\s+(?:and|or|to)\s+)"
+    rf"{_PCT_LEFT_BOUNDARY}({_PCT_NUMBER})(?:{_PCT_MARK})?(?:\s*[-‐‑–—~～至到]\s*|\s+(?:and|or|to)\s+)"
     rf"({_PCT_NUMBER}){_PCT_MARK}",
     re.I,
 )
-_PCT_SINGLE = re.compile(rf"(?<![\d.])({_PCT_NUMBER}){_PCT_MARK}", re.I)
+_PCT_SINGLE = re.compile(rf"{_PCT_LEFT_BOUNDARY}({_PCT_NUMBER}){_PCT_MARK}", re.I)
 _EN_SMALL = [
     "zero",
     "one",
@@ -858,7 +860,7 @@ _PCT_ZH_SINGLE = re.compile(rf"百分之\s*({_ZH_NUMBER})")
 _PCT_ZH_HUNDRED = re.compile(r"百分百")
 _PCT_TRANSLATION = _FULLWIDTH_DIGITS | str.maketrans("−－＋．", "--+.")
 _PCT_ZH_TRANSLATION = str.maketrans(_ZH_DIGITS, "001223456789")
-_TOTAL_PERCENT_MODIFIER = re.compile(rf"(?<![\d.])100\s*{_PCT_HYPHEN}\s*{_EN_PERCENT}(?=\s+[A-Za-z])", re.I)
+_TOTAL_PERCENT_MODIFIER = re.compile(rf"{_PCT_LEFT_BOUNDARY}100\s*{_PCT_HYPHEN}\s*{_EN_PERCENT}(?=\s+[A-Za-z])", re.I)
 _ZH_TOTALITY = re.compile(r"(?:完全|全部|(?:^|[与和是为在，。；：（、])\s*(?:全|纯)[\u3400-\u9fff])")
 _DECIMAL_TOKEN = re.compile(r"(?<!\d)(\d+[.,]\d+|\.\d+)(?!\d)")
 _FORMULA_DIGIT_SPACE = re.compile(r"(?<=\d)\s+(?=\d)")
