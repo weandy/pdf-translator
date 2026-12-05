@@ -431,7 +431,18 @@ describe("首页内容", () => {
     });
   });
 
-  it("首次无缓存等待配置期间使用占位而非错画关闭态，命中本地快照后首帧直接展示最终文案与示例入口", async () => {
+  it.each([
+    {
+      enabled: true,
+      title: "可直译，更推荐自备模型",
+      description: "公开论文可免填 Key 直接试用；建议接入 DeepSeek 等自备模型，翻译效果更好，Key 仅存本机。",
+    },
+    {
+      enabled: false,
+      title: "自备模型 · Key 仅存本机",
+      description: "建议接入 DeepSeek 等模型，翻译效果更好，API Key 仅保存在当前浏览器。",
+    },
+  ])("首次等待配置时使用占位，命中本地快照后首帧展示「$title」与示例入口", async ({ enabled, title, description }) => {
     const sampleConfig: ServerConfig = {
       version: "test",
       default_base_url: "https://api.deepseek.com",
@@ -447,7 +458,7 @@ describe("首页内容", () => {
       retention_hours: 24,
       submission_audit_enabled: false,
       attributions: [],
-      free_channel: { enabled: true, model_display: "上游渠道 1", max_pages: null, notice: "" },
+      free_channel: { enabled, model_display: "上游渠道 1", max_pages: null, notice: "" },
       paddle_public_enabled: false,
       maintenance_mode: false,
       site_notice: "",
@@ -460,15 +471,16 @@ describe("首页内容", () => {
     await renderHome((host) => {
       expect(host.querySelector(".fact-skeleton")).not.toBeNull();
       expect(host.textContent).not.toContain("自备模型 · Key 仅存本机");
-      expect(host.textContent).not.toContain("开箱直译，自备更强");
+      expect(host.textContent).not.toContain("可直译，更推荐自备模型");
     });
 
     // 2. 命中本地公开配置快照：即使接口尚未返回，首帧直接画出最终文案与示例入口，零闪变
     writeCachedConfig(sampleConfig);
     await renderHome((host) => {
       expect(host.querySelector(".fact-skeleton")).toBeNull();
-      expect(host.textContent).toContain("开箱直译，自备更强");
-      expect(host.textContent).not.toContain("自备模型 · Key 仅存本机");
+      const fact = host.querySelector(".facts li:last-child");
+      expect(fact?.querySelector("strong")?.textContent).toBe(title);
+      expect(fact?.querySelector("span")?.textContent).toBe(description);
       expect(host.querySelector('a.spread-preview-link[href="/jobs/d000000000000002"]')).not.toBeNull();
     });
   });

@@ -22,6 +22,11 @@ describe("共享 MinerU 上传流程", () => {
   let root: Root;
   let client: QueryClient;
   const onCreated = vi.fn();
+  const onNeedSettings = vi.fn();
+  const longPdfNames = [
+    `Synthetic ${"Paper Title on Typesetting ".repeat(6).trimEnd()}.pdf`,
+    `Synthetic${"UnbrokenTitleForUploadCard".repeat(8)}.pdf`,
+  ];
   beforeAll(() => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
@@ -46,6 +51,7 @@ describe("共享 MinerU 上传流程", () => {
     client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     vi.spyOn(api, "estimate").mockResolvedValue({ pages: 3, cny_low: 0.01, cny_high: 0.02, peak: false, minutes: 1 });
     onCreated.mockClear();
+    onNeedSettings.mockClear();
   });
   afterEach(async () => {
     await act(async () => root.unmount());
@@ -87,16 +93,20 @@ describe("共享 MinerU 上传流程", () => {
       root.render(
         <QueryClientProvider client={client}>
           <MemoryRouter>
-            <UploadPanel onCreated={onCreated} onBatchCreated={vi.fn()} onNeedSettings={vi.fn()} />
+            <UploadPanel onCreated={onCreated} onBatchCreated={vi.fn()} onNeedSettings={onNeedSettings} />
           </MemoryRouter>
         </QueryClientProvider>,
       ),
     );
+    await selectFiles("synthetic.pdf");
+  }
+
+  async function selectFiles(...names: string[]) {
     await act(async () => {
       const input = host.querySelector('input[type="file"]')!;
       Object.defineProperty(input, "files", {
         configurable: true,
-        value: [new File(["synthetic"], "synthetic.pdf", { type: "application/pdf" })],
+        value: names.map((name) => new File(["synthetic"], name, { type: "application/pdf" })),
       });
       input.dispatchEvent(new Event("change", { bubbles: true }));
     });
@@ -104,6 +114,65 @@ describe("共享 MinerU 上传流程", () => {
   const startButton = () => [...host.querySelectorAll("button")].find((button) => button.textContent === "开始翻译")!;
   const findButton = (text: string) =>
     [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === text);
+
+  it.each(longPdfNames)("单选超长文件名时保留完整标题（样本 %#）", async (name) => {
+    await render(true);
+    await selectFiles(name);
+
+    const filename = host.querySelector(".upload.upload-card > .dropzone > .dropzone-label > .file-name");
+    expect(filename?.textContent).toBe(name);
+    expect(filename?.getAttribute("title")).toBe(name);
+    expect(host.querySelector(".batch-list")).toBeNull();
+  });
+
+  it("多选超长文件名时拖放区只显示数量，列表各行保留完整标题", async () => {
+    await render(true);
+    await selectFiles(...longPdfNames);
+
+    const uploadCard = host.querySelector(".upload.upload-card")!;
+    const selection = uploadCard.querySelector(".dropzone-label > .file-name");
+    expect(selection?.textContent).toBe("已选 2 个 PDF 文件");
+    expect(selection?.hasAttribute("title")).toBe(false);
+    const filenames = [...uploadCard.querySelectorAll(".batch-list > li > .file-name")];
+    expect(filenames.map((filename) => filename.textContent)).toEqual(longPdfNames);
+    expect(filenames.map((filename) => filename.getAttribute("title"))).toEqual(longPdfNames);
+  });
+
+  it("自备模型展示推荐徽标和 DeepSeek 文案，切换后可打开设置", async () => {
+    saveSettings({ ...getSettings(), translationMode: "free" });
+    await render(true, false, {
+      free_channel: { enabled: true, model_display: "合成内置模型", max_pages: 30, notice: "站点自定义说明" },
+    });
+    expect(host.querySelector(".mode-summary-note")?.textContent).toBe("站点自定义说明");
+
+    const tab = host.querySelector(".mode-badge")!.closest("button")!;
+    expect(tab.querySelector(".mode-tab-title")?.textContent).toContain("自备模型");
+    expect(tab.querySelector(".mode-tab-title > .mode-badge")?.textContent).toBe("推荐");
+    expect(tab.querySelector(".mode-tab-sub")?.textContent).toBe("建议接入 DeepSeek · 译质更好");
+    expect(tab.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => tab.click());
+    expect(tab.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector(".mode-summary.byok > span")?.textContent).toBe(
+      "建议接入 DeepSeek 等自备模型，译文更准确，长文不受直译通道页数限制",
+    );
+    await act(async () => findButton("设置模型与 Key")!.click());
+    expect(onNeedSettings).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "免费体验将通过 MinerU 解析 PDF 并使用公共推理接口翻译，仅建议上传公开论文。",
+    "由站点内置模型直接翻译，仅建议上传公开论文；追求更高译文质量可切换「自备模型」。",
+  ])("用含 DeepSeek 推荐的默认说明替换旧内置文案（版本 %#）", async (notice) => {
+    saveSettings({ ...getSettings(), translationMode: "free" });
+    await render(true, false, {
+      free_channel: { enabled: true, model_display: "合成内置模型", max_pages: 30, notice },
+    });
+
+    expect(host.querySelector(".mode-summary-note")?.textContent).toBe(
+      "由站点内置模型直接翻译，仅建议上传公开论文；更推荐切换「自备模型」（接入 DeepSeek 即可），翻译效果更好。",
+    );
+  });
 
   it("遵循最小化有限告知：主界面不外露审计细节，仅在勾选同意的弹窗条款中完整披露", async () => {
     await render(true);

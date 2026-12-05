@@ -3,8 +3,25 @@
  * 微暖灰青桌面上摊着柔白纸面，原文与译文如对开页并排，中间是装订线；
  * 选中、悬停用柔和蓝铅笔色，主要操作用温润石青蓝，出错用克制陶土红。
  */
-@import "@fontsource/source-serif-4/latin-400.css";
-@import "@fontsource/source-serif-4/latin-600.css";
+/* 字体加载较慢时保留首屏所用字体，避免预览卡重新换行。 */
+@font-face {
+  font-family: "Source Serif 4";
+  font-weight: 400;
+  font-style: normal;
+  font-display: optional;
+  src:
+    url("@fontsource/source-serif-4/files/source-serif-4-latin-400-normal.woff2") format("woff2"),
+    url("@fontsource/source-serif-4/files/source-serif-4-latin-400-normal.woff") format("woff");
+}
+@font-face {
+  font-family: "Source Serif 4";
+  font-weight: 600;
+  font-style: normal;
+  font-display: optional;
+  src:
+    url("@fontsource/source-serif-4/files/source-serif-4-latin-600-normal.woff2") format("woff2"),
+    url("@fontsource/source-serif-4/files/source-serif-4-latin-600-normal.woff") format("woff");
+}
 
 :root {
   /* 桌面、纸、外框与墨（原白纸下书页最亮，顶栏/侧栏沉稳退后一阶） */
@@ -51,7 +68,7 @@
 
   --sans:
     system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
-  --serif: "Source Serif 4", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+  --serif: "Source Serif 4", "Georgia", "Times New Roman", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", serif;
 
   font-family: var(--sans);
   font-size: 15px;
@@ -703,9 +720,13 @@ a.spread-preview-link:focus-visible {
 /* 上传：方案 A 纯白圆角卡片 + 极简虚线拖拽框 */
 .upload {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+  min-width: 0;
 }
 .upload-card {
+  min-width: 0;
+  max-width: 100%;
   padding: 20px;
   border: 1px solid var(--rule);
   border-radius: 14px;
@@ -719,8 +740,12 @@ a.spread-preview-link:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 10px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 176px;
   padding: 26px 20px;
+  overflow: hidden;
   border: 1.5px dashed var(--rule);
   border-radius: 10px;
   background: color-mix(in srgb, var(--desk) 32%, var(--chrome-surface));
@@ -759,6 +784,7 @@ a.spread-preview-link:focus-visible {
   flex-direction: column;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   max-width: 100%;
 }
 .dropzone-label strong {
@@ -767,14 +793,18 @@ a.spread-preview-link:focus-visible {
   color: var(--ink);
 }
 .dropzone-label .file-name {
-  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  width: 100%;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-family: var(--serif);
   font-size: 17px;
   font-weight: 600;
+  line-height: 1.38;
   color: var(--ink);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .dropzone-sub {
   color: var(--ink-soft);
@@ -785,6 +815,7 @@ a.spread-preview-link:focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 20px;
+  min-width: 0;
   margin: 0;
   padding: 8px 12px;
   border-radius: 8px;
@@ -3443,6 +3474,7 @@ a.spread-preview-link:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   max-height: 220px;
   margin: 0;
   padding: 0;
@@ -3614,6 +3646,7 @@ a.spread-preview-link:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   margin: 0;
   padding: 10px 14px;
   border-left: 3px solid var(--pen);
@@ -3622,6 +3655,7 @@ a.spread-preview-link:focus-visible {
 }
 .seen-notice p {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .seen-notice .row-actions {
   display: flex;
@@ -4817,9 +4851,20 @@ a.spread-preview-link:focus-visible {
   box-shadow: 0 1px 3px rgb(30 35 40 / 0.08);
 }
 .mode-tab-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 14px;
   font-weight: 650;
   line-height: 1.25;
+}
+.mode-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pen) 12%, var(--paper));
+  color: var(--pen);
+  font-size: 11px;
+  font-weight: 500;
 }
 .mode-tab-sub {
   font-size: 11.5px;
@@ -4845,6 +4890,9 @@ a.spread-preview-link:focus-visible {
   background: color-mix(in srgb, var(--pen) 7%, var(--paper));
   border: 1px solid color-mix(in srgb, var(--pen) 18%, var(--rule));
 }
+.mode-summary.byok > span {
+  flex: 1;
+}
 .mode-summary-main {
   display: flex;
   flex-wrap: wrap;
@@ -4868,6 +4916,7 @@ a.spread-preview-link:focus-visible {
   font-weight: 600;
 }
 .free-limit-notice {
+  min-width: 0;
   margin: 0;
   padding: 10px 14px;
   border: 1px solid color-mix(in srgb, var(--red-pen) 35%, var(--rule));

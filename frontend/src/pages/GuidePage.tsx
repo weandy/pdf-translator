@@ -54,8 +54,8 @@ export function GuidePage() {
               <strong>直接翻译</strong>：本站开放内置通道时无需填写 API Key，上传公开论文即可体验。
             </li>
             <li>
-              <strong>自备模型（推荐，效果较好）</strong>：点击右上角“设置”接入你自己的 DeepSeek、OpenAI 或 Anthropic
-              等强模型，翻译效果较好且支持完整页数；API Key 仅存在当前浏览器本地。
+              <strong>推荐使用自备模型</strong>。点击右上角“设置”接入 DeepSeek 即可使用，也兼容 OpenAI 和 Anthropic
+              接口。翻译效果更好，可在站点页数上限内翻译整篇论文。API Key 仅保存在当前浏览器。
             </li>
             <li>
               <strong>解析服务</strong>：默认使用云端 MinerU 识别公式、图表与多栏版面；本站已提供共享解析额度时无需再填
@@ -153,7 +153,10 @@ export function GuidePage() {
           <h2>常见问题</h2>
           <dl>
             <dt>直接翻译与自备模型有什么区别？</dt>
-            <dd>两者本工具本身均不收费。直接翻译免配置开箱可用，适合快速浏览公开论文；接入自备强模型（如最新 DeepSeek / Claude / GPT）翻译效果较好，且无页数限制。</dd>
+            <dd>
+              本工具本身不收费。直接翻译免填 Key，适合浏览公开论文。自备模型建议接入 DeepSeek，也兼容 OpenAI 和 Anthropic
+              接口，翻译效果更好，且不受直译通道的额外页数限制。单篇 PDF 须符合站点上传页数上限。
+            </dd>
             <dt>解析或个别段落失败怎么办？</dt>
             <dd>可先检查网络或个人 Key 状态后点击重试（已完成的阶段和译文不会重复计费），或在阅读器中定位问题段落单独重翻、手动补全。</dd>
             <dt>如何自行部署？</dt>

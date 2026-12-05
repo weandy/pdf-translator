@@ -245,11 +245,11 @@ export function HomePage({ openSettings }: { openSettings: () => void }) {
             <li>
               {config ? (
                 <>
-                  <strong>{config.free_channel?.enabled ? "开箱直译，自备更强" : "自备模型 · Key 仅存本机"}</strong>
+                  <strong>{config.free_channel?.enabled ? "可直译，更推荐自备模型" : "自备模型 · Key 仅存本机"}</strong>
                   <span>
                     {config.free_channel?.enabled
-                      ? "公开论文可免填 Key 直接翻译；接入自备强模型译质更佳，Key 仅存本机。"
-                      : "支持 DeepSeek、Claude、GPT 等强模型，API Key 仅保存在当前浏览器。"}
+                      ? "公开论文可免填 Key 直接试用；建议接入 DeepSeek 等自备模型，翻译效果更好，Key 仅存本机。"
+                      : "建议接入 DeepSeek 等模型，翻译效果更好，API Key 仅保存在当前浏览器。"}
                   </span>
                 </>
               ) : (

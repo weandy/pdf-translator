@@ -37,8 +37,12 @@ interface Props {
 const MAX_BATCH = 10; // 一次最多选几个文件
 const PARALLEL_UPLOADS = 4; // 同时上传几个
 const MAX_INSPECT_CONCURRENCY = 2; // 限制同时 arrayBuffer 计页的文件数，避免多选大 PDF 触发浏览器内存尖峰
-const LEGACY_FREE_NOTICE = "免费体验将通过 MinerU 解析 PDF 并使用公共推理接口翻译，仅建议上传公开论文。";
-const DEFAULT_BUILT_IN_NOTICE = "由站点内置模型直接翻译，仅建议上传公开论文；追求更高译文质量可切换「自备模型」。";
+const LEGACY_BUILT_IN_NOTICES = [
+  "免费体验将通过 MinerU 解析 PDF 并使用公共推理接口翻译，仅建议上传公开论文。",
+  "由站点内置模型直接翻译，仅建议上传公开论文；追求更高译文质量可切换「自备模型」。",
+];
+const DEFAULT_BUILT_IN_NOTICE =
+  "由站点内置模型直接翻译，仅建议上传公开论文；更推荐切换「自备模型」（接入 DeepSeek 即可），翻译效果更好。";
 
 async function runWithConcurrency<T>(
   items: readonly T[],
@@ -99,6 +103,7 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
   const maintenance = Boolean(config?.maintenance_mode);
   const siteNotice = config?.site_notice?.trim() ?? "";
   const freeChannel = config?.free_channel;
+  const freeNotice = freeChannel?.notice?.trim();
   const freeEnabled = Boolean(freeChannel?.enabled);
   const mode = resolveTranslationMode(settings, config);
   const isFree = freeEnabled && mode === "free";
@@ -340,8 +345,10 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
               aria-pressed={!isFree}
               onClick={() => selectMode("byok")}
             >
-              <span className="mode-tab-title">自备模型</span>
-              <span className="mode-tab-sub">译质更佳 · 自选强模型</span>
+              <span className="mode-tab-title">
+                自备模型<span className="mode-badge">推荐</span>
+              </span>
+              <span className="mode-tab-sub">建议接入 DeepSeek · 译质更好</span>
             </button>
           </div>
           {isFree ? (
@@ -354,17 +361,15 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
                 )}
                 {freeLimit !== null && <span className="mode-pill num">上限 {freeLimit} 页</span>}
               </div>
-              {freeChannel?.notice?.trim() && (
+              {freeNotice && (
                 <span className="mode-summary-note">
-                  {freeChannel.notice.trim() === LEGACY_FREE_NOTICE
-                    ? DEFAULT_BUILT_IN_NOTICE
-                    : freeChannel.notice.trim()}
+                  {LEGACY_BUILT_IN_NOTICES.includes(freeNotice) ? DEFAULT_BUILT_IN_NOTICE : freeNotice}
                 </span>
               )}
             </div>
           ) : (
             <div className="mode-summary byok">
-              <span>接入自备强模型（DeepSeek / Claude / GPT 等），翻译效果较好</span>
+              <span>建议接入 DeepSeek 等自备模型，译文更准确，长文不受直译通道页数限制</span>
               <button type="button" className="link" onClick={onNeedSettings}>
                 设置模型与 Key
               </button>
@@ -404,7 +409,9 @@ export function UploadPanel({ onCreated, onBatchCreated, onNeedSettings, onOpenT
         <span className="dropzone-label">
           {file ? (
             <>
-              <span className="file-name">{file.file.name}</span>
+              <span className="file-name" title={file.file.name}>
+                {file.file.name}
+              </span>
               <span className="dropzone-sub">
                 {fileError ?? (file.checking ? checkingLabel(file) : `${file.pages} 页 · 点击可更换文件`)}
               </span>
