@@ -39,7 +39,7 @@ TEXTS = [
     (0, 154, 609, "be a function that"),
     (0, 312, 109, "continues in the next column"),
     (0, 52, 556, "Figure 1: A caption."),
-    (0, 312, 712, "[1] Some reference."),
+    (0, 52, 362, "[1] Some reference."),
     (0, 52, 18, "Running header"),
     (0, 52, 755, "1 A footnote."),
     (1, 52, 69, "and ends on the next page."),

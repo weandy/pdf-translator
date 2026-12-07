@@ -15,7 +15,7 @@ from pdftr.domain.ir import BlockType
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutSpan
 from pdftr.domain.text import RICH_TAG
 from pdftr.fusion.formula_align import _RECOVERY_MATH_FONT, _box, _line_row, _native_math_run_to_latex, visual_lines
-from pdftr.fusion.text_fix import _restore_tags, main_metrics, script_glyph, text_of
+from pdftr.fusion.text_fix import _restore_tags, is_broken, main_metrics, script_glyph, text_of
 
 _WORD = re.compile(r"[A-Za-z]{2,}")
 _INLINE_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[-–][A-Za-z0-9]+)*")
@@ -334,6 +334,34 @@ def restore_table_captions(blocks: list[LayoutBlock]) -> list[LayoutBlock]:
                     break
         result.append(block)
     return result
+
+
+def restore_empty_table_caption(
+    block: LayoutBlock, chars: Sequence[Char], neighbors: Sequence[LayoutBlock]
+) -> LayoutBlock:
+    """续行归位后，用独立表题框内的原生行补回仍然空缺的表题。"""
+    if (
+        block.type is not BlockType.CAPTION or block.source_type != "table_caption"
+        or not block.placeholder or block.discarded or block.lines or (block.content or "").strip()
+    ):  # fmt: skip
+        return block
+    box = block.bbox
+    tables = [b.bbox for b in neighbors if b.type is BlockType.TABLE and not b.discarded]
+    # 表题必须与表体有竖直间隙，且横向覆盖同一张表。
+    if any(box.intersection(table) for table in tables) or not any(
+        0 < max(table.y0 - box.y1, box.y0 - table.y1) <= box.height
+        and min(box.x1, table.x1) - max(box.x0, table.x0) >= 0.8 * box.width
+        for table in tables
+    ):
+        return block
+    glyphs = [c for c in chars if c.c.strip()]
+    if not glyphs or any(not c.upright or not box.contains_point(*c.bbox.center) for c in glyphs):
+        return block
+    lines = [_native_line(row) for row in visual_lines(chars) if any(c.c.strip() for c in row)]
+    texts = [line.spans[0].content for line in lines]
+    if not _TABLE_CAPTION.match(texts[0]) or any(is_broken(text) for text in texts):
+        return block
+    return block.model_copy(update={"lines": lines, "placeholder": False})
 
 
 def _box_union(boxes: Sequence[Rect]) -> Rect:

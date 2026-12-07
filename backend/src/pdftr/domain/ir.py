@@ -101,23 +101,48 @@ class Page(BaseModel):
     blocks: list[Block] = Field(default_factory=list)
 
 
+def _column_overlap(a: Rect, b: Rect) -> float:
+    return max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
+
+
+def _same_column(a: Rect, b: Rect) -> bool:
+    width = _column_overlap(a, b)
+    return width > 0 and width >= 0.5 * min(a.width, b.width)
+
+
 def can_continue(prev: Block, nxt: Block, pages: Mapping[int, Page]) -> bool:
-    """跨页只接物理相邻页，同栏内横跨半栏的大块未译内容会截断续接。"""
-    if prev.page == nxt.page:
-        return True
-    if nxt.page != prev.page + 1:
+    """标题和参考文献截断同栏续接，跨页还须物理相邻且没有大块未译内容阻隔。"""
+    same_page = prev.page == nxt.page
+    if not same_page and nxt.page != prev.page + 1:
         return False
     before, after = pages.get(prev.page), pages.get(nxt.page)
     if before is None or after is None:
         return False
-    for block, page, top, bottom in ((prev, before, prev.bbox.y1, before.height), (nxt, after, 0.0, nxt.bbox.y0)):
+    between = ((prev, before, prev.bbox.y1, before.height), (nxt, after, 0.0, nxt.bbox.y0))
+    same_column = _same_column(prev.bbox, nxt.bbox)
+    if same_page and same_column:
+        between = ((prev, before, prev.bbox.y1, nxt.bbox.y0),)
+    for block, page, top, bottom in between:
         for other in page.blocks:
-            if other.id == block.id or other.translatable:
+            if other.id in (prev.id, nxt.id) or other.type is BlockType.FOOTNOTE:
                 continue
-            height = min(bottom, other.bbox.y1) - max(top, other.bbox.y0)
-            width = min(block.bbox.x1, other.bbox.x1) - max(block.bbox.x0, other.bbox.x0)
-            if height >= 0.15 * page.height and width >= 0.5 * block.bbox.width:
-                return False
+            if other.type in (BlockType.TITLE, BlockType.REFERENCE):
+                y = other.bbox.center[1]
+                # 页首通栏标题同时覆盖两栏，但位于两块之前。
+                if (
+                    same_page
+                    and not same_column
+                    and _same_column(prev.bbox, other.bbox)
+                    and _same_column(nxt.bbox, other.bbox)
+                    and not min(prev.bbox.y0, nxt.bbox.y0) < y < max(prev.bbox.y1, nxt.bbox.y1)
+                ):
+                    continue
+                if _same_column(block.bbox, other.bbox) and top - 2.0 < y < bottom + 2.0:
+                    return False
+            elif not same_page and not other.translatable:
+                height = min(bottom, other.bbox.y1) - max(top, other.bbox.y0)
+                if height >= 0.15 * page.height and _column_overlap(block.bbox, other.bbox) >= 0.5 * block.bbox.width:
+                    return False
     return True
 
 

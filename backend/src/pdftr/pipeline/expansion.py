@@ -146,9 +146,8 @@ def _ordered_segments(doc: Document, segments: list[Segment]) -> list[Segment]:
 
 def _stage_render(pdf: Path, work: Path, doc: Document, segments: list[Segment]) -> None:
     ids = {bid for seg in segments for bid in seg.block_ids}
-    blocks = [block for block in doc.blocks() if block.id in ids]
     scanned = {page.index for page in doc.pages if page.kind is PageKind.SCANNED}
-    make_background(pdf, blocks, work / "background.pdf", scanned)
+    make_background(pdf, doc.blocks(), work / "background.pdf", scanned, ids)
 
 
 def _validate_candidate(

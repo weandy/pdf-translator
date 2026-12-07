@@ -19,8 +19,9 @@ from pydantic import BaseModel
 
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document
+from pdftr.pdf_geometry import named_destination_point, rect_coords
 
-VERSION = 13  # 区分原生括号引文与图表编号，收紧链接锚点的行归属
+VERSION = 14  # 旋转页链接锚点与命名目标使用可视坐标
 _PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
 _COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
 _SPACE = re.compile(r"\s+")
@@ -182,7 +183,7 @@ def _overlap_area(a: pymupdf.Rect, b: Rect) -> float:
     return max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0)) * max(0.0, min(a.y1, b.y1) - max(a.y0, b.y0))
 
 
-def _text_lines(textpage: pymupdf.TextPage) -> list[_TextLine]:
+def _text_lines(textpage: pymupdf.TextPage, rotation: pymupdf.Matrix | None = None) -> list[_TextLine]:
     """保留 PDF 原始行序与字符框；一次跨越 MuPDF 边界，后续链接只比较数值。"""
     lines: list[_TextLine] = []
     for block in textpage.extractRAWDICT()["blocks"]:
@@ -190,7 +191,11 @@ def _text_lines(textpage: pymupdf.TextPage) -> list[_TextLine]:
             continue
         for line in block["lines"]:
             chars = [
-                (char["bbox"], char["c"], bool(span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT))
+                (
+                    rect_coords(pymupdf.Rect(char["bbox"]) * rotation) if rotation is not None else char["bbox"],
+                    char["c"],
+                    bool(span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT),
+                )
                 for span in line["spans"]
                 for char in span["chars"]
             ]
@@ -335,7 +340,7 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                     continue  # 打开文件、启动程序等其他链接不保留，也无需解析页面文字
                 if lines is None:
                     # PyMuPDF 的 get_textbox 会逐链接跨 C/Python 遍历整页字符，缓存字符框后复用相同选字规则。
-                    lines = _text_lines(page.get_textpage())
+                    lines = _text_lines(page.get_textpage(), page.rotation_matrix if page.rotation else None)
                 r = raw["from"]
                 kind = (raw.get("nameddest") or "").split(".")[0]
                 anchor = _link_anchor(lines, r)
@@ -365,10 +370,9 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                     if to is None:
                         top_pt = pymupdf.Point(0.0, 0.0)
                     elif raw["kind"] == pymupdf.LINK_NAMED:
-                        # resolve_names() 返回 PDF 左下原点坐标，经目标页矩阵转为 MuPDF 左上原点坐标
-                        top_pt = to * dest_page.transformation_matrix
+                        top_pt = named_destination_point(dest_page, to)
                     else:
-                        # LINK_GOTO 的 to 已是 MuPDF 左上原点坐标
+                        # LINK_GOTO 已处于可视页坐标。
                         top_pt = to
                     link.dest_page = raw["page"]
                     link.dest_x = max(top_pt.x, 0.0)

@@ -9,12 +9,13 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
+from typing import NamedTuple
 
 from pdftr.domain.ir import BlockType
 from pdftr.domain.text import ILLEGAL_CONTROL, RICH_TAG
 
 BATCH_TOKENS = 1500
-VALIDATION_VERSION = 14
+VALIDATION_VERSION = 16
 _PLACEHOLDER = re.compile(r"<m\d+/>")
 _SPACED_FORMULA_PLACEHOLDER = re.compile(r"<(m\d+)\s+/>")
 _RICH_TAG = re.compile(r"<(/?)(b|i|sup|sub)>")
@@ -486,8 +487,16 @@ _SUP_LEADING_SIGN = re.compile(r"^\s*[+\-−–—－]")
 _SUP_PUNCT_BEFORE = set(".,;:?!)'\"”’。，、；：？！）》」』…—–")
 _SUP_OP_BEFORE = set("=+-*/([<>\x00")
 _SUP_OP_AFTER = set("=+-*/<>×·≤≥≈")
+_SUP_PREFIX_SYMBOL = re.compile(r"[A-Z][a-z]?(?![A-Za-z])")
 
 type _Citation = int | tuple[int, int]
+
+
+class _CitationScan(NamedTuple):
+    confirmed: Counter[_Citation]
+    excluded: Counter[_Citation]
+    orders: set[tuple[int, ...]]
+    spaced_alnum: Counter[tuple[str, _Citation]]
 
 
 def _citation_numbers(content: str) -> list[tuple[int, int | None]]:
@@ -531,7 +540,7 @@ def _citation_context(
     target: bool,
     interval_like: bool = False,
     single_positive: bool = False,
-) -> tuple[bool, bool, int]:
+) -> tuple[bool, bool, int, str]:
     left, right = start, end
     while left and text[left - 1].isspace():
         left -= 1
@@ -545,10 +554,7 @@ def _citation_context(
     name = word.lower()
     call_index = left == start and last in (")", "）") and _is_call_result_before(text, left - 1)
     index = (
-        (
-            bool(word and not word[0].isdigit())
-            and (len(word) == 1 or "_" in word or (left == start and any(c.isdigit() for c in word)))
-        )
+        (bool(word and not word[0].isdigit()) and (len(word) == 1 or "_" in word))
         or (left == start and name in _INDEX_NAMES)
         or call_index
     )
@@ -585,7 +591,8 @@ def _citation_context(
     )
     soft_zh_excluded = zh_data_name or zh_interval
     explicit = _CITATION_PREFIX.search(text, max(0, left - 12), left) is not None
-    return hard_excluded, soft_zh_excluded, 9999 if explicit else 999
+    alnum_name = name if not hard_excluded and word and not word[0].isdigit() and any(c.isdigit() for c in word) else ""
+    return hard_excluded, soft_zh_excluded, 9999 if explicit else 999, alnum_name
 
 
 def _expand_citation_items(numbers: Sequence[tuple[int, int | None]]) -> list[_Citation]:
@@ -600,9 +607,8 @@ def _expand_citation_items(numbers: Sequence[tuple[int, int | None]]) -> list[_C
     return anchors
 
 
-def _citation_anchors(
-    text: str, *, target: bool = False, expected: Mapping[_Citation, int] | None = None
-) -> tuple[Counter[_Citation], Counter[_Citation], set[tuple[int, ...]]]:
+def _citation_anchors(text: str, *, source: _CitationScan | None = None) -> _CitationScan:
+    target = source is not None
     view = _CITATION_BOUNDARY.sub("\x00", RICH_TAG.sub("", text))
     pattern = _TARGET_BRACKETS if target else _SOURCE_BRACKETS
     locator_pattern = _TARGET_LOCATOR_BRACKET if target else _SOURCE_LOCATOR_BRACKET
@@ -615,6 +621,8 @@ def _citation_anchors(
     confirmed: Counter[_Citation] = Counter()
     excluded: Counter[_Citation] = Counter()
     orders: set[tuple[int, ...]] = set()
+    spaced_alnum: Counter[tuple[str, _Citation]] = Counter()
+    remaining_spaced = source.spaced_alnum.copy() if source is not None else Counter()
     i = 0
     while i < len(groups):
         start, end, numbers = groups[i]
@@ -635,24 +643,46 @@ def _citation_anchors(
             and chain[0][0][0] < chain[0][1][0]
         )
         single_positive = len(chain) == 1 and len(chain[0]) == 1 and chain[0][0][1] is None and chain[0][0][0] >= 1
-        hard_blocked, soft_zh_blocked, upper = _citation_context(
+        hard_blocked, soft_zh_blocked, upper, alnum_name = _citation_context(
             view, start, end, target=target, interval_like=interval_like, single_positive=single_positive
         )
-        for numbers in chain:
-            anchors = _expand_citation_items(numbers)
-            blocked = hard_blocked or (
-                soft_zh_blocked and not (expected is not None and anchors and all(a in expected for a in anchors))
+        anchor_groups = [
+            (_expand_citation_items(numbers), all(1 <= a <= (b if b is not None else a) <= upper for a, b in numbers))
+            for numbers in chain
+        ]
+        if alnum_name and not view[start - 1].isspace():
+            # 紧贴含数字标识符的括号链默认按下标处理，整条链须有同名引文额度才放行。
+            needed = Counter((alnum_name, a) for anchors, _ in anchor_groups for a in anchors)
+            hard_blocked = (
+                source is None
+                or not all(valid for _, valid in anchor_groups)
+                or not all(a in source.confirmed and a not in source.excluded for _, a in needed)
+                or not needed <= remaining_spaced
             )
-            valid = not blocked and all(1 <= a <= (b if b is not None else a) <= upper for a, b in numbers)
-            if valid:
+            if not hard_blocked:
+                remaining_spaced.subtract(needed)
+
+        accepted: list[list[_Citation]] = []
+        for anchors, valid in anchor_groups:
+            blocked = hard_blocked or (
+                soft_zh_blocked and not (source is not None and all(a in source.confirmed for a in anchors))
+            )
+            if valid and not blocked:
                 confirmed.update(anchors)
-                if 2 <= len(anchors) <= 15 and len(set(anchors)) == len(anchors):
-                    seq = tuple(a for a in anchors if isinstance(a, int))
-                    if len(seq) == len(anchors):
-                        orders.add(seq)
+                accepted.append(anchors)
+                if source is None and alnum_name:
+                    spaced_alnum.update((alnum_name, a) for a in anchors)
             else:
                 excluded.update(anchors)
-    return confirmed, excluded, orders
+
+        if alnum_name and len(accepted) > 1:
+            accepted.append([a for anchors in accepted for a in anchors])
+        for anchors in accepted:
+            if 2 <= len(anchors) <= 15 and len(set(anchors)) == len(anchors):
+                seq = tuple(a for a in anchors if isinstance(a, int))
+                if len(seq) == len(anchors):
+                    orders.add(seq)
+    return _CitationScan(confirmed, excluded, orders, spaced_alnum)
 
 
 def _sup_citation_anchors(
@@ -670,6 +700,11 @@ def _sup_citation_anchors(
         if not numbers or not all(1 <= a <= (b if b is not None else a) <= 999 for a, b in numbers):
             continue
         left = match.start()
+        single_val = len(numbers) == 1 and numbers[0][1] is None
+        # 核素和耦合常数的前置上标紧贴右侧符号，左侧没有直接相连的词尾。
+        prev_ch = view[left - 1 : left]
+        if single_val and not (prev_ch.isascii() and prev_ch.isalpha()) and _SUP_PREFIX_SYMBOL.match(view, match.end()):
+            continue
         if left > 0 and view[left - 1] in (" ", "\t", "\u00a0"):
             left -= 1
         if left == 0:
@@ -677,8 +712,11 @@ def _sup_citation_anchors(
         prev_ch = view[left - 1]
         if prev_ch in _SUP_OP_BEFORE or prev_ch.isdigit():
             continue
-        single_val = len(numbers) == 1 and numbers[0][1] is None
-        if prev_ch in _SUP_PUNCT_BEFORE or _HAN.fullmatch(prev_ch):
+        if (
+            prev_ch in _SUP_PUNCT_BEFORE
+            or _HAN.fullmatch(prev_ch)
+            or view.endswith(("%", "％", "°C", "°F", "℃", "℉"), 0, left)
+        ):
             accepted = True
         elif prev_ch == "\x01":
             if not single_val:
@@ -720,9 +758,10 @@ def _format_citation(anchor: _Citation) -> str:
 def citation_problems(source: str, target: str) -> list[str]:
     """比对原文可确认引文（方括号、混合定位及上标数字引文），并处理与数学/代码共用的歧义编号。"""
     problems: list[str] = []
-    want, excluded, source_orders = _citation_anchors(source)
+    source_scan = _citation_anchors(source)
+    want, excluded, source_orders, _ = source_scan
     if want:
-        got, _, target_orders = _citation_anchors(target, target=True, expected=want)
+        got, _, target_orders, _ = _citation_anchors(target, source=source_scan)
         for anchor in excluded.keys() - want.keys():
             got.pop(anchor, None)
         for anchor in sorted(want.keys() | got.keys(), key=_citation_sort_key):
@@ -745,8 +784,10 @@ def citation_problems(source: str, target: str) -> list[str]:
                     continue
                 seq = tuple(map(int, raw.split()))
                 if tuple(sorted(seq)) in source_groups:
-                    hard, soft, _ = _citation_context(view, *match.span(), target=True, interval_like=len(seq) == 2)
-                    if not (hard or soft):
+                    hard, soft, _, alnum_name = _citation_context(
+                        view, *match.span(), target=True, interval_like=len(seq) == 2
+                    )
+                    if not (hard or soft or (alnum_name and not view[match.start() - 1].isspace())):
                         problems.append(f"引文 {match[0]} 缺少编号之间的分隔符，请保持原文分隔")
 
     sup_want = _sup_citation_anchors(source)
@@ -810,15 +851,23 @@ _PCT_VALUE = re.compile(_PCT_NUMBER)
 # 左边界排除标识符后缀，保留与中文相连的数字。
 _PCT_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_.])"
 _PCT_HYPHEN = r"[-‐‑–]"
+_PCT_GROUP_START = rf"{_PCT_LEFT_BOUNDARY}(?<![A-Za-z]{_PCT_HYPHEN})"
 _EN_PERCENT = r"per[\s\-‐‑–]*cent(?![A-Za-z0-9_])"
-_PCT_MARK = rf"\s*(?:[%％]|(?:{_PCT_HYPHEN}\s*)?{_EN_PERCENT}|百分(?![之点比率]))"
+_PCT_EN_MARK = rf"[%％](?!\s*分位(?!\s*于))|(?:{_PCT_HYPHEN}\s*)?{_EN_PERCENT}"
+_PCT_MARK = rf"\s*(?:{_PCT_EN_MARK}|百分(?![之点比率位制号表尺]))"
+_PCT_EN_LIST = rf"{_PCT_NUMBER}(?:,\s+{_PCT_NUMBER})+(?:,\s+|\s+)(?:and|or)\s+{_PCT_NUMBER}"
+_PCT_ZH_LIST = (
+    rf"{_PCT_NUMBER}(?:(?:\s*、\s*{_PCT_NUMBER})*\s*[和与及或]\s*{_PCT_NUMBER}|(?:\s*、\s*{_PCT_NUMBER}){{2,}})"
+)
+_PCT_HANGING_LIST = rf"(?:{_PCT_NUMBER}\s*{_PCT_HYPHEN}\s*,\s*(?:(?:and|or)\s+)?)+{_PCT_NUMBER}"
 _PCT_SERIES = re.compile(
-    rf"{_PCT_LEFT_BOUNDARY}((?:{_PCT_NUMBER}\s*(?:{_PCT_HYPHEN}\s*,\s*(?:(?:and|or)\s+)?|[、和及或]\s*))+"
-    rf"{_PCT_NUMBER}){_PCT_MARK}",
+    rf"{_PCT_GROUP_START}(?:(?P<english>{_PCT_EN_LIST})\s*(?:{_PCT_EN_MARK})"
+    rf"|(?P<other>{_PCT_HANGING_LIST}|{_PCT_ZH_LIST}){_PCT_MARK})",
     re.I,
 )
+_PCT_NUMBERED_ENTITIES = re.compile(r"\b(?:groups?|fig(?:ure)?s?\.?|tables?)\s+$", re.I)
 _PCT_RANGE = re.compile(
-    rf"{_PCT_LEFT_BOUNDARY}({_PCT_NUMBER})(?:{_PCT_MARK})?(?:\s*[-‐‑–—~～至到]\s*|\s+(?:and|or|to)\s+)"
+    rf"{_PCT_GROUP_START}({_PCT_NUMBER})(?:{_PCT_MARK})?(?:\s*[-‐‑–—~～至到]\s*|\s+(?:and|or|to)\s+)"
     rf"({_PCT_NUMBER}){_PCT_MARK}",
     re.I,
 )
@@ -924,7 +973,11 @@ def _extract_percentages(text: str) -> list[tuple[str, Decimal]]:
 
     # 单位只写在末项时，也要记录前面的并列站位或范围端点。
     for match in _PCT_SERIES.finditer(view):
-        for raw in _PCT_VALUE.findall(match[1]):
+        values = _PCT_VALUE.findall(match["english"] or match["other"])
+        # 编号实体与百分数可能出现在同一列表，只有带单位的末项确定为百分数。
+        if match["english"] and _PCT_NUMBERED_ENTITIES.search(view, 0, match.start()):
+            values = values[-1:]
+        for raw in values:
             add(raw)
         consumed.append(match.span())
 
@@ -1276,7 +1329,248 @@ def _leaked_english_words(
     return leaked
 
 
-def prose_problems(source: str, target: str, *, translated_terms: Mapping[str, str] | None = None) -> list[str]:
+_BIB_NOTE = re.compile(r"^\s*(?:<sup>\s*(\d+)\s*</sup>|(\d+)(?:[.)]\s*|\s+))\s*")
+_BIB_SIGNAL = re.compile(
+    r"^(?:(?:see(?:\s+(?:also|generally))?|compare|accord|contra|but\s+see|(?:but\s+)?cf\.)"
+    r"(?:\s*,\s*e\.g\.)?|e\.g\.)(?=[,\s]|$)[,\s]*",
+    re.I,
+)
+_BIB_HAN_PREFIX = re.compile(rf"^(?:\s|[，、：,:])*{_HAN.pattern}(?:{_HAN.pattern}|\s|[，、：,:])*")
+_BIB_PAIRS = {"(": ")", '"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』", "《": "》"}
+_BIB_HAN_AUTHOR = re.compile(rf"^{_HAN.pattern}+(?:[· ]{_HAN.pattern}+)*\s*[:,：]\s*")
+_BIB_HAN_SIGNAL = re.compile(r"^(?:例如参见|另可参见|参见|另见|但见|可见|见|比较|对照|参照)\s*[,：:、]?\s*")
+_BIB_INSTITUTION = re.compile(
+    r"\b(?:agency|association|bank|commission|council|department|foundation|government|institute|ministry|"
+    r"organisation|organization|parliament|secretariat)\b",
+    re.I,
+)
+_BIB_TEXT_TRANSLATION = _REFERENCE_TRANSLATION | str.maketrans("，。", ",.")
+_BIB_QUOTE_TRANSLATION = str.maketrans("‘’“”「」『』", '\'\'""""""')
+_BIB_WORD = re.compile(r"[^\W\d_]+")
+_BIB_YEAR = r"(?<!\d)(?:1[0-9]{3}|20[0-9]{2})(?!\d)"
+_BIB_PUBLICATION = re.compile(rf"\((?:[A-Za-z]{{3,9}}\.?\s+\d{{1,2}},\s+)?({_BIB_YEAR})[a-z]?(?:\s*年)?\)")
+_BIB_JOURNAL = re.compile(
+    r""",["”’'」』]?\s*\d+(?:\s*\(\d+\))?\s+[A-Z][^\W\d_]*(?:[ .&’'\-–]+[^\W\d_]+)*\.?"""
+    r"(?:\s+\d+(?:\s*[,–-]\s*\d+)*)?\s*$"
+)
+_BIB_PAGES = r"\d+(?:\s*[-–]\s*\d+)?"
+_BIB_URL = re.compile(
+    r"https?://[^\s<>()、，。；;,]+"
+    r"(?:(?<=-)\s+[\w%.-]+[./?][^\s<>()、，。；;,]*|(?<=[?&])\s+[\w.%-]+=[^\s<>()、，。；;,]+)*",
+    re.I,
+)
+_BIB_LOCATOR = re.compile(
+    rf"(?:\s*,\s*|\s+)(?:{_BIB_URL.pattern}|(?:doi:\s*)?10\.\d{{4,9}}/\S+|(?:(?:at|pp?\.?)\s+)?{_BIB_PAGES})",
+    re.I,
+)
+_BIB_CROSSREF = re.compile(
+    rf"(?:(?:supra|infra)\s+note\s+\d+(?:,?\s+at\s+{_BIB_PAGES})?|(?:id|ibid)\.(?:\s+at\s+{_BIB_PAGES})?)"
+    r"(?=\s|[.,(]|$)",
+    re.I,
+)
+_BIB_COMMENTARY = re.compile(
+    r"(?:[,(]\s*|\.\s+)(?:however\b|(?:who|which)\s+(?:argues?|claims?|contends?)\s+that\b|"
+    r"(?:arguing|noting|observing|holding|claiming|stating)\s+that\b)",
+    re.I,
+)
+
+
+class _BibliographyEntry(NamedTuple):
+    reference: str
+    commentary: str
+    signal: str
+
+
+def _bibliography_parts(text: str) -> tuple[str, list[str]]:
+    view = _SCRIPT_STYLES.sub("", text).translate(_BIB_TEXT_TRANSLATION)
+    note = ""
+    if marker := _BIB_NOTE.match(view):
+        note = marker[1] or marker[2]
+        view = view[marker.end() :]
+    view = _RICH_TAG.sub("", view)
+    parts: list[str] = []
+    pending: list[str] = []
+    start = 0
+    for i, char in enumerate(view):
+        # 姓氏和题名中的撇号不算引号，且题名引号内的括号、分号不参与切分。
+        if char in "'’" and i and view[i - 1].isalnum() and view[i + 1 : i + 2].isalnum():
+            continue
+        if pending and char == pending[-1]:
+            pending.pop()
+        elif pending and pending[-1] != ")":
+            continue
+        elif char in _BIB_PAIRS:
+            if char != "'" or not (i and view[i - 1].isalnum()):
+                pending.append(_BIB_PAIRS[char])
+        elif char == ")":
+            return note, []
+        elif char in ";；" and not pending:
+            parts.append(view[start:i].strip())
+            start = i + 1
+    if pending:
+        return note, []
+    parts.append(view[start:].strip())
+    return note, parts
+
+
+def _bibliography_author(text: str) -> bool:
+    words = _BIB_WORD.findall(text)
+    names = [word for word in words if word.casefold() not in _PROSE_WORDS]
+    return (
+        1 <= len(words) <= 10
+        and bool(names)
+        and re.search(r"[^\w\s.&'’\-‐‑–]|[\d_]", text) is None
+        and sum(word[0].isupper() for word in names) * 5 >= len(names) * 4
+    )
+
+
+def _bibliography_prefix(text: str, *, localized: bool = False) -> tuple[str, str]:
+    if crossref := _BIB_CROSSREF.match(text):
+        return text[: crossref.end()], text[crossref.end() :].strip(" .,")
+    author, comma, title = text.partition(",")
+    han_author = _BIB_HAN_AUTHOR.match(text) if localized else None
+    if han_author:
+        body = text[han_author.end() :]
+    elif comma and _bibliography_author(author):
+        body = title.lstrip()
+    else:
+        return "", text
+    title_start = len(text) - len(body)
+    if crossref := _BIB_CROSSREF.match(body):
+        end = title_start + crossref.end()
+        return text[:end], text[end:].strip(" .,")
+    journal_end = book_end = 0
+    for publication in _BIB_PUBLICATION.finditer(text, title_start):
+        title_and_venue = text[title_start : publication.start()].strip()
+        if not title_and_venue or _BIB_COMMENTARY.search(title_and_venue):
+            continue
+        end = publication.end()
+        locator = _BIB_LOCATOR.match(text, end)
+        if locator:
+            end = locator.end()
+        if _BIB_JOURNAL.search(title_and_venue):
+            journal_end = end
+            break
+        if book_end:
+            continue
+        words = [word for word in _BIB_WORD.findall(title_and_venue) if word.casefold() not in _PROSE_WORDS]
+        # 机构题名、书名号和出版年份后的网址都能独立于英文标题大小写确认书目。
+        linked = locator is not None and _BIB_URL.search(locator[0]) is not None
+        institutional = (
+            _BIB_INSTITUTION.search(author) and len(words) >= 2 and all(word[0].isupper() for word in words[:2])
+        )
+        localized_title = (
+            han_author and title_and_venue.startswith("《") and title_and_venue.rstrip(", ").endswith("》")
+        )
+        english_title = (
+            words
+            and sum(word[0].isupper() for word in words) * 5 >= len(words) * 4
+            and not re.search(r"\b(?:[a-z]+\s+){3}[a-z]+\b", title_and_venue)
+        )
+        if linked or institutional or localized_title or english_title:
+            book_end = end
+    if end := journal_end or book_end:
+        return text[:end], text[end:].strip(" .,")
+    return "", text
+
+
+def _bibliography_entries(parts: list[str], *, target: bool = False) -> list[_BibliographyEntry]:
+    entries: list[_BibliographyEntry] = []
+    for part in parts:
+        han = _BIB_HAN_PREFIX.match(part) if target else None
+        start = han.end() if han else 0
+        if english := _BIB_SIGNAL.match(part[start:]):
+            start += english.end()
+        reference, commentary = _bibliography_prefix(part[start:])
+        if target and not reference:
+            signal = _BIB_HAN_SIGNAL.match(part)
+            start = signal.end() if signal else 0
+            reference, commentary = _bibliography_prefix(part[start:], localized=True)
+        if reference:
+            entries.append(_BibliographyEntry(reference, commentary, part[:start]))
+        elif not entries:
+            return []
+        elif part:
+            previous = entries[-1]
+            entries[-1] = previous._replace(commentary="；".join(filter(None, (previous.commentary, part))))
+    return entries
+
+
+def _bibliography_url(reference: str) -> str:
+    url = _BIB_URL.search(reference)
+    return "".join(url[0].split()).rstrip(".,") if url else ""
+
+
+def _bibliography_key(reference: str) -> str:
+    normalized = _BIB_URL.sub(lambda m: "".join(m[0].split()), reference)
+    view = " ".join(normalized.translate(_BIB_QUOTE_TRANSLATION).casefold().split())
+    return re.sub(r"\s*([,()])\s*", r"\1", view)
+
+
+def _bibliography_problems(source: str, target: str, translated_terms: Mapping[str, str] | None) -> list[str] | None:
+    source_note, source_parts = _bibliography_parts(source)
+    entries = _bibliography_entries(source_parts)
+    if not entries:
+        return None
+    target_note, target_parts = _bibliography_parts(target)
+    if source_note and source_note != target_note:
+        return ["译文遗漏或改变了书目前导脚注号"]
+    translated = _bibliography_entries(target_parts, target=True)
+    paired = len(entries) == len(translated)
+    if not paired and len(entries) != len(target_parts):
+        return ["译文书目条目数量与原文不一致"]
+
+    # 可证明原样保留的部分才豁免照抄检查，书目之外的评述仍走正文守卫。
+    keys = [_bibliography_key(entry.reference) for entry in entries]
+    authors = [key.partition(",")[0] for key in keys]
+    urls = [_bibliography_url(entry.reference) for entry in entries]
+    retained = paired
+    for i, entry in enumerate(entries):
+        candidate = translated[i] if paired else None
+        part = candidate.reference if candidate else target_parts[i]
+        years = _BIB_PUBLICATION.findall(entry.reference)
+        if candidate:
+            same_years = years == _BIB_PUBLICATION.findall(candidate.reference)
+        else:
+            same_years = Counter(years) <= Counter(re.findall(_BIB_YEAR, part))
+        if not same_years:
+            return ["译文书目出版年份或条目顺序与原文不一致"]
+        han_prefix = _BIB_HAN_PREFIX.match(part) if candidate is None else None
+        if entry.signal:
+            signal = candidate.signal if candidate else han_prefix[0] if han_prefix else ""
+            if not _BIB_HAN_PREFIX.fullmatch(signal) or (not candidate and _BIB_SIGNAL.match(part[len(signal) :])):
+                return ["译文书目遗漏了中文引注引导语"]
+        key = _bibliography_key(part[han_prefix.end() :] if han_prefix else part)
+        author = key.partition(",")[0]
+        url = _bibliography_url(part)
+        if (
+            (key != keys[i] and key in keys)
+            or (author != authors[i] and author in authors)
+            or (url and url != urls[i] and url in urls)
+        ):
+            return ["译文书目条目顺序与原文不一致"]
+        if candidate is None:
+            continue
+        retained &= key == keys[i]
+        if entry.commentary:
+            if not candidate.commentary:
+                return ["译文遗漏了书目外的评述"]
+            original_words = _ENGLISH_WORD.findall(entry.commentary.lower())
+            if original_words and (
+                not _HAN.search(candidate.commentary)
+                or original_words == _ENGLISH_WORD.findall(candidate.commentary.lower())
+            ):
+                return ["译文疑似照抄书目外的评述"]
+            if problems := prose_problems(entry.commentary, candidate.commentary, translated_terms=translated_terms):
+                return problems
+        elif candidate.commentary:
+            return ["译文书目夹杂原文没有的评述"]
+    return [] if retained else None
+
+
+def prose_problems(
+    source: str, target: str, *, translated_terms: Mapping[str, str] | None = None, role: BlockType | None = None
+) -> list[str]:
     """只对足够明确的英文正文应用低误报筛查。"""
     original = _plain_prose(source)
     tokens = _ENGLISH_WORD.findall(original)
@@ -1289,6 +1583,10 @@ def prose_problems(source: str, target: str, *, translated_terms: Mapping[str, s
     # 专名、引用和代码经常保留英文；短正文只在没有汉字且几乎没保留原文措辞时打回。
     if not han and not source_han and _unrelated_english(original, translated):
         return ["译文没有汉字且与原文措辞不符，疑似错段或未翻译"]
+    if role in (BlockType.FOOTNOTE, BlockType.REFERENCE):
+        bibliography = _bibliography_problems(source, target, translated_terms)
+        if bibliography is not None:
+            return bibliography
     if source_han * 5 < max(len(words), 1) and (
         leaked := _leaked_english_words(original, translated, translated_terms=translated_terms)
     ):

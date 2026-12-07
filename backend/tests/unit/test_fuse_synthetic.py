@@ -39,6 +39,67 @@ def _native_row(text: str, x: int, y: int, line: int = 0) -> list[Char]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("kind", "block_type", "source_type", "label", "table_top", "restored"),
+    [
+        (PageKind.NATIVE, BlockType.CAPTION, "table_caption", "Table 2 (continued)", 78, True),
+        (PageKind.NATIVE, BlockType.TEXT, "text", "Table 2 (continued)", 78, False),
+        (PageKind.NATIVE, BlockType.TABLE, "table_body", "Table 2 (continued)", 78, False),
+        (PageKind.NATIVE, BlockType.CAPTION, "chart_caption", "Table 2 (continued)", 78, False),
+        (PageKind.NATIVE, BlockType.CAPTION, "table_caption", "Table contents", 78, False),
+        (PageKind.NATIVE, BlockType.CAPTION, "table_caption", "Table 2 (continued)", 71, False),
+        (PageKind.NATIVE, BlockType.CAPTION, "table_caption", "Table 2 (continued)", 150, False),
+        (PageKind.SCANNED, BlockType.CAPTION, "table_caption", "Table 2 (continued)", 78, False),
+    ],
+)
+def test_empty_table_caption_recovers_only_isolated_native_rows(
+    kind: PageKind, block_type: BlockType, source_type: str, label: str, table_top: int, restored: bool
+) -> None:
+    caption = layout_block(0, block_type, [50, 50, 250, 74])
+    caption.source_type, caption.placeholder = source_type, True
+    table = layout_block(1, BlockType.TABLE, [45, table_top, 270, 240])
+    table.source_type, table.placeholder = "table_body", True
+    chars = _native_row(label, 50, 50) + _native_row("Results by group.", 50, 62, 1)
+    chars += _native_row("Table 9: header", 50, table_top + 6, 2)
+    page = CharPage(index=0, width=600, height=800, kind=kind, chars=chars)
+
+    doc, _ = fuse("synthetic", single_page_layout(caption, table), [page], used_cloud=True)
+
+    assert not doc.pages[0].blocks[1].spans
+    assert [s.source for s in segment(doc)] == ([f"{label} Results by group."] if restored else [])
+
+
+@pytest.mark.parametrize(
+    ("native_tail", "parsed_tail", "head", "query", "expected"),
+    [
+        ("sched\u00ad", "sched", "uling", True, "scheduling"),
+        ("sched", "sched", "uling", True, "sched uling"),
+        ("self-", "self-", "contained", True, "self-contained"),
+        ("sched\u00ad", "model", "uling", True, "model uling"),
+        ("sched\u00ad", "sched", "2 items", True, "sched 2 items"),
+        ("sched\u00ad now", "sched", "uling", True, "sched uling"),
+        ("sched\u00ad", "sched", "uling", False, "sched uling"),
+    ],
+)
+def test_soft_hyphen_requires_aligned_native_word_and_letter_on_next_line(
+    native_tail: str, parsed_tail: str, head: str, query: bool, expected: str
+) -> None:
+    prefix, suffix = ('We searched for "routing" OR "production ', '".') if query else ("We compared the ", ".")
+    first, second = prefix + native_tail, head + suffix
+    body = layout_block(0, BlockType.TEXT, [50, 100, 350, 122])
+    body.lines = [
+        layout_block(0, BlockType.TEXT, [50, 100, 350, 110], prefix + parsed_tail).lines[0],
+        layout_block(0, BlockType.TEXT, [50, 112, 350, 122], second).lines[0],
+    ]
+    chars = _native_row(first, 50, 100) + _native_row(second, 50, 112, 1)
+    page = CharPage(index=0, width=600, height=800, chars=chars)
+
+    doc, _ = fuse("synthetic", single_page_layout(body), [page], used_cloud=True)
+
+    (result,) = segment(doc)
+    assert result.source == prefix + expected + suffix
+
+
 def test_missing_prose_line_is_restored_inside_its_layout_block() -> None:
     texts = ("The first report lists the", "composition and process history.", "The second report is complete.")
     rows = [_native_row(text, 50, 100 + 12 * i, i) for i, text in enumerate(texts)]
@@ -266,7 +327,7 @@ TEXTS = [
     (0, 154, 609, "be a function that"),
     (0, 312, 109, "continues in the next column"),
     (0, 52, 556, "Figure 1: A caption."),
-    (0, 312, 712, "[1] Some reference."),
+    (0, 52, 362, "[1] Some reference."),
     (0, 52, 18, "Running header"),
     (0, 295, 788, "1"),
     (0, 52, 755, "1 A footnote."),
@@ -458,6 +519,48 @@ def test_block_without_chars_estimates_size_from_line_height(tmp_path: Path):
     result, _ = fuse("0123456789abcdef", layout, extract(path), used_cloud=True)
     caption = next(b for b in result.blocks() if b.type is BlockType.CAPTION)
     assert caption.style.font_size == pytest.approx(7.0, abs=0.01)
+
+
+def test_native_page_raster_ocr_stays_on_background_without_hiding_vector_text(tmp_path: Path) -> None:
+    path = tmp_path / "raster.pdf"
+    with pymupdf.open() as image, pymupdf.open() as pdf:
+        raster = image.new_page(width=230, height=180)
+        raster.insert_text((25, 28), "Table in the image")
+        page = pdf.new_page(width=600, height=800)
+        page.insert_image(pymupdf.Rect(340, 110, 570, 290), pixmap=raster.get_pixmap())
+        page.insert_text((361, 230), "A native vector label", fontsize=10)
+        page.insert_text((50, 100), "Independent body text on the electronic page.", fontsize=10)
+        pdf.save(path)
+    layout = single_page_layout(
+        layout_block(0, BlockType.TEXT, [45, 88, 280, 105], "Independent body text on the electronic page."),
+        layout_block(1, BlockType.TITLE, [358, 122, 490, 146], "Table in the image"),
+        layout_block(2, BlockType.TEXT, [410, 155, 556, 190], "Notes in the image"),
+        layout_block(3, BlockType.FOOTNOTE, [377, 245, 554, 270], "Footer in the image"),
+        layout_block(4, BlockType.CAPTION, [365, 286, 526, 303], "Figure 1: A normal caption."),
+        layout_block(5, BlockType.TEXT, [358, 218, 470, 236], "A native vector label"),
+    )
+    originals = extract(path)
+    assert originals[0].image_rects == [Rect.of([340, 110, 570, 290])]
+    doc, _ = fuse("synthetic", layout, originals, used_cloud=True)
+    for translate_figures in (False, True):
+        sources = [s.source for s in segment(doc, include_figures=translate_figures)]
+        assert not any("in the image" in source for source in sources)
+        assert any("A normal caption." in source for source in sources)
+        assert "A native vector label" in sources
+    scan = originals[0].model_copy(update={"kind": PageKind.SCANNED, "chars": []})
+    scanned, _ = fuse("scan", layout, [scan], used_cloud=True)
+    assert "Notes in the image" in [s.source for s in segment(scanned)]
+
+
+def test_orphan_prose_is_split_around_a_standalone_formula_on_the_same_row() -> None:
+    left = _native_row("Outlet:", 50, 100)
+    formula = _native_row("Cd", 100, 100)
+    right = _native_row("and", 120, 100)
+    math = layout_block(0, BlockType.FORMULA, [99, 99, 111, 111]).model_copy(update={"latex": "C_d"})
+    page = CharPage(index=0, width=600, height=800, chars=[*left, *formula, *right])
+    doc, _ = fuse("synthetic", single_page_layout(math), [page], used_cloud=True)
+    assert [s.source for s in segment(doc)] == ["Outlet:", "and"]
+    assert all(b.list_item and not b.bbox.intersection(math.bbox) for b in doc.blocks() if b.orphan)
 
 
 def test_figure_text_becomes_labels(tmp_path: Path):

@@ -16,6 +16,7 @@ from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockType, PageKind, Span
 from pdftr.domain.layout import LayoutBlock, LayoutLine, LayoutPage, LayoutResult
 from pdftr.domain.text import RICH_TAG
+from pdftr.fusion.structure import _bounds
 
 TOL = 3.0  # 行中心点落在块框外扩 3pt 内即视为属于该块
 _BUCKET_HEIGHT = 20.0
@@ -347,6 +348,7 @@ def relocate(
     result.pages = pages
     by_index = {page.index: page for page in pages}
     char_index = _index_chars(char_pages)
+    claimed_by: dict[tuple[int, int], tuple[int, int]] = {}
 
     for page in pages:
         pi = page.index
@@ -374,67 +376,56 @@ def relocate(
                 continue
 
             stays: list[LayoutLine] = []
-            prev = (pi, block.order)
+            kept_boxes = [block.bbox]
+            source = prev = (pi, block.order)
             cursor = 0
             detached = False
             for line in block.lines:
-                require_later_page = False
-                if not detached and _inside(line, block):
-                    later_pages = {
-                        cand_page
-                        for cand_page, cand_block in candidates[cursor:]
-                        if cand_page > pi and _inside(line, cand_block)
-                    }
-                    if later_pages:
-                        self_score = _char_match_ratio(line, char_index.get(pi))
-                        cand_scores = [
-                            score
-                            for cand_page in later_pages
-                            if (score := _char_match_ratio(line, char_index.get(cand_page))) is not None
-                        ]
-                        best_cand = max(cand_scores) if cand_scores else None
-                        char_evidence = (
-                            self_score is not None
-                            and best_cand is not None
-                            and self_score < _CHAR_LOW_MATCH
-                            and best_cand >= _CHAR_HIGH_MATCH
-                        )
-                        char_disproved = (
-                            self_score is not None
-                            and self_score >= _CHAR_HIGH_MATCH
-                            and (best_cand is None or best_cand < _CHAR_LOW_MATCH)
-                        )
-                        geom_evidence = _geom_cross_page(line, stays) and not char_disproved
-                        if char_evidence or geom_evidence:
-                            detached = True
-                            require_later_page = True
-                    if not detached:
+                inside = _inside(line, block)
+                matches = [
+                    (i, cand_page, cand_block)
+                    for i, (cand_page, cand_block) in enumerate(candidates[cursor:], cursor)
+                    if _inside(line, cand_block) and claimed_by.get((cand_page, cand_block.order), source) == source
+                ]
+                later_pages = {cand_page for _, cand_page, _ in matches if cand_page > pi}
+                self_score = _char_match_ratio(line, char_index.get(pi)) if later_pages else None
+                strong_source = self_score is not None and self_score >= _CHAR_HIGH_MATCH
+                weak_source = self_score is not None and self_score < _CHAR_LOW_MATCH
+                strong_targets = {
+                    cand_page
+                    for cand_page in later_pages
+                    if (strong_source or (inside and not detached and weak_source))
+                    and (_char_match_ratio(line, char_index.get(cand_page)) or 0.0) >= _CHAR_HIGH_MATCH
+                }
+                if strong_source:
+                    # 已有原页字形证据时，跨页目标必须同样有强证据，续行已开始搬移时也逐行核对。
+                    matches = [match for match in matches if match[1] == pi or match[1] in strong_targets]
+                if not detached and inside:
+                    matches = [match for match in matches if match[1] > pi]
+                    if not matches or not ((weak_source and strong_targets) or _geom_cross_page(line, stays)):
                         stays.append(line)
+                        kept_boxes.append(line.bbox)
                         continue
 
-                # 按阅读顺序向后找第一个能容纳该行的占位块
-                k = next(
-                    (
-                        i
-                        for i in range(cursor, len(candidates))
-                        if (not require_later_page or candidates[i][0] > pi) and _inside(line, candidates[i][1])
-                    ),
-                    None,
-                )
-                if k is None:
+                if not matches:
                     stays.append(line)  # 找不到归属就留在原块，宁可错位也不丢字
-                    report.unmatched_lines += 1
+                    if inside or strong_source:
+                        kept_boxes.append(line.bbox)
+                    else:
+                        report.unmatched_lines += 1
                     continue
-                cursor = k
+                # 按阅读顺序向后找第一个能容纳该行且尚未被其他源块认领的占位块。
+                cursor, target_page, target = matches[0]
                 detached = True
-                target_page, target = candidates[k]
                 if can_move is not None and not can_move(pi, target_page, line):
                     stays.append(line)
                     continue
-                if not target.lines:
+                target_key = (target_page, target.order)
+                if target_key not in claimed_by:
+                    claimed_by[target_key] = source
                     if target_page in (prev[0], prev[0] + 1):
-                        report.links[(target_page, target.order)] = prev
-                    prev = (target_page, target.order)
+                        report.links[target_key] = prev
+                    prev = target_key
                 target.lines.append(line)
                 report.moved_lines += 1
                 if (
@@ -450,6 +441,9 @@ def relocate(
                     candidates.extend(page2_candidates)
                     page2_added = True
             block.lines = stays
+            # 只扩进已确认属于原块的保留行，避免把归属不明的异页行框并进来。
+            if len(kept_boxes) > 1:
+                block.bbox = _bounds(kept_boxes)
     for page in pages:
         for b in page.blocks:
             if b.placeholder and b.lines:

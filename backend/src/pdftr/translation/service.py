@@ -363,7 +363,7 @@ def _target_problems(
     )
     if not anchors and role in (None, BlockType.TEXT):
         anchors = incomplete_prose_problems(source, target)
-    return anchors or prose_problems(source, target, translated_terms=translated_terms)
+    return anchors or prose_problems(source, target, translated_terms=translated_terms, role=role)
 
 
 _BLOCK_PAGE = re.compile(r"p([0-9]{1,12})-b[0-9]+")
@@ -719,9 +719,10 @@ async def translate(
             return total_deadline, "本次翻译总时限耗尽"
         return retry_deadline, "补救总时限耗尽"
 
-    def fail(batch: list[_Unit], reason: str, *, diagnostic: bool = False) -> list[_Unit]:
+    def fail(batch: list[_Unit], reason: str, *, timeout: bool = False, diagnostic: bool = False) -> list[_Unit]:
         for u in batch:
-            reasons[u.key] = reason
+            previous = feedback.get(u.key) if timeout else None
+            reasons[u.key] = f"{reason}（上次校验：{previous}）" if previous else reason
             if diagnostic:
                 feedback[u.key] = reason
         if on_progress:
@@ -733,7 +734,7 @@ async def translate(
         nonlocal done
         deadline, exhausted = deadline_for(retry_deadline)
         if deadline is not None and (deadline in expired_deadlines or deadline <= loop.time()):
-            return fail(batch, exhausted)
+            return fail(batch, exhausted, timeout=True)
         hint = feedback.get(batch[0].key, "") if len(batch) == 1 else ""
         numbered = list(enumerate(batch, start=1))
         user = user_prompt(
@@ -753,7 +754,7 @@ async def translate(
         except TimeoutError:
             if deadline is not None:
                 expired_deadlines.add(deadline)
-            return fail(batch, exhausted)
+            return fail(batch, exhausted, timeout=True)
         try:
             call_opts = (
                 opts_.model_copy(update={"thinking": "low"})
@@ -778,7 +779,7 @@ async def translate(
                     outer_budget = req_timeout
             remaining = deadline - loop.time() if deadline is not None else outer_budget
             if remaining <= 0 or deadline in expired_deadlines:
-                return fail(batch, exhausted)
+                return fail(batch, exhausted, timeout=True)
             call_budget = min(outer_budget, remaining)
             for u in batch:
                 for i in u.seg_indexes:
@@ -807,8 +808,8 @@ async def translate(
                 if deadline is not None and remaining <= outer_budget:
                     # 事件循环的计时器可能略早于单调时钟触发，不再用几毫秒余量另起一轮。
                     expired_deadlines.add(deadline)
-                    return fail(batch, exhausted)
-                return fail(batch, "翻译请求超时")
+                    return fail(batch, exhausted, timeout=True)
+                return fail(batch, "翻译请求超时", timeout=True)
             except ChatError as e:
                 if not e.retryable:
                     raise
@@ -909,7 +910,7 @@ async def translate(
             break
         deadline, exhausted = deadline_for(retry_deadline)
         if deadline is not None and (deadline in expired_deadlines or deadline <= loop.time()):
-            fail(failed, exhausted)
+            fail(failed, exhausted, timeout=True)
             break
         note = f"还有 {len(failed)} 段待完成，正在单段重试（第 {attempt}/{o.max_attempts} 次）"
         if on_progress:

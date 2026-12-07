@@ -1,7 +1,7 @@
 import pytest
 
 from pdftr.domain.geometry import Rect
-from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, InlineFormula, Page, Span
+from pdftr.domain.ir import Block, BlockStyle, BlockType, Document, InlineFormula, Page, Span, can_continue
 from pdftr.translation.segmenter import _join, front_matter_ids, segment, textual_formula
 
 BOX = Rect.of([0, 0, 100, 10])
@@ -33,6 +33,34 @@ def test_front_matter_stops_at_numbered_heading_or_elsevier_highlights(heading):
     ]
     doc = Document(job_id="synthetic", pages=[Page(index=0, width=600, height=800, blocks=blocks)])
     assert front_matter_ids(doc) == {"p0-b1"}
+
+
+@pytest.mark.parametrize("heading", ["Introduction", None])
+def test_cover_prose_with_an_institution_name_is_segmented(heading: str | None) -> None:
+    cover = (
+        "This presentation contains Wind-US results presented at the 2<sup>nd</sup> Propulsion Aerodynamics Workshop "
+        "The workshop was organized by the American Institute of Aeronautics and Astronautics, Air Breathing "
+        "Propulsion Systems Integration Technical Committee with the purpose of assessing the accuracy of "
+        "computational fluid dynamics for air breathing propulsion applications. Attendees included representatives "
+        "from government, industry, academia, and commercial software companies. Participants were encouraged "
+        "to explore and discuss all aspects of the simulation process including the effects of mesh type and "
+        "refinement, solver numerical schemes, and turbulence modeling."
+    )
+    affiliations = (
+        "A. Testwriter, Laboratory for Numerical Modelling and Simulation, Department of Applied Physics, Example "
+        "University, North Research Campus, Springfield, United States. B. Testwriter, Institute for Scientific "
+        "Computing, Department of Aerospace Engineering, Example College, West Research Campus, Springfield."
+    )
+    blocks = [
+        _block("p0-b0", 0, BlockType.TITLE, [_text("Numerical Results for the Workshop")]),
+        _block("p0-b1", 0, BlockType.TEXT, [_text(affiliations)]),
+        _block("p0-b2", 0, BlockType.TEXT, [_text(cover)]),
+    ]
+    if heading:
+        blocks.append(_block("p0-b3", 0, BlockType.TITLE, [_text(heading)]))
+    doc = Document(job_id="synthetic", pages=[Page(index=0, width=600, height=800, blocks=blocks)])
+    assert front_matter_ids(doc) == {"p0-b1"}
+    assert any(s.block_ids == ["p0-b2"] and "American Institute" in s.source for s in segment(doc))
 
 
 def test_unfinished_reference_fragment_is_text_and_math_group_is_preserved():
@@ -371,3 +399,27 @@ def test_legacy_continuations_respect_physical_page_edges(barrier: str, should_j
     segments = segment(Document(job_id="synthetic", pages=pages))
     assert [s.block_ids for s in segments] == ([[lead.id, tail.id]] if should_join else [[lead.id], [tail.id]])
     assert " ".join(s.source for s in segments) == "The results are shown in the following plot."
+
+
+@pytest.mark.parametrize("kind", [BlockType.TITLE, BlockType.REFERENCE, BlockType.FOOTNOTE])
+@pytest.mark.parametrize("position", ["source", "target", "same_page", "other_column"])
+def test_legacy_continuations_share_column_barriers(kind: BlockType, position: str) -> None:
+    next_page = 0 if position == "same_page" else 1
+    lead = _block("p0-b0", 0, BlockType.TEXT, [_text("The response was measured")])
+    lead.bbox = Rect.of([30, 100, 290, 120])
+    tail = _block(
+        f"p{next_page}-b2", next_page, BlockType.TEXT, [_text("under these conditions.")], continues_from=lead.id
+    )
+    tail.bbox = Rect.of([30, 300, 290, 320])
+    barrier_page = 1 if position in ("target", "other_column") else 0
+    barrier = _block(f"p{barrier_page}-b1", barrier_page, kind, [], translatable=kind is BlockType.TITLE)
+    x = 320 if position == "other_column" else 30
+    barrier.bbox = Rect.of([x, 140, x + 80, 290 if kind is BlockType.FOOTNOTE else 154])
+    pages = [
+        Page(index=i, width=600, height=800, blocks=[b for b in (lead, barrier, tail) if b.page == i])
+        for i in range(next_page + 1)
+    ]
+    should_join = kind is BlockType.FOOTNOTE or position == "other_column"
+    assert can_continue(lead, tail, {p.index: p for p in pages}) == should_join
+    segments = segment(Document(job_id="synthetic", pages=pages))
+    assert [s.block_ids for s in segments] == ([[lead.id, tail.id]] if should_join else [[lead.id], [tail.id]])

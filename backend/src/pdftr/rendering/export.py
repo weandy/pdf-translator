@@ -19,6 +19,7 @@ import pymupdf
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockType, Document, FormulaRef, Segment, SegmentPart
 from pdftr.domain.text import RICH_ATOM, RICH_TAG
+from pdftr.pdf_geometry import named_destination_point
 from pdftr.rendering.artifacts import pdf_destination
 from pdftr.rendering.background import crop_formula
 from pdftr.rendering.links import SKIP_DESTS, PdfLink, extract_links, locate, occurrences
@@ -342,10 +343,13 @@ def _formula_images(original: pymupdf.Document, seg: Segment) -> dict[str, tuple
 
 def _page_horizontal_rules(page: pymupdf.Page) -> list[pymupdf.Rect]:
     rules: list[pymupdf.Rect] = []
+    rotation = page.rotation_matrix if page.rotation else None
     for d in page.get_drawings():
         r = d.get("rect")
         if not isinstance(r, pymupdf.Rect):
             continue
+        if rotation is not None:
+            r *= rotation
         color, fill = d.get("color"), d.get("fill")
         visible = color is not None or (fill is not None and fill != (1.0, 1.0, 1.0))
         if visible and r.width >= 40.0 and r.height <= 6.0:
@@ -889,13 +893,28 @@ def _copy_dual_outline(src: pymupdf.Document, out: pymupdf.Document, side: Side)
         point = dest.get("to") or pymupdf.Point()
         if dest.get("kind") == pymupdf.LINK_NAMED:
             # 拼页不复制原稿的 /Names，转为显式目标页和页面坐标。
-            point = point * page.transformation_matrix * page.rotation_matrix
+            point = named_destination_point(page, point)
         x = min(max(point.x, 0.0), page.rect.width)
         y = min(max(point.y, 0.0), page.rect.height)
         dx = page.rect.width if side == "left" else 0.0
         row[3] = {**dest, "kind": pymupdf.LINK_GOTO, "page": page_no - 1, "to": pymupdf.Point(x + dx, y)}
     if toc:
         out.set_toc(toc, collapse=0)
+
+
+def _show_page(page: pymupdf.Page, box: pymupdf.Rect, source: pymupdf.Document, index: int) -> None:
+    original = source[index]
+    rotation = original.rotation
+    if not rotation:
+        page.show_pdf_page(box, source, index)
+        return
+    # 嵌入时使用未旋转的源框，再显式施加原页的可视方向。
+    _, raw_rotation = source.xref_get_key(original.xref, "Rotate")
+    original.set_rotation(0)
+    try:
+        page.show_pdf_page(box, source, index, rotate=-rotation)
+    finally:
+        source.xref_set_key(original.xref, "Rotate", raw_rotation)
 
 
 def _export[T](
@@ -939,8 +958,8 @@ def _export[T](
                 w, h = src[i].rect.width, src[i].rect.height
                 page = out.new_page(width=w * 2, height=h)
                 left, right = (translated, src) if side == "left" else (src, translated)
-                page.show_pdf_page(pymupdf.Rect(0, 0, w, h), left, i)
-                page.show_pdf_page(pymupdf.Rect(w, 0, w * 2, h), right, i)
+                _show_page(page, pymupdf.Rect(0, 0, w, h), left, i)
+                _show_page(page, pymupdf.Rect(w, 0, w * 2, h), right, i)
 
             # 拼页不带链接：两半各自加回，跳转目标落在同一半。各页宽度可能不同（横版页），偏移按各自那一页算
             def shifts(page_no: int) -> tuple[float, float]:

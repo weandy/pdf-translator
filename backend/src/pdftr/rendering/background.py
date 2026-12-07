@@ -5,7 +5,7 @@
 """
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from math import ceil, floor
 from pathlib import Path
 from statistics import median
@@ -15,6 +15,7 @@ import pymupdf
 
 from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Block, BlockType
+from pdftr.pdf_geometry import named_destination_point, pdf_cropbox, rect_coords
 from pdftr.rendering.artifacts import pdf_destination
 
 SHRINK = 0.5  # 块框略收缩，避免误删相邻的公式字符（S5）
@@ -62,20 +63,29 @@ def _native_glyph_rows(
     flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     if tight:
         flags |= pymupdf.TEXT_ACCURATE_BBOXES
-    text = page.get_textpage(clip=clip, flags=flags)
+    rotation = page.rotation_matrix if page.rotation else None
+    native_clip = clip * page.derotation_matrix if clip is not None and rotation is not None else clip
+    text = page.get_textpage(clip=native_clip, flags=flags)
     for block in text.extractRAWDICT()["blocks"]:
         for line in block.get("lines", []):
-            items = [
-                _Glyph(Rect.of(ch["bbox"]), ch["c"], ch["origin"])
-                for span in line["spans"]
-                for ch in span["chars"]
-                if ch["c"].strip()
-            ]
-            if items:
-                if abs(line["dir"][1]) < 0.01:
-                    yield items
-                else:
-                    yield from ([item] for item in items)
+            items = []
+            for span in line["spans"]:
+                for ch in span["chars"]:
+                    if not ch["c"].strip():
+                        continue
+                    box, origin = ch["bbox"], ch["origin"]
+                    if rotation is not None:
+                        box = rect_coords(pymupdf.Rect(box) * rotation)
+                        point = pymupdf.Point(origin) * rotation
+                        origin = (point.x, point.y)
+                    items.append(_Glyph(Rect.of(box), ch["c"], origin))
+            dx, dy = line["dir"]
+            if rotation is not None:
+                dy = dx * rotation.b + dy * rotation.d
+            if items and abs(dy) < 0.01:
+                yield items
+            else:
+                yield from ([item] for item in items)
 
 
 def _glyph_rows_with_text(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> Iterable[list[tuple[Rect, str]]]:
@@ -88,15 +98,19 @@ def _glyph_rows(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> Iterabl
         yield [box for box, _ in row]
 
 
-def _safe_body_rects(page: pymupdf.Page, rects: list[Rect]) -> list[Rect]:
-    # 从每个待擦框减掉外部字框的交集。上下左右分别切开，保留同一行其余位置的擦除面积。
+def _safe_body_rects(page: pymupdf.Page, rects: list[Rect], formulas: Sequence[Rect] = ()) -> list[Rect]:
+    # 从每个待擦框减掉保留公式和外部字框的交集，保留同一行其余位置的擦除面积。
     all_rects = list(rects)
-    guards: list[Rect] = []
+    guards = list(formulas)
     for row in _glyph_rows_with_text(page):
         # 紧邻行的下标中心有时也伸进了下一正文块，归属时同时核对原生行的位置；√ 顶部高出块框时一并纳入去字区。
         row_y = median(box.center[1] for box, _ in row)
         for glyph, ch in row:
             x, y = glyph.center
+            if any(f.contains_point(x, y) for f in formulas):
+                # MuPDF 只要碰到字体框就删字，即使下标框伸出了公式框。
+                guards.append(glyph)
+                continue
             if any(r.y0 <= row_y <= r.y1 and r.contains_point(x, y) for r in rects):
                 continue
             if ch == "√" and any(
@@ -153,8 +167,68 @@ def _raster_text_rects(page: pymupdf.Page, spans: Sequence[tuple[Rect, float]]) 
     return [rect for rect in candidates if not any(point in rect for point in native)]
 
 
-def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[int] | None = None) -> int:
-    """返回实际去字的块数。
+def _crop_to_media(page: pymupdf.Page) -> None:
+    media = page.mediabox
+    crop = pymupdf.Rect(media.x0, 0, media.x1, media.height)
+    if page.cropbox != crop:
+        # set_mediabox 删除本页的裁切框，父节点上的 CropBox 仍可能被继承。
+        page.set_cropbox(crop)
+
+
+def _normalize_page(doc: pymupdf.Document, index: int) -> pymupdf.Page:
+    page = doc[index]
+    if not page.rotation:
+        return page
+    crop = pdf_cropbox(page)
+    if crop != page.mediabox:
+        # remove_rotation 以 MediaBox 重建页框，先保留有效裁切范围。
+        page.set_mediabox(crop)
+    _crop_to_media(page)
+    page.remove_rotation()
+    _crop_to_media(page)
+    page.wrap_contents()
+    return doc.reload_page(page)
+
+
+def _normalize_rotations(doc: pymupdf.Document) -> None:
+    rotated = [i for i in range(len(doc)) if doc[i].rotation]
+    if not rotated:
+        return
+    targets = set(rotated)
+    destinations = [(link.get("page"), link) for page in doc for link in page.get_links()]
+    destinations.extend((page_no - 1, dest) for _, _, page_no, dest in doc.get_toc(simple=False))
+    saved = []
+    for index, dest in destinations:
+        if index not in targets or dest.get("kind") not in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED):
+            continue
+        point, xref = dest.get("to"), dest.get("xref", 0)
+        if isinstance(point, pymupdf.Point) and xref > 0:
+            if dest["kind"] == pymupdf.LINK_NAMED:
+                point = named_destination_point(doc[index], point)
+            saved.append((xref, index, point, dest.get("zoom") or 0))
+
+    for index in rotated:
+        _normalize_page(doc, index)
+
+    for xref, index, point, zoom in saved:
+        # 热区由 remove_rotation 原位保留。原目标的 PDF 坐标需按新页框重写。
+        page = doc[index]
+        pos = point * ~pymupdf.Matrix(page.transformation_matrix)
+        target = f"[{page.xref} 0 R /XYZ {pos.x:.6f} {pos.y:.6f} {zoom:.6f}]"
+        if doc.xref_get_key(xref, "Dest")[0] != "null":
+            doc.xref_set_key(xref, "Dest", target)
+        else:
+            doc.xref_set_key(xref, "A", f"<</S/GoTo/D {target}>>")
+
+
+def make_background(
+    pdf: Path,
+    blocks: Iterable[Block],
+    out: Path,
+    scanned: set[int] | None = None,
+    translated_ids: Collection[str] | None = None,
+) -> int:
+    """返回实际去字的块数。传入完整 IR 时由 translated_ids 指定需要去字的块。
 
     图里的文字只删文字、不碰任何线条（坐标轴、刻度、连线紧挨着标签），所以与正文分两轮去字。
     scanned：扫描页（原文在图片里删不掉）：先删掉隐形 OCR 文字，再用纸张颜色的矩形盖住原文。
@@ -164,7 +238,14 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
     overflows: dict[int, list[Rect]] = defaultdict(list)
     labels: dict[int, list[Rect]] = defaultdict(list)
     text_rows: dict[int, list[tuple[Rect, float]]] = defaultdict(list)
+    protected_formulas: dict[int, list[Rect]] = defaultdict(list)
     for b in blocks:
+        if b.type is BlockType.FORMULA:
+            protected_formulas[b.page].append(b.bbox)
+            continue
+        if translated_ids is not None and b.id not in translated_ids:
+            protected_formulas[b.page].extend(f.bbox for f in b.formulas if f.located)
+            continue
         if b.type is BlockType.FIGURE_TEXT:
             labels[b.page].append(_label_band(b.bbox))
         else:
@@ -192,6 +273,7 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
                         Rect(x0=b.bbox.x1 - 1.0, y0=span.bbox.y0, x1=span.bbox.x1 + 0.5, y1=span.bbox.y1)
                     )
     with pdf_destination(out) as tmp, pymupdf.open(pdf) as doc:
+        _normalize_rotations(doc)
         for page_no in sorted(set(by_page) | set(labels)):
             if page_no >= len(doc):
                 continue
@@ -202,10 +284,15 @@ def make_background(pdf: Path, blocks: Iterable[Block], out: Path, scanned: set[
                     box = pymupdf.Rect(r.x0 - COVER_PAD, r.y0 - COVER_PAD, r.x1 + COVER_PAD, r.y1 + COVER_PAD)
                     covers.append((box & page.rect, paper_color(page, box & page.rect)))
             body_rects = [*by_page[page_no], *overflows[page_no]]
-            if body_rects and page_no not in scanned:
-                body_rects = _safe_body_rects(page, body_rects)
+            label_rects = labels[page_no]
+            formulas = protected_formulas[page_no]
+            if page_no not in scanned:
+                if body_rects:
+                    body_rects = _safe_body_rects(page, body_rects, formulas)
+                if label_rects and formulas:
+                    label_rects = _safe_body_rects(page, label_rects, formulas)
             raster_text = _raster_text_rects(page, text_rows[page_no]) if text_rows[page_no] else []
-            for rects, graphics in ((labels[page_no], _LINE_ART_NONE), (body_rects, _LINE_ART_REMOVE_IF_COVERED)):
+            for rects, graphics in ((label_rects, _LINE_ART_NONE), (body_rects, _LINE_ART_REMOVE_IF_COVERED)):
                 if not rects:
                     continue
                 for r in rects:
@@ -462,6 +549,35 @@ def _formula_ink_guards(page: pymupdf.Page, search: pymupdf.Rect, protected: Seq
     ]
 
 
+def _retains_glyphs(remaining: Counter[_Glyph], protected: Sequence[_Glyph], *, normalized: bool) -> bool:
+    if not normalized:
+        return remaining >= Counter(protected)
+    # 坐标矩阵和内容流重写会产生浮点舍入。逐字占位核对，仍拒绝任何可见位移。
+    for glyph in protected:
+        box = glyph.bbox
+        match = next(
+            (
+                candidate
+                for candidate, count in remaining.items()
+                if count > 0
+                and glyph.text == candidate.text
+                and max(
+                    abs(box.x0 - candidate.bbox.x0),
+                    abs(box.y0 - candidate.bbox.y0),
+                    abs(box.x1 - candidate.bbox.x1),
+                    abs(box.y1 - candidate.bbox.y1),
+                    abs(glyph.origin[0] - candidate.origin[0]),
+                    abs(glyph.origin[1] - candidate.origin[1]),
+                ) <= 0.001
+            ),
+            None,
+        )  # fmt: skip
+        if match is None:
+            return False
+        remaining[match] -= 1
+    return True
+
+
 def _formula_pixmap(
     page: pymupdf.Page,
     clip: pymupdf.Rect,
@@ -476,12 +592,12 @@ def _formula_pixmap(
         # 邻字与公式笔画相接时，从临时页移除整字。重写 TJ 有时会把后续字移位，必须核对公式字的位置。
         with pymupdf.open() as copy:
             copy.insert_pdf(page.parent, from_page=page_no, to_page=page_no, links=False, annots=False, widgets=False)
-            clean = copy[0]
+            clean = _normalize_page(copy, 0)
             for rect in redactions:
                 clean.add_redact_annot(rect, fill=(), cross_out=False)
             clean.apply_redactions(images=_IMAGE_NONE, graphics=_LINE_ART_NONE, text=_TEXT_REMOVE)
             remaining = Counter(glyph for row in _native_glyph_rows(clean, search) for glyph in row)
-            if remaining >= Counter(protected):
+            if _retains_glyphs(remaining, protected, normalized=bool(page.rotation)):
                 return clean.get_pixmap(matrix=matrix, clip=clip, colorspace=pymupdf.csRGB, alpha=True)
     return page.get_pixmap(matrix=matrix, clip=clip, colorspace=pymupdf.csRGB, alpha=True)
 

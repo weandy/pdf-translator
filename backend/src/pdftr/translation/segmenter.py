@@ -67,6 +67,9 @@ _AFFILIATION_HINT = re.compile(
     r"faculty|correspondence|orcid|email)\b",
     re.I,
 )
+_BODY_VERB = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|will|would|[a-z]{3,}(?:ed|es))\b"
+)
 BAD_SOURCE_MESSAGE = "原文包含大量异常上下标，请重新上传文档以使用新版解析"
 _UNIT = re.compile(
     rf"(?P<wrapped>\{{)?\\(?:mathrm|mathbf)\{{(?P<symbol>{UNIT_SYMBOL})\}}(?(wrapped)\}})(?P<mark>[,;:.]?)"
@@ -355,11 +358,19 @@ def front_matter_ids(doc: Document) -> set[str]:
 
     def looks_like_body_prose(block: Block) -> bool:
         plain = _PLACEHOLDER.sub(" ", _FORMAT.sub("", block_source(block, {}))).strip()
-        words = re.findall(r"[A-Za-z]{2,}", plain)
-        if len(words) < 35 or "." not in plain:
+        word_count = len(re.findall(r"[A-Za-z]{2,}", plain))
+        if word_count < 35 or "@" in plain:
             return False
         aff_hits = len(_AFFILIATION_HINT.findall(plain))
-        return aff_hits == 0 and "@" not in plain
+        if not aff_hits:
+            return "." in plain
+        # 含单位名的长段落至少有两个叙述句，且单位词只占很小比例。
+        sentences = sum(
+            _BODY_VERB.search(sentence) is not None and len(sentence.split()) >= 8
+            for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])", plain)
+            if sentence.rstrip("\"”')").endswith((".", "!", "?"))
+        )
+        return word_count >= 50 and aff_hits * 20 <= word_count and sentences >= 2
 
     heading = min((b for b in blocks if b.order > title.order and is_heading(b)), key=lambda b: b.order, default=None)
     if heading is None:

@@ -10,8 +10,10 @@ from collections.abc import Sequence
 import pymupdf
 
 from pdftr.domain.chars import Char
+from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import PageKind
 from pdftr.domain.text import is_bad_char
+from pdftr.pdf_geometry import rect_coords
 
 MIN_CHARS = 20  # 少于这么多可见字符，视为“几乎没有文字”
 SCAN_IMAGE_COVERAGE = 0.5  # 大图覆盖超过这个比例，视为扫描页
@@ -31,15 +33,27 @@ def classify(chars: Sequence[Char], image_coverage: float, invisible_ratio: floa
     return PageKind.NATIVE
 
 
-def image_coverage(page: pymupdf.Page) -> float:
-    area = page.rect.width * page.rect.height
+def visible_image_rects(page: pymupdf.Page) -> list[Rect]:
+    page_rect = page.rect
+    rotation = page.rotation_matrix if page.rotation else None
+    boxes: list[Rect] = []
+    for info in page.get_image_info():
+        rect = pymupdf.Rect(info["bbox"])
+        if rotation is not None:
+            rect *= rotation
+        rect &= page_rect
+        if not rect.is_empty:
+            boxes.append(Rect.of(rect_coords(rect)))
+    return boxes
+
+
+def image_coverage(page: pymupdf.Page, boxes: Sequence[Rect] | None = None) -> float:
+    area = page.rect.get_area()
     if area <= 0:
         return 0.0
-    covered = 0.0
-    for info in page.get_image_info():
-        r = pymupdf.Rect(info["bbox"]) & page.rect
-        covered = max(covered, r.width * r.height)  # 取最大的一张图，扫描页通常是一整页图
-    return covered / area
+    images = visible_image_rects(page) if boxes is None else boxes
+    # 取最大的一张图，扫描页通常是一整页图。
+    return max((box.area for box in images), default=0.0) / area
 
 
 def invisible_ratio(page: pymupdf.Page) -> float:

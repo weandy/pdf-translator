@@ -305,7 +305,7 @@ def test_each_request_is_time_boxed_and_reported():
     assert out[0].status is SegmentStatus.FAILED and out[1].status is SegmentStatus.DONE  # 超时的段落标灰，其余照常
     assert report.failed == 1 and "还有 1 段待完成，正在单段重试（第 3/3 次）" in notes
     assert report.attempts[out[0].id] == 3
-    assert "翻译请求超时" in report.failures[out[0].id]
+    assert "翻译请求超时（上次校验：公式占位符不一致" in report.failures[out[0].id]
 
 
 class RepeatedFailures(FakeChat):
@@ -403,16 +403,52 @@ def test_shared_retry_deadline_includes_queue_and_does_not_charge_queued_attempt
             if self.calls:
                 await asyncio.sleep(10)
             result = await super().complete(system, user, opts)
-            return ChatResult(text="", usage=result.usage)
+            return ChatResult(text="1|结果为50%。\n2|结果为60%。\n3|结果为70%。", usage=result.usage)
 
-    segs = [_seg(i, f"Synthetic sentence {i}.") for i in range(3)]
+    segs = [_seg(i, f"Sample {i} reached 40%.") for i in range(3)]
     out, report = asyncio.run(
         translate(segs, chat=StuckRetry(), cache=DictCache(), ctx=DocContext(),
                   opts=TranslateOptions(concurrency=1, retry_timeout_s=0.05))
     )  # fmt: skip
     assert report.requests == 2 and report.failed == 3
     assert sorted(report.attempts.values()) == [1, 1, 2]
-    assert all("补救总时限耗尽" in s.failure_reason for s in out)
+    for seg, value in zip(out, (50, 60, 70), strict=True):
+        assert f"补救总时限耗尽（上次校验：译文新增了原文不存在的百分数 {value}%" in seg.failure_reason
+        assert "遗漏了原文百分数 40%" in seg.failure_reason
+
+
+def test_deadline_between_rounds_keeps_only_the_latest_validation_feedback(monkeypatch):
+    class WrongPercentage(FakeChat):
+        async def complete(self, system, user, opts):
+            await super().complete(system, user, opts)
+            value = 50 if len(self.calls) == 1 else 60
+            return ChatResult(text=f"1|结果为{value}%。")
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        elapsed = 0
+        chat = WrongPercentage()
+        monkeypatch.setattr(loop, "time", lambda: original_time() + elapsed)
+
+        def progress(done, total, note):
+            nonlocal elapsed
+            if len(chat.calls) == 2:
+                elapsed = 2
+
+        return await translate(
+            [_seg(0, "The yield was 40%.")],
+            chat=chat,
+            cache=DictCache(),
+            ctx=DocContext(),
+            opts=TranslateOptions(retry_timeout_s=1),
+            on_progress=progress,
+        )
+
+    out, report = asyncio.run(run())
+    assert report.requests == 2
+    assert "补救总时限耗尽（上次校验：译文新增了原文不存在的百分数 60%" in out[0].failure_reason
+    assert "50%" not in out[0].failure_reason
 
 
 def test_total_deadline_covers_initial_requests_and_waiting_for_slots():

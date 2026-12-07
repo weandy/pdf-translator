@@ -12,6 +12,7 @@
 from pathlib import Path
 
 import pymupdf
+import pytest
 
 from pdftr.domain.chars import Char, CharPage
 from pdftr.domain.geometry import Rect
@@ -620,12 +621,34 @@ def test_footnote_does_not_break_cross_page_continuation_while_title_still_block
     assert report.continuations == 1
 
 
+@pytest.mark.parametrize("kind", [BlockType.TITLE, BlockType.REFERENCE, BlockType.FOOTNOTE])
+def test_fusion_checks_column_barrier_after_relocating_lines(kind: BlockType) -> None:
+    head = _line("The calculations are consistent with", 50, 560, 290, 574)
+    continuation = _line("the value from the experiment.", 50, 90, 290, 104)
+    marker = _line("Section heading", 50, 640, 130, 654)
+    blocks = [
+        [
+            LayoutBlock(order=0, type=BlockType.TEXT, bbox=head.bbox, lines=[head, continuation]),
+            LayoutBlock(order=1, type=kind, bbox=marker.bbox, lines=[marker]),
+        ],
+        [LayoutBlock(order=0, type=BlockType.TEXT, bbox=continuation.bbox, placeholder=True)],
+    ]
+    layout = LayoutResult(
+        parser="synthetic",
+        pages=[LayoutPage(index=i, width=600, height=800, blocks=items) for i, items in enumerate(blocks)],
+    )
+    char_pages = [CharPage(index=i, width=600, height=800, kind=PageKind.SCANNED) for i in range(2)]
+    doc, report = fuse("synthetic", layout, char_pages, used_cloud=False)
+    assert report.moved_lines == 1
+    assert doc.pages[1].blocks[0].continues_from == ("p0-b0" if kind is BlockType.FOOTNOTE else None)
+
+
 # ---- 6. [R3-8b] links.py 放行显式引文前缀 + 缓存版本递增 ----
 
 
 def test_cite_links_match_explicit_chinese_and_english_prefixes_only():
-    assert LINKS_VERSION == 13
-    assert EXPORT_CACHE_VERSION == 33
+    assert LINKS_VERSION == 14
+    assert EXPORT_CACHE_VERSION == 35
 
     def cite(anchor: str, x: float) -> PdfLink:
         return PdfLink(

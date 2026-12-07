@@ -1,13 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { BlockData, DocumentData, SegmentData } from "@/shared/api/client";
-import { MIN_SCALE, searchFit } from "@/shared/fit/fit";
+import { fitElement, MIN_SCALE, searchFit } from "@/shared/fit/fit";
 
 // 模拟测量：内容高度 = 字号 × 行距 × 行数，行数随字号线性增加
 const model = (chars: number, width: number, height: number) => (size: number, lh: number) => {
   const lines = Math.ceil((chars * size) / width);
   return lines * size * lh <= height;
 };
+
+// 这个原字号让二分命中 8.1457px。8.15px 时，模拟窄框从一行折成两行。
+const narrowBase = 8.1457 / 0.8125;
+const narrowHeight = (size: number) => (size <= 8.146 ? 11 : 22);
 
 describe("searchFit", () => {
   it("放得下时保持原字号，优先用宽松行距", () => {
@@ -29,6 +33,82 @@ describe("searchFit", () => {
 
   it("触底仍放不下时标记溢出", () => {
     expect(searchFit(10, () => false)).toMatchObject({ fontSize: 7, overflow: true });
+  });
+
+  it("向下截断 8.1457px，避免 8.15px 引起折行", () => {
+    const probes: number[] = [];
+    const result = searchFit(narrowBase, (size) => {
+      probes.push(size);
+      return narrowHeight(size) === 11;
+    });
+    expect(Math.max(...probes.filter((size) => narrowHeight(size) === 11))).toBeCloseTo(8.1457, 6);
+    expect(narrowHeight(8.15)).toBe(22);
+    expect(result).toEqual({ fontSize: 8.14, lineHeight: 1.2, overflow: false });
+  });
+
+  it("百分之一像素的截断值不越过已测的最小字号", () => {
+    const base = 11.234;
+    const min = base * MIN_SCALE;
+    expect(searchFit(base, (size) => size === min)).toMatchObject({ fontSize: min, overflow: false });
+  });
+});
+
+const fitBox = (height: number, clientHeight: number, contentHeight: (fontSize: number) => number) => {
+  const box = document.createElement("div");
+  const inner = document.createElement("div");
+  box.appendChild(inner);
+  vi.spyOn(box, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 34, height));
+  Object.defineProperty(box, "clientHeight", { value: clientHeight });
+  Object.defineProperty(inner, "scrollHeight", {
+    get: () => contentHeight(Number.parseFloat(box.style.fontSize)),
+  });
+  return { box, inner };
+};
+
+describe("fitElement", () => {
+  it("以回写后的 8.14px 和行距复测窄框", () => {
+    const probes: number[] = [];
+    const { box, inner } = fitBox(11.375, 11, (size) => {
+      probes.push(size);
+      return narrowHeight(size);
+    });
+    expect(fitElement(box, inner, narrowBase)).toEqual({ fontSize: 8.14, lineHeight: 1.2, overflow: false });
+    expect(box.style.fontSize).toBe("8.14px");
+    expect(box.style.lineHeight).toBe("1.2");
+    expect(probes.at(-1)).toBe(8.14);
+  });
+
+  it("优先用可见框的浮点高度", () => {
+    const { box, inner } = fitBox(11.6, 11, () => 12);
+    expect(fitElement(box, inner, 10)).toEqual({ fontSize: 10, lineHeight: 1.5, overflow: false });
+  });
+
+  it("可见框高度为零时以 clientHeight 拟合", () => {
+    const { box, inner } = fitBox(0, 11, () => 11);
+    expect(fitElement(box, inner, 10)).toEqual({ fontSize: 10, lineHeight: 1.5, overflow: false });
+  });
+
+  it.each([false, true])("精确字号回退后返回实际溢出状态 %s", (overflow) => {
+    const probes: number[] = [];
+    let exactReads = 0;
+    const { box, inner } = fitBox(11.375, 11, (size) => {
+      probes.push(size);
+      if (size === 8.14) return 22;
+      if (Math.abs(size - 8.1457) < 0.000001 && ++exactReads === 2 && overflow) return 22;
+      return narrowHeight(size);
+    });
+    const result = fitElement(box, inner, narrowBase);
+    expect(probes.at(-2)).toBe(8.14);
+    expect(probes.at(-1)).toBeCloseTo(8.1457, 6);
+    expect(result.fontSize).toBeCloseTo(8.1457, 6);
+    expect(Number.parseFloat(box.style.fontSize)).toBe(result.fontSize);
+    expect(result.overflow).toBe(overflow);
+  });
+
+  it("原字号回写后变为两行时报告溢出", () => {
+    let reads = 0;
+    const { box, inner } = fitBox(11.375, 11, () => (++reads === 1 ? 11 : 22));
+    expect(fitElement(box, inner, 10)).toEqual({ fontSize: 10, lineHeight: 1.5, overflow: true });
   });
 });
 

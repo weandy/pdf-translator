@@ -13,7 +13,8 @@ from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import PageKind
 from pdftr.domain.layout import LayoutLine, LayoutSpan
 from pdftr.domain.text import ILLEGAL_CONTROL
-from pdftr.extraction.classify import classify, image_coverage, invisible_ratio
+from pdftr.extraction.classify import classify, image_coverage, invisible_ratio, visible_image_rects
+from pdftr.pdf_geometry import rect_coords
 
 _FLAG_ITALIC = 1 << 1
 _FLAG_BOLD = 1 << 4
@@ -55,11 +56,13 @@ def extract(pdf: Path) -> list[CharPage]:
 def _vector_swatches(page: pymupdf.Page) -> list[Rect]:
     """提取可能成对出现的图例短线和色块，保留与文字同坐标系的边界。"""
     swatches = []
+    rotation = page.rotation_matrix if page.rotation else None
     for path in page.get_cdrawings() or ():
         items = path["items"]
         if len(items) != 1:
             continue
-        rect = Rect.of(path["rect"])
+        box = path["rect"]
+        rect = Rect.of(rect_coords(pymupdf.Rect(box) * rotation) if rotation is not None else box)
         if 4 <= rect.width <= 72 and (
             (items[0][0] == "l" and path.get("color") is not None and rect.height <= 0.75)
             or (items[0][0] in {"re", "qu"} and path.get("fill") is not None and 1.5 <= rect.height <= 16)
@@ -213,9 +216,12 @@ def _page(page: pymupdf.Page, digits_by_font: dict[int, dict[int, str]] | None =
         if sum(ch["c"] == " " and not ch.get("synthetic") for ch in span["chars"]) >= 2
     }
     digits = _encoded_digits(page, ambiguous_fonts, {} if digits_by_font is None else digits_by_font)
+    rotation = page.rotation_matrix if page.rotation else None
     for block in raw["blocks"]:
         for line in block.get("lines", []):
             dx, dy = line.get("dir", (1.0, 0.0))
+            if rotation is not None:
+                dx, dy = dx * rotation.a + dy * rotation.c, dx * rotation.b + dy * rotation.d
             upright = abs(dx - 1) < 0.01 and abs(dy) < 0.01
             for span in line["spans"]:
                 font = span["font"]
@@ -234,10 +240,15 @@ def _page(page: pymupdf.Page, digits_by_font: dict[int, dict[int, str]] | None =
                             control_maps[normalized_font] = _control_glyphs(page, normalized_font)
                         value = control_maps[normalized_font].get(value, "\ufffd")
                     origin = ch.get("origin") or span.get("origin")
+                    box = ch["bbox"]
+                    if rotation is not None:
+                        box = rect_coords(pymupdf.Rect(box) * rotation)
+                        if origin is not None:
+                            origin = pymupdf.Point(origin) * rotation
                     chars.append(
                         Char(
                             c=char_map.get(value, value),
-                            bbox=Rect.of(ch["bbox"]),
+                            bbox=Rect.of(box),
                             font=font,
                             size=span["size"],
                             color=span["color"],
@@ -245,12 +256,13 @@ def _page(page: pymupdf.Page, digits_by_font: dict[int, dict[int, str]] | None =
                             italic=italic,
                             line=line_no,
                             upright=upright,
-                            origin_y=origin[1] if origin else None,
+                            origin_y=origin[1] if origin is not None else None,
                         )
                     )
             line_no += 1
     rect = page.rect
-    coverage = image_coverage(page)
+    images = visible_image_rects(page)
+    coverage = image_coverage(page, images)
     kind = classify(chars, coverage, invisible_ratio(page))
     return CharPage(
         index=page.number or 0,
@@ -262,6 +274,7 @@ def _page(page: pymupdf.Page, digits_by_font: dict[int, dict[int, str]] | None =
         chars=[] if kind is PageKind.SCANNED else chars,
         ocr_lines=_scan_ocr_lines(chars) if kind is PageKind.SCANNED else [],
         vector_swatches=_vector_swatches(page) if kind is PageKind.NATIVE else [],
+        image_rects=images if kind is PageKind.NATIVE else [],
     )
 
 

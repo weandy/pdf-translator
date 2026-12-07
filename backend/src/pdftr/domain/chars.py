@@ -30,3 +30,4 @@ class CharPage(BaseModel):
     chars: list[Char] = Field(default_factory=list)
     ocr_lines: list[LayoutLine] = Field(default_factory=list)  # 扫描页的隐形文字，仅供整页正文补救
     vector_swatches: list[Rect] = Field(default_factory=list)
+    image_rects: list[Rect] = Field(default_factory=list)

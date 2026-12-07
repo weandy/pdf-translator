@@ -1007,10 +1007,11 @@ class Pipeline:
         doc = load_document(self.deps, job.id, job.content_version)
         segments = self.deps.store.segments(job.id)
         ids = {bid for s in segments for bid in s.block_ids}
-        blocks = [b for b in doc.blocks() if b.id in ids]
         scanned = {p.index for p in doc.pages if p.kind is PageKind.SCANNED}
         background = version_artifact(self.deps.artifacts, job.id, job.content_version, "background.pdf")
-        await run_thread(make_background, self.deps.artifacts.path(job.id, "original.pdf"), blocks, background, scanned)
+        await run_thread(
+            make_background, self.deps.artifacts.path(job.id, "original.pdf"), doc.blocks(), background, scanned, ids
+        )
         self._update(job, message=_translation_summary(segments) + _missing_layout_note(doc))
 
 

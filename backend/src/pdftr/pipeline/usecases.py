@@ -457,7 +457,7 @@ def purge_expired(
 
 
 # 导出 PDF 的生成方式（排版、字体、链接等）变了就加一，让已缓存的导出文件失效
-EXPORT_CACHE_VERSION = 33  # 未定位公式排版、双语书签和译文链接重定位
+EXPORT_CACHE_VERSION = 35  # 背景去字保护独立公式
 _EXPORT_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 

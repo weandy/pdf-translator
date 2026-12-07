@@ -5,6 +5,7 @@ from pathlib import Path
 import pymupdf
 
 from pdftr.domain.ir import OutlineItem
+from pdftr.pdf_geometry import named_destination_point
 
 
 def pdf_outline(pdf: Path) -> list[OutlineItem]:
@@ -13,15 +14,13 @@ def pdf_outline(pdf: Path) -> list[OutlineItem]:
         for level, title, page_no, dest in doc.get_toc(simple=False):
             if not title.strip() or not 1 <= page_no <= len(doc):
                 continue
-            page = doc[page_no - 1]
             to = dest.get("to") if isinstance(dest, dict) else None
             if to is None:
                 top = 0.0
             elif dest.get("kind") == pymupdf.LINK_NAMED:
-                # resolve_names() 返回 PDF 左下原点坐标，经目标页矩阵转为 MuPDF 左上原点坐标
-                top = max((to * page.transformation_matrix).y, 0.0)
+                top = max(named_destination_point(doc[page_no - 1], to).y, 0.0)
             else:
-                # LINK_GOTO 的 to 已是 MuPDF 左上原点坐标
+                # LINK_GOTO 已处于可视页坐标。
                 top = max(to.y, 0.0)
             out.append(OutlineItem(title=title.strip(), level=max(int(level), 1), page=page_no - 1, top=top))
     return out

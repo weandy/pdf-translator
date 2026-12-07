@@ -25,8 +25,8 @@
           {"type": "image_caption", "index": 5, "bbox": [50, 545, 290, 560],
            "lines": [{"bbox": [50, 545, 290, 560], "spans": [{"type": "text", "bbox": [50, 545, 290, 560], "content": "Figure 1: A caption."}]}]}
         ]},
-        {"type": "ref_text", "index": 6, "bbox": [310, 700, 550, 720],
-         "lines": [{"bbox": [310, 700, 550, 720], "spans": [{"type": "text", "bbox": [310, 700, 550, 720], "content": "[1] Some reference."}]}]}
+        {"type": "ref_text", "index": 6, "bbox": [50, 350, 290, 370],
+         "lines": [{"bbox": [50, 350, 290, 370], "spans": [{"type": "text", "bbox": [50, 350, 290, 370], "content": "[1] Some reference."}]}]}
       ],
       "discarded_blocks": [
         {"type": "header", "bbox": [50, 10, 300, 20], "lines": [{"bbox": [50, 10, 300, 20], "spans": [{"type": "text", "bbox": [50, 10, 300, 20], "content": "Running header"}]}]},

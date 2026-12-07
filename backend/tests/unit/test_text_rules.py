@@ -130,6 +130,186 @@ def test_recovers_only_letter_omissions_inside_existing_words():
 @pytest.mark.parametrize(
     ("parser", "native", "expected"),
     [
+        ("<b>Wi nd - U S</b> Resu lts", "Wind-US Results", "<b>Wind-US</b> Results"),
+        (
+            "<b>Re sults</b> withthe <i>sa mple</i> 2<sup>nd</sup> H<sub>2</sub>O",
+            "Results with the sample 2nd H2O",
+            "<b>Results</b> with the <i>sample</i> 2<sup>nd</sup> H<sub>2</sub>O",
+        ),
+        (
+            "The <b>thrust</b><i>levels</i> match.",
+            "The thrust levels match.",
+            "The <b>thrust</b> <i>levels</i> match.",
+        ),
+        ("Use alpha - beta and X 1=5.", "Use alpha-beta and X1=5.", "Use alpha - beta and X 1=5."),
+        ("Keep speedMax THRUST_COEF.", "Keep speed Max THRUST_ COEF.", "Keep speedMax THRUST_COEF."),
+        ("Keep x<sub>data set</sub> fixed.", "Keep xdataset fixed.", "Keep x<sub>data set</sub> fixed."),
+        ("Keep pre- existing.", "Keep pre-existing.", "Keep pre- existing."),
+        ("Keep gu idance.", "Keep guiding.", "Keep gu idance."),
+        (
+            "Ordinary text must keep all of its word boundaries.",
+            "Ordinarytextmustkeepallofitswordboundaries.",
+            "Ordinary text must keep all of its word boundaries.",
+        ),
+    ],
+)
+def test_same_visible_row_space_recovery_keeps_styles_and_word_characters(
+    parser: str, native: str, expected: str
+) -> None:
+    glyphs = [_ch(ch, i * 5) for i, ch in enumerate(native)]
+    assert recover_dropped_chars(parser, native, span_chars=glyphs) == expected
+
+
+@pytest.mark.parametrize(
+    ("parser", "native", "gap"),
+    [
+        (
+            "Regardless ofwhether a plane stress state is considered or not,",
+            "Regardless of whether a plane stress state is considered or not,",
+            1.45,
+        ),
+        (
+            "order to analyse the characteristics ofthe present model and to",
+            "order to analyse the characteristics of the present model and to",
+            1.40,
+        ),
+        (
+            "dissipation until failure that lead to the change ofcritical force",
+            "dissipation until failure that lead to the change of critical force",
+            1.47,
+        ),
+    ],
+)
+def test_springer_tight_word_gaps(parser: str, native: str, gap: float) -> None:
+    # P10、P11、P15 的 Times-Roman 行没有空格字形，词内间隙在 0.01 pt 以内。
+    x = 0.0
+    chars = []
+    for c in native:
+        if c == " ":
+            x += gap
+        else:
+            chars.append(_ch(c, x, size=9.9626))
+            x += 5
+    assert text_of(chars) == native.replace(" ", "")
+    assert recover_dropped_chars(parser, text_of(chars), span_chars=chars) == native
+
+
+@pytest.mark.parametrize(
+    ("parser", "foreign", "line", "other_line", "edge", "other_x", "other_y"),
+    [
+        ("be computed", "i", 140, 138, (0.0, 5.08, 9.59), 2.74, (97.33, 102.32)),
+        (
+            "learnable parameter",
+            "N",
+            82,
+            78,
+            (0.0, 2.83, 7.34, 11.85, 15.23, 20.31, 24.83, 29.91, 32.73, 37.25),
+            27.24,
+            (97.34, 102.32),
+        ),
+    ],
+)
+@pytest.mark.parametrize("same_pdf_line", [False, True])
+def test_acl_overlapping_math_glyph_stays_out_of_prose(
+    parser: str,
+    foreign: str,
+    line: int,
+    other_line: int,
+    edge: tuple[float, ...],
+    other_x: float,
+    other_y: tuple[float, float],
+    same_pdf_line: bool,
+) -> None:
+    # 用 ACL 正文与上方数学变量实测的相对 x 坐标重建字号、行号及重叠字位。
+    word, rest = parser.split(" ", 1)
+    font = "NimbusRomNo9L-Regu"
+    chars = [
+        Char(c=c, bbox=Rect.of([x0, 100, x1, 112]), font=font, size=10.06, line=line)
+        for c, x0, x1 in zip(word, edge[:-1], edge[1:], strict=True)
+    ]
+    chars.extend(_ch(c, edge[-1] + i * 5, line=line, font=font, size=10.06) for i, c in enumerate(" " + rest))
+    chars.append(
+        Char(
+            c=foreign,
+            bbox=Rect.of([other_x, other_y[0], other_x + 4, other_y[1]]),
+            font="CMMI5",
+            size=4.98,
+            italic=True,
+            line=line if same_pdf_line else other_line,
+        )
+    )
+    assert recover_dropped_chars(parser, text_of(chars), span_chars=chars) == parser
+
+
+@pytest.mark.parametrize(
+    ("parser", "glyph_text", "alternate", "expected"),
+    [
+        ("radicals from N-methy", "radicals from N-methyl", "N", "radicals from N-methyl"),
+        ("prediction RMSE of fina", "prediction RMSE of ﬁnal", "ﬁ", "prediction RMSE of final"),
+        ("a novel artificia", "a novel artiﬁcial", "ﬁ", "a novel artificial"),
+    ],
+)
+def test_letter_recovery_keeps_compounds_and_ligatures(parser, glyph_text, alternate, expected) -> None:
+    # 其他位置的斜体 N 和连字有自己的字体，末尾待补字与邻字仍属于同一个字形段。
+    chars = [_ch(c, i * 5, font="Subset" if c == alternate else "Body") for i, c in enumerate(glyph_text)]
+    assert recover_dropped_chars(parser, text_of(chars), span_chars=chars) == expected
+
+
+@pytest.mark.parametrize(
+    ("parser", "native", "expected"),
+    [
+        ("3 0 i n d i am eter", "3.0 in diameter", "3.0 in diameter"),
+        ("G RC g rid N P R=2 5", "GRC grid, NPR=2.5.", "GRC grid, NPR=2.5."),
+        ("N PR≥2 5", "NPR≥2.5", "NPR≥2.5"),
+        ("N PR<=2 5", "NPR<=2.5", "NPR<=2.5"),
+        ("NPR≥25", "NPR≥2.5", "NPR≥25"),
+        ("Comparison with PAW 20 1 2 Results", "Comparison with PAW 2012 Results", "Comparison with PAW 2012 Results"),
+        (
+            "Compared with PAW 20 1 2 results (7 1 ,466 -ce l l grid )",
+            "Compared with PAW 2012 results (71,466-cell grid)",
+            "Compared with PAW 2012 results (71,466-cell grid)",
+        ),
+        (
+            "The error bands represent 1.96 standard",
+            "The error bands represent \u200d±1.96×\u200d standard",
+            "The error bands represent ±1.96× standard",
+        ),
+        ("Use 1.96 standard error.", "Use \u200b±1.96×\u200c standard error.\ufeff", "Use ±1.96× standard error."),
+        ("Use 7 1466 cells.", "Use 71,466 cells.", "Use 71,466 cells."),
+        ("Use 3 0 and alpha - beta.", "Use 3.0 and alpha-beta.", "Use 3.0 and alpha - beta."),
+        ("The independent digits are 3 0.", "The independent digits are 3 0.", "The independent digits are 3 0."),
+        ("Keep 30 cells.", "Keep 3.0 cells.", "Keep 30 cells."),
+        ("Keep 3 5 cells.", "Keep 3.0 cells.", "Keep 3 5 cells."),
+        ("Use array [2 500].", "Use array [2,500].", "Use array [2 500]."),
+        ("Use H<sub>2</sub>O 3 0.", "Use H2O 3.0.", "Use H<sub>2</sub>O 3 0."),
+        ("The proposed rate is 1.96.", "The proposed rate is ∑1.96.", "The proposed rate is 1.96."),
+    ],
+)
+def test_numeric_fragments_and_signs_require_original_row_evidence(parser: str, native: str, expected: str) -> None:
+    glyphs = [_ch(ch, i * 5) for i, ch in enumerate(native)]
+    assert recover_dropped_chars(parser, native, span_chars=glyphs) == expected
+
+
+def test_numeric_fragments_do_not_borrow_punctuation_or_digits_from_another_row() -> None:
+    glyphs = [_ch("3", 0), _ch(".", 5), _ch("0", 10, y=120, line=1)]
+    assert recover_dropped_chars("3 0", text_of(glyphs), span_chars=glyphs) == "3 0"
+    assert recover_dropped_chars("3 0", "3.0") == "3 0"
+
+
+def test_same_visible_row_uses_glyph_spacing_across_pdf_line_ids() -> None:
+    glyphs = [_ch(c, i * 5, line=int(i >= 2)) for i, c in enumerate("junior")]
+    assert text_of(glyphs) == "ju nior"
+    assert recover_dropped_chars("ju nior", text_of(glyphs), span_chars=glyphs) == "junior"
+
+    separate = [
+        g.model_copy(update={"bbox": Rect.of([g.bbox.x0, 120, g.bbox.x1, 130])}) if g.line else g for g in glyphs
+    ]
+    assert recover_dropped_chars("ju nior", "junior", span_chars=separate) == "ju nior"
+
+
+@pytest.mark.parametrize(
+    ("parser", "native", "expected"),
+    [
         ("When (v 2) or (v 3).", "When (v = 2) or (v=3).", "When (v = 2) or (v=3)."),
         ("We obtain u = 144.", "We obtain u = √ 144.", "We obtain u = √ 144."),
         ("We obtain u 144.", "We obtain u=√144.", "We obtain u=√144."),

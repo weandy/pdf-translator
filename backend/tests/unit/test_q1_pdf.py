@@ -40,6 +40,31 @@ def test_background_preserves_tall_glyphs_touching_body_from_above(tmp_path: Pat
         assert pdf[0].search_for("A||B")[0] == keep
 
 
+def test_background_preserves_a_standalone_formula_inside_a_translated_block(tmp_path: Path) -> None:
+    original, out = tmp_path / "source.pdf", tmp_path / "background.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=260, height=130)
+        page.insert_text((24, 62), "Outlet", fontsize=14)
+        page.insert_text((85, 62), "C", fontsize=14)
+        page.insert_text((95, 66), "d", fontsize=9)
+        page.insert_text((113, 62), "and another coefficient", fontsize=12)
+        page.draw_line((86, 68), (99, 68), width=0.6)
+        pdf.save(original)
+    translated = _block(0, 0, [21, 42, 252, 77], "Outlet and another coefficient")
+    coefficient = Block(
+        id="p0-b1", page=0, order=1, type=BlockType.FORMULA, bbox=Rect.of([84, 49, 103, 69]),
+        style=BlockStyle(font_size=14), latex="C_d", translatable=False,
+    )  # fmt: skip
+    assert make_background(original, [translated, coefficient], out, translated_ids={translated.id}) == 1
+    with pymupdf.open(original) as source, pymupdf.open(out) as bg:
+        assert "".join(bg[0].get_textpage().extractText().split()) == "Cd"
+        clip = pymupdf.Rect(84, 48, 104, 71)
+        matrix = pymupdf.Matrix(2, 2)
+        assert (
+            bg[0].get_pixmap(clip=clip, matrix=matrix).samples == source[0].get_pixmap(clip=clip, matrix=matrix).samples
+        )
+
+
 def test_background_retains_publisher_shading_and_rules_but_erases_formula_strokes(tmp_path: Path) -> None:
     original, out = tmp_path / "shaded.pdf", tmp_path / "background.pdf"
     with pymupdf.open() as pdf:

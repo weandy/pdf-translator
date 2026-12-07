@@ -55,6 +55,7 @@ from pdftr.fusion.native_lines import (
     footnote_fragments,
     json_block_orders,
     prose_in_code_block,
+    restore_empty_table_caption,
     restore_native_lines,
     restore_table_captions,
 )
@@ -72,6 +73,7 @@ from pdftr.fusion.text_fix import (
     restore_caption_label,
     restore_citation_superscripts,
     restore_dropped_subscripts,
+    restore_line_end_soft_hyphen,
     restore_url_punctuation,
     script_glyph,
     strip_fake_scripts,
@@ -82,8 +84,6 @@ from pdftr.fusion.text_fix import (
 ORPHAN_MIN_LETTERS = 6
 LABEL_GAP = 1.5  # 同一行里相距超过 1.5 个字高的文字（如横排的图例）拆成不同标签
 _LABEL_WORD = re.compile(r"[A-Za-z]{3,}")  # 至少有一个 3 个字母以上的词才翻译；纯数字、L1 这类编号保留原样
-_CHAIN_BARRIERS = {BlockType.TITLE, BlockType.REFERENCE}
-_COLUMN_TOP_BLOCKERS = {BlockType.TEXT, BlockType.TITLE, BlockType.FOOTNOTE, BlockType.REFERENCE}
 _SENTENCE_END = re.compile(r"""[.?!:;。？！：；](?:\s*['"’”»）)\]}])*$""")
 _CONTINUATION_START = re.compile(r"^[a-z,;:)\]，、；：）]")
 _UNFINISHED = re.compile(
@@ -267,6 +267,7 @@ def _fuse_relocated(
             elif lb.order in restored_notes:
                 lb, chars = restored_notes[lb.order]
             elif cp.kind is PageKind.NATIVE:
+                lb = restore_empty_table_caption(lb, chars, lp.blocks)
                 lb = restore_native_lines(prose_in_code_block(lb, chars), chars)
             if lb.content is not None and not lb.lines:  # 块级解析结果：先拆行、推算行内公式位置
                 lb, total, found = refine_block(lb, chars)
@@ -310,7 +311,8 @@ def _fuse_relocated(
             protected, orphans = _orphan_formulas(cp, orphans, start)
             blocks.extend(protected)
             start += len(protected)
-        missing = _orphan_blocks(cp, orphans, start=start, report=report)
+        formula_boxes = [b.bbox for b in blocks if b.type is BlockType.FORMULA]
+        missing = _orphan_blocks(cp, orphans, start=start, report=report, formula_boxes=formula_boxes)
         blocks.extend(missing)
         figure_chars = [
             c for lb, chars in zip(lp.blocks, per_block, strict=True) if lb.type is BlockType.FIGURE
@@ -401,11 +403,11 @@ def _indented(block: Block, peers: Sequence[Block]) -> bool:
 
 
 def _is_column_top(nxt: Block, page: Page) -> bool:
-    """页顶或在当前栏内上方无更早正文/标题/脚注/参考文献块（上方仅有浮动图表/图注/页眉）时，视作栏顶首块。"""
+    """页顶或当前栏内没有更早正文时，视作栏顶首块。结构屏障由 can_continue 判定。"""
     if nxt.bbox.y0 <= _TOP_FRACTION * page.height:
         return True
     for other in page.blocks:
-        if other.id == nxt.id or other.type not in _COLUMN_TOP_BLOCKERS:
+        if other.id == nxt.id or other.type is not BlockType.TEXT:
             continue
         if (
             other.bbox.x0 < nxt.bbox.x1
@@ -432,7 +434,7 @@ def _has_same_column_barrier(page: Page, prev: Block, nxt: Block) -> bool:
     lo_y = prev.bbox.y1 - 2.0
     hi_y = nxt.bbox.y0 + 2.0
     for other in page.blocks:
-        if other.id in {prev.id, nxt.id}:
+        if other.id in (prev.id, nxt.id) or other.type is BlockType.FOOTNOTE:
             continue
         if other.bbox.x0 < hi_x and other.bbox.x1 > lo_x and lo_y < other.bbox.center[1] < hi_y:
             return True
@@ -448,15 +450,8 @@ def _supplement_continuations(pages: list[Page]) -> int:
         for b in blocks.values()
         if b.type is BlockType.TEXT and b.translatable and not b.orphan
     }
-    groups: dict[str, int] = {}
     page_of = {p.index: p for p in pages}
     formulas = {p.index: [b for b in p.blocks if b.type is BlockType.FORMULA and b.orphan] for p in pages}
-    group = 0
-    for page in pages:
-        for b in sorted(page.blocks, key=lambda b: b.order):
-            if b.type in _CHAIN_BARRIERS:
-                group += 1
-            groups[b.id] = group
 
     def eligible(prev: Block, nxt: Block) -> bool:
         def same_column(a: Block, b: Block) -> bool:
@@ -525,19 +520,11 @@ def _supplement_continuations(pages: list[Page]) -> int:
                 or (_strong_unfinished(tail) and not _STANDALONE_HEAD.match(head))
                 or _ACRONYM_TAIL.fullmatch(head)
             )
-            if (
-                prev is not None and groups[prev.id] == groups[nxt.id]
-                and eligible(prev, nxt) and continuation and link(prev, nxt)
-            ):  # fmt: skip
+            if prev is not None and eligible(prev, nxt) and continuation and link(prev, nxt):
                 count += 1
             if nxt is right_top and nxt.continues_from is None and re.match(r"[a-z]", head):
-                # 解析顺序已倒置，按左栏内实际位于候选后方的结构块截断。
-                barriers = [b for b in page.blocks if b.type in _CHAIN_BARRIERS and _column(b, page) == 0]
-                candidates = [
-                    b
-                    for b in left
-                    if b.order > nxt.order and eligible(b, nxt) and not any(h.bbox.y0 > b.bbox.y0 for h in barriers)
-                ]
+                # 解析顺序已倒置，仍按实际栏位判定续接。
+                candidates = [b for b in left if b.order > nxt.order and eligible(b, nxt)]
                 if len(candidates) == 1 and link(candidates[0], nxt):
                     count += 1
 
@@ -548,12 +535,7 @@ def _supplement_continuations(pages: list[Page]) -> int:
         for col_blocks in by_col.values():
             col_blocks.sort(key=lambda b: (b.bbox.y0, b.order))
             for prev, nxt in pairwise(col_blocks):
-                if (
-                    prev.order >= nxt.order
-                    or nxt.list_item
-                    or nxt.continues_from is not None
-                    or groups[prev.id] != groups[nxt.id]
-                ):
+                if prev.order >= nxt.order or nxt.list_item or nxt.continues_from is not None:
                     continue
                 min_w = min(prev.bbox.width, nxt.bbox.width)
                 h_ov = min(prev.bbox.x1, nxt.bbox.x1) - max(prev.bbox.x0, nxt.bbox.x0)
@@ -828,7 +810,11 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
                 following and following.kind == "inline_formula" and following.located
                 and _PARENTHESIZED_UNIT.fullmatch("".join(following.content.split()))
             )  # fmt: skip
-            recovered = recover_dropped_chars(corrected, pdf_text, before_unit=before_unit)
+            recovered = recover_dropped_chars(corrected, pdf_text, before_unit=before_unit, span_chars=span_chars)
+            if pdf_text.endswith("\u00ad") and following is None and li + 1 < len(lb.lines):
+                next_spans = lb.lines[li + 1].spans
+                if next_spans:
+                    recovered = restore_line_end_soft_hyphen(recovered, span_chars, cp.chars, next_spans[0])
             if lb.type is BlockType.CAPTION and li == 0 and s is line.spans[0]:
                 recovered = restore_caption_label(recovered, pdf_text)
             text, replaced = choose(recovered, pdf_text)
@@ -897,6 +883,18 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
                     )
                 )
     report.formulas += len(formulas)
+    # 大图内部的 OCR 字属于位图像素。窄条字图、扫描页和带原生字形的标签沿用原路径。
+    box = lb.bbox
+    raster_text = (
+        cp.kind is PageKind.NATIVE
+        and not any(c.c.strip() for c in chars)
+        and any(
+            image.height >= 2 * box.height
+            and image.contains_point(box.x0, box.y0)
+            and image.contains_point(box.x1, box.y1)
+            for image in cp.image_rects
+        )
+    )
     return Block(
         id=block_id(cp.index, lb.order),
         page=cp.index,
@@ -910,7 +908,11 @@ def _block(cp: CharPage, lb: LayoutBlock, chars: list[Char], report: FusionRepor
         list_item=list_item,
         style=style,
         translatable=(
-            lb.type in TRANSLATABLE_TYPES and not lb.discarded and not unresolved and any(s.text.strip() for s in spans)
+            lb.type in TRANSLATABLE_TYPES
+            and not lb.discarded
+            and not unresolved
+            and not raster_text
+            and any(s.text.strip() for s in spans)
         ),
     )
 
@@ -1008,51 +1010,72 @@ def _orphan_formulas(cp: CharPage, orphans: list[Char], start: int) -> tuple[lis
     return blocks, [c for c in orphans if id(c) not in used]
 
 
-def _orphan_blocks(cp: CharPage, orphans: list[Char], start: int, report: FusionReport) -> list[Block]:
+def _orphan_line_runs(chars: list[Char], formula_boxes: Sequence[Rect]) -> list[list[Char]]:
+    """留在原位的独立公式把同一行的漏检文字切成多个排版框。"""
+    if not formula_boxes:
+        return [chars]
+    ordered = sorted(chars, key=lambda ch: ch.bbox.x0)
+    visible = [i for i, ch in enumerate(ordered) if ch.c.strip()]
+    row_y = statistics.median(ordered[i].bbox.center[1] for i in visible)
+    barriers = [box for box in formula_boxes if box.y0 <= row_y <= box.y1]
+    runs: list[list[Char]] = []
+    start = visible[0]
+    for previous, current in pairwise(visible):
+        if any(ordered[previous].bbox.x1 <= box.x0 and box.x1 <= ordered[current].bbox.x0 for box in barriers):
+            runs.append(ordered[start : previous + 1])
+            start = current
+    return [*runs, ordered[start : visible[-1] + 1]] if runs else [chars]
+
+
+def _orphan_blocks(
+    cp: CharPage, orphans: list[Char], start: int, report: FusionReport, formula_boxes: Sequence[Rect]
+) -> list[Block]:
     """解析器漏掉的文字：按 PyMuPDF 行分组，字母足够多的行补成可翻译的文本块。"""
     by_line: dict[int, list[Char]] = defaultdict(list)
     for ch in orphans:
         if ch.upright:
             by_line[ch.line].append(ch)
     blocks: list[Block] = []
-    for chars in by_line.values():
-        text = text_of(chars)
+    for line in by_line.values():
+        text = text_of(line)
         if len(re.findall(r"[A-Za-z]", text)) < ORPHAN_MIN_LETTERS or len(text.split()) < 2:
             continue
-        box = Rect(
-            x0=min(c.bbox.x0 for c in chars),
-            y0=min(c.bbox.y0 for c in chars),
-            x1=max(c.bbox.x1 for c in chars),
-            y1=max(c.bbox.y1 for c in chars),
-        )
-        style = block_style(chars)
-        bold, ranges = bold_ranges(text, chars)
-        italic, italic_ranges_ = italic_ranges(text, chars)
-        order = start + len(blocks)
-        blocks.append(
-            Block(
-                id=block_id(cp.index, order),
-                page=cp.index,
-                type=BlockType.TEXT,
-                level=None,
-                bbox=box,
-                order=order,
-                spans=[
-                    Span(
-                        text=text,
-                        bbox=box,
-                        size=style.font_size,
-                        bold=bold,
-                        bold_ranges=ranges,
-                        italic=italic,
-                        italic_ranges=italic_ranges_,
-                    )
-                ],
-                style=style,
-                translatable=True,
-                orphan=True,
+        runs = _orphan_line_runs(line, formula_boxes)
+        for chars in runs:
+            text = text_of(chars)
+            if not any(ch.isalpha() for ch in text):
+                continue
+            box = _glyph_box(chars)
+            style = block_style(chars)
+            bold, ranges = bold_ranges(text, chars)
+            italic, italic_ranges_ = italic_ranges(text, chars)
+            order = start + len(blocks)
+            blocks.append(
+                Block(
+                    id=block_id(cp.index, order),
+                    page=cp.index,
+                    type=BlockType.TEXT,
+                    level=None,
+                    bbox=box,
+                    order=order,
+                    spans=[
+                        Span(
+                            text=text,
+                            bbox=box,
+                            size=style.font_size,
+                            bold=bold,
+                            bold_ranges=ranges,
+                            italic=italic,
+                            italic_ranges=italic_ranges_,
+                        )
+                    ],
+                    style=style,
+                    translatable=True,
+                    orphan=True,
+                    # 公式之间的片段按独立项原位排版，两端沿用同一套无缩进规则。
+                    list_item=len(runs) > 1,
+                )
             )
-        )
     report.orphan_blocks += len(blocks)
     return blocks
 

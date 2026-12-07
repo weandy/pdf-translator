@@ -5,14 +5,18 @@ import re
 import statistics
 import unicodedata
 from collections.abc import Sequence
+from itertools import pairwise
 
 from pdftr.domain.chars import Char
 from pdftr.domain.geometry import Rect
+from pdftr.domain.layout import LayoutSpan
 from pdftr.domain.text import ILLEGAL_CONTROL, RICH_TAG, is_bad_char
 
 MIN_SIMILARITY = 0.85
+_MAX_JOINED_PROSE_LENGTH = 24
 _SCRIPT = re.compile(r"<(sub|sup)>([^<>]+)</\1>")
 _LETTER = re.compile(r"[A-Za-z]")
+_LINE_END_WORD = re.compile(r"\b[A-Za-z]+(?:-[A-Za-z]+)*\Z")
 _CAPTION_LABEL = re.compile(r"^(?:fig(?:ure)?|table|algorithm|scheme)\.?\s+\d+(?:[.-]\d+)*[a-z]?[:.]?\s+", re.I)
 
 
@@ -67,21 +71,69 @@ def text_span_chars(chars: Sequence[Char], box: Rect) -> list[Char]:
     return selected
 
 
-def text_of(chars: Sequence[Char]) -> str:
+def text_of(chars: Sequence[Char], *, visual_line: bool = False) -> str:
     """按 PyMuPDF 行、横坐标排序后拼接；字符间距明显时补空格。"""
-    ordered = sorted(chars, key=lambda c: (c.line, c.bbox.x0))
+    ordered = sorted(chars, key=lambda c: (0 if visual_line else c.line, c.bbox.x0))
     parts: list[str] = []
     prev: Char | None = None
     for ch in ordered:
         if prev is not None:
-            new_line = ch.line != prev.line
+            new_line = not visual_line and ch.line != prev.line
             gap = ch.bbox.x0 - prev.bbox.x1
-            if (new_line or gap > 0.25 * ch.size) and parts and not parts[-1].endswith(" ") and ch.c != " ":
+            spacing = 0.25
+            if (
+                visual_line
+                and ch.line == prev.line
+                and ch.font == prev.font
+                and _LETTER.fullmatch(prev.c)
+                and _LETTER.fullmatch(ch.c)
+            ):
+                # 紧排正文的词距实测可低至 0.14 em，词内仅有微小的字距调整。
+                spacing = 0.125
+            if (new_line or gap > spacing * ch.size) and parts and not parts[-1].endswith(" ") and ch.c != " ":
                 parts.append(" ")
         parts.append(ch.c)
         prev = ch
     text = unicodedata.normalize("NFKC", "".join(parts))  # 连字 ﬁ → fi 等
     return re.sub(r"\s+", " ", text).strip()
+
+
+def restore_line_end_soft_hyphen(
+    text: str, span_chars: Sequence[Char], page_chars: Sequence[Char], next_span: LayoutSpan
+) -> str:
+    """修复跨行的带引号检索词，空格会改变这一类词的检索含义。"""
+    plain = unicodedata.normalize("NFKC", RICH_TAG.sub("", text)).rstrip()
+    head = RICH_TAG.sub("", next_span.content).lstrip()
+    if (
+        next_span.kind != "text"
+        or not re.search(r'\b(?:AND|OR|NOT)\s+"[^"]+\Z', plain)
+        or not re.match(r'[a-z][^"]*"', head)
+    ):
+        return text
+    marker = max(
+        (c for c in span_chars if c.c == "\u00ad" and c.upright), key=lambda c: (c.line, c.bbox.x0), default=None
+    )
+    if marker is None:
+        return text
+    row = [c for c in page_chars if c.line == marker.line and c.c.strip()]
+    if max(row, key=lambda c: c.bbox.x0, default=None) is not marker:
+        return text
+    tail = _LINE_END_WORD.search(text_of(row).removesuffix("\u00ad"))
+    parsed = _LINE_END_WORD.search(plain)
+    if tail is None or parsed is None or tail[0] != parsed[0]:
+        return text
+    following = min(
+        (c for c in text_span_chars(page_chars, next_span.bbox) if c.c.strip()),
+        key=lambda c: (c.line, c.bbox.x0),
+        default=None,
+    )
+    if (
+        following is None or not following.upright or following.line == marker.line
+        or following.bbox.center[1] <= marker.bbox.center[1]
+        or not unicodedata.normalize("NFKC", following.c).startswith(head[0])
+    ):  # fmt: skip
+        return text
+    return re.sub(r"(?<=\w)(?=(?:\s|</(?:b|i|sup|sub)>)*\Z)", "\u00ad", text)
 
 
 def is_broken(text: str) -> bool:
@@ -191,9 +243,15 @@ def strip_fake_scripts(parser_text: str, span_chars: Sequence[Char]) -> str:
     return _SCRIPT.sub(replace, parser_text)
 
 
-_SAFE_INSERT_SYMBOLS = frozenset("×−_{}[]()")
+_SAFE_INSERT_SYMBOLS = frozenset("×±−_{}[]()")
+_ALIGNMENT_INVISIBLE = str.maketrans("", "", "\u200b\u200c\u200d\ufeff\u00ad")
 _MATH_INSERT = re.compile(r"(?<![\w.])[A-Za-z]\s*=(?=\s*[+\-−]?\s*(?:√\s*)?\d)|√(?=\s*(?:\d|[A-Za-z](?!\w)|\())")
 _WORD_EDGE_PUNCT = "\"'“”‘’()[]{}.,;:!?"
+_NATIVE_PROSE_WORD = re.compile(r"[A-Z]?[a-z]{2,}(?:-[A-Za-z]{2,})*")
+_NATIVE_ACRONYM = re.compile(r"[A-Z]{3,}")
+_NATIVE_NUMBER = re.compile(
+    r"(?:[A-Z]{3,}(?:[<>]=?|[=≤≥]))?[+±−-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?(?:[×%]|-[A-Za-z]{2,})?"
+)
 _SINGLE_LETTER_WORDS = frozenset({"a", "A", "I"})
 _CITE_SUP_CANDIDATE = re.compile(
     r"(?:(?<![\d])(?P<punct>[.,;:!?)\]\}”’\"'])|(?P<word>[A-Za-z]?[a-z]{2,}))"
@@ -218,8 +276,31 @@ def _valid_split_subword(word: str, *, is_first: bool) -> bool:
     return is_first or core[0].islower()
 
 
-def _recover_glued_spaces(parser_text: str, pdf_text: str) -> str:
-    """字符完全一致时，仅把 parser 粘连在一起、在 PDF 中明确分开的合法英文词拆开。"""
+def _same_visual_line(chars: Sequence[Char]) -> bool:
+    visible = [ch for ch in chars if ch.c.strip()]
+    if not visible or not all(ch.upright for ch in visible):
+        return False
+    if all(ch.line == visible[0].line for ch in visible):
+        return True
+    size, _ = main_metrics(visible)
+    centers = [ch.bbox.center[1] for ch in visible if 0.88 * size < ch.size <= 1.14 * size]
+    return bool(centers) and max(centers) - min(centers) <= 0.45 * size
+
+
+def _visual_glyph_runs(chars: Sequence[Char], actual: str) -> list[tuple[int, str, bool]]:
+    # 连字按规范化后的字符数展开。不能逐字对应时，几何证据不足以补英文字母。
+    glyphs = [
+        (c, (ch.line, ch.font, ch.italic))
+        for ch in sorted(chars, key=lambda ch: ch.bbox.x0)
+        for c in _visible(ch.c).translate(_ALIGNMENT_INVISIBLE)
+    ]
+    if "".join(c for c, _ in glyphs) != actual:
+        return []
+    return [run for _, run in glyphs]
+
+
+def _recover_word_spaces(parser_text: str, pdf_text: str, *, join_fragments: bool) -> str:
+    """字符逐个一致时，按原生词边界补空格或接回同一视觉行上的词内碎片。"""
     plain = RICH_TAG.sub("", parser_text)
     p_words = plain.split()
     f_words = pdf_text.split()
@@ -255,7 +336,7 @@ def _recover_glued_spaces(parser_text: str, pdf_text: str) -> str:
                 pi += 1
                 fi = fj
                 continue
-        # 同步前进到下一个词边界重合点，保留 parser 原本的分词，绝不把 parser 已分开的词粘起来。
+        # 同步前进到下一个词边界重合点，限定为一个有原生证据的英文词。
         p_acc, f_acc = pw, fw
         pj, fj = pi + 1, fi + 1
         while p_acc != f_acc:
@@ -269,11 +350,27 @@ def _recover_glued_spaces(parser_text: str, pdf_text: str) -> str:
                     return parser_text
                 f_acc += f_words[fj]
                 fj += 1
-        rebuilt.extend(p_words[pi:pj])
+        parts = p_words[pi:pj]
+        core = _strip_edge_punct(fw)
+        # 连字符两端需要有额外的词内断裂证据，完整词之间的减号或连字符周围留白保留。
+        prose_word = (
+            len(core) <= _MAX_JOINED_PROSE_LENGTH
+            and _NATIVE_PROSE_WORD.fullmatch(core)
+            and ("-" not in core or any(a[-1].isalpha() and b[0].isalpha() for a, b in pairwise(parts)))
+        )
+        numeric_or_acronym = not any(symbol in fw for symbol in "[]{}") and (
+            _NATIVE_NUMBER.fullmatch(core)
+            or (len(core) <= _MAX_JOINED_PROSE_LENGTH and _NATIVE_ACRONYM.fullmatch(core))
+        )
+        if join_fragments and fj == fi + 1 and len(parts) > 1 and (prose_word or numeric_or_acronym):
+            rebuilt.append(fw)
+            changed = True
+        else:
+            rebuilt.extend(parts)
         pi, fi = pj, fj
     if pi != len(p_words) or fi != len(f_words) or not changed:
         return parser_text
-    return _restore_tags(parser_text, " ".join(rebuilt))
+    return _restore_tags(parser_text, " ".join(rebuilt), spaces_only=True)
 
 
 def _has_bad_kerning_split(plain: str, pdf_text: str) -> bool:
@@ -327,16 +424,24 @@ def _is_bracket_citation_sep(word: str, idx: int, plain: str) -> bool:
     return aligned is not None and _MATH_BRACKET_LEFT.search(plain, 0, aligned.start()) is None
 
 
-def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool = False) -> str:
+def recover_dropped_chars(
+    parser_text: str, pdf_text: str, *, before_unit: bool = False, span_chars: Sequence[Char] = ()
+) -> str:
     """补上已有词内/词尾少量缺字、受控数学/代码符号与括号、以及被粘连词的真实词间空格。"""
-    if re.search(r"</?(?:sub|sup)>", parser_text) or not parser_text.strip() or is_broken(pdf_text):
+    same_line = _same_visual_line(span_chars)
+    if same_line:
+        pdf_text = text_of(span_chars, visual_line=True).translate(_ALIGNMENT_INVISIBLE)
+    if not parser_text.strip() or is_broken(pdf_text):
         return parser_text
     plain = RICH_TAG.sub("", parser_text)
     wanted = "".join(plain.split())
     actual = "".join(pdf_text.split())
     missing = len(actual) - len(wanted)
-    if missing == 0:
-        return _recover_glued_spaces(parser_text, pdf_text) if wanted == actual else parser_text
+    scripts = re.search(r"</?(?:sub|sup)>", parser_text)
+    if missing == 0 and wanted == actual and (same_line or not scripts):
+        return _recover_word_spaces(parser_text, pdf_text, join_fragments=same_line)
+    if scripts:
+        return parser_text
     if not 0 < missing <= min(16, max(4, len(wanted) // 3)):
         return parser_text
 
@@ -349,11 +454,17 @@ def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool 
     )
     # wanted 必须是 actual 的严格子序列，新增字符只允许来自原位证据。
     matched = [False] * len(actual)
-    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, wanted, actual, autojunk=False).get_opcodes():
+    plain_positions = [i for i, ch in enumerate(plain) if not ch.isspace()]
+    insertions: list[tuple[int, str]] = []
+    for tag, i1, _i2, j1, j2 in difflib.SequenceMatcher(None, wanted, actual, autojunk=False).get_opcodes():
         if tag == "equal":
             for j in range(j1, j2):
                 matched[j] = True
         elif tag == "insert":
+            offset = plain_positions[i1] if i1 < len(plain_positions) else len(plain.rstrip())
+            if i1 and actual[j1] in ".,×":
+                offset = plain_positions[i1 - 1] + 1
+            insertions.append((offset, actual[j1:j2]))
             for j in range(j1, j2):
                 ch = actual[j]
                 if not (
@@ -372,9 +483,10 @@ def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool 
 
     # 每个词须有匹配字符，只有位置已证实的算符可作为完整的新词。
     pdf_words = pdf_text.split()
-    plain_positions = [i for i, ch in enumerate(plain) if not ch.isspace()]
     pos = 0
     matched_chars = 0
+    numeric_repair = False
+    glyph_runs: list[tuple[int, str, bool]] | None = None
     for wi, word in enumerate(pdf_words):
         end = pos + len(word)
         word_matched = matched[pos:end]
@@ -394,15 +506,36 @@ def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool 
             ):
                 continue
             return parser_text
+        first_match = matched_chars - sum(word_matched)
+        has_split = plain_positions[matched_chars - 1] - plain_positions[first_match] + 1 > sum(word_matched)
+        core = _strip_edge_punct(word)
+        # 补字不能顺带把紧排的多词整串替换成一个超长词。
+        if same_line and has_split and len(core) > _MAX_JOINED_PROSE_LENGTH and _NATIVE_PROSE_WORD.fullmatch(core):
+            return parser_text
         word_missing = word_matched.count(False)
         if not word_missing:
             continue
         letter_missing = 0
+        number = same_line and not any(symbol in word for symbol in "[]{}") and _NATIVE_NUMBER.fullmatch(core)
         for idx, (ch, ok) in enumerate(zip(word, word_matched, strict=True)):
-            if ok or end - len(word) + idx in math_positions:
+            native_offset = end - len(word) + idx
+            if ok or native_offset in math_positions:
                 continue
             if ch in ",.-–—":
                 if ch in ",." and not any(c.isalnum() for c in word[idx + 1 :]):
+                    if (
+                        idx > 0
+                        and word[idx - 1].isdigit()
+                        and wi + 1 < len(pdf_words)
+                        and pdf_words[wi + 1][0].isdigit()
+                    ):
+                        return parser_text
+                    continue
+                if (
+                    number and has_split and ch in ",." and 0 < idx < len(word) - 1
+                    and word[idx - 1].isdigit() and word[idx + 1].isdigit()
+                ):  # fmt: skip
+                    numeric_repair = True
                     continue
                 if (
                     ch == "-"
@@ -418,6 +551,10 @@ def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool 
                     word, idx, plain[:word_end]
                 ):
                     return parser_text
+            elif ch == "±":
+                if not (number and idx + 1 < len(word) and word[idx + 1].isdigit() and word_matched[idx + 1]):
+                    return parser_text
+                numeric_repair = True
             elif ch == "×":
                 between = 0 < idx < len(word) - 1 and (
                     (word[idx - 1].isdigit() and word[idx + 1].isalnum())
@@ -445,6 +582,18 @@ def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool 
                     return parser_text
             elif _LETTER.fullmatch(ch):
                 letter_missing += 1
+                if not same_line:
+                    continue
+                # 只核对紧邻字形。复合词或连字的其他部分可能使用不同字体。
+                if glyph_runs is None:
+                    glyph_runs = _visual_glyph_runs(span_chars, actual)
+                neighbors = [j for j in (idx - 1, idx + 1) if 0 <= j < len(word) and word[j].isalpha()]
+                if (
+                    not glyph_runs
+                    or not neighbors
+                    or any(glyph_runs[end - len(word) + j] != glyph_runs[native_offset] for j in neighbors)
+                ):
+                    return parser_text
             else:
                 return parser_text
         if letter_missing:
@@ -452,6 +601,13 @@ def recover_dropped_chars(parser_text: str, pdf_text: str, *, before_unit: bool 
             matched_letters = sum(bool(_LETTER.fullmatch(ch)) and ok for ch, ok in zip(word, word_matched, strict=True))
             if letters < 3 or matched_letters < 1 or letter_missing > max(2, letters // 2):
                 return parser_text
+    if numeric_repair:
+        # 先在原位补字，再按已验证的词边界并接碎片，保留其余原有空格。
+        restored = plain
+        for offset, insertion in reversed(insertions):
+            restored = restored[:offset] + insertion + restored[offset:]
+        tagged = _restore_tags(parser_text, restored)
+        return _recover_word_spaces(tagged, pdf_text, join_fragments=True)
     return _restore_tags(parser_text, pdf_text)
 
 
@@ -613,7 +769,7 @@ def restore_citation_superscripts(parser_text: str, span_chars: Sequence[Char]) 
     return out
 
 
-def _restore_tags(original: str, replacement: str) -> str:
+def _restore_tags(original: str, replacement: str, *, spaces_only: bool = False) -> str:
     """把已对齐的富文本边界映射回替换文本，含脚本的内容必须完整对应或原本即坏字。"""
     if not RICH_TAG.search(original):
         return replacement
@@ -642,9 +798,12 @@ def _restore_tags(original: str, replacement: str) -> str:
         pos = tag.start() - offset
         offset += len(tag[0])
         targets = old_to_new.get(pos, set())
-        if len(targets) != 1:
+        if not targets or (not spaces_only and len(targets) != 1):
             return original
-        mapped = next(iter(targets))
+        # 空格恰好落在标签边界时，留在相邻标签外面。
+        mapped = min(targets) if tag[0].startswith("</") else max(targets)
+        if tags and mapped < tags[-1][0]:
+            return original
         if tag[0] in {"<sub>", "<sup>"}:
             script_start, script_new_start = pos, mapped
         elif tag[0] in {"</sub>", "</sup>"}:
@@ -652,6 +811,8 @@ def _restore_tags(original: str, replacement: str) -> str:
                 return original
             span_orig = plain[script_start:pos]
             span_new = replacement[script_new_start:mapped]
+            if spaces_only and span_orig != span_new:
+                return original
             repaired_bad = any(_bad(c) for c in span_orig) and bool(span_new) and not any(c.isspace() for c in span_new)
             if not (all(i in unchanged for i in range(script_start, pos)) or repaired_bad):
                 return original
