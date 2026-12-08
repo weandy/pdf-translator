@@ -1,7 +1,15 @@
 /**
  * 阅读器数据的派生结构：每个块要显示的文字（跨栏/跨页段落的译文按各块原文长度拆开）。
  */
-import type { BlockData, DocumentData, SegmentData } from "@/shared/api/client";
+import type {
+  BlockData,
+  DocumentData,
+  FlowDocumentData,
+  FlowNodeData,
+  FlowSegmentNodeData,
+  FlowTextNodeData,
+  SegmentData,
+} from "@/shared/api/client";
 import { splitByParts } from "@/shared/text/split";
 
 export interface BlockText {
@@ -169,7 +177,66 @@ export function progressOf(doc: DocumentData): { done: number; failed: number; t
   return { done, failed, total };
 }
 
-/** 用一个段落更新文档数据（编辑、重翻之后）。 */
+function invalidateCaptionNodes(
+  nodes: (FlowSegmentNodeData | FlowTextNodeData)[],
+  targetNodeId: string,
+): (FlowSegmentNodeData | FlowTextNodeData)[] {
+  let changed = false;
+  const next = nodes.map((node) => {
+    if (node.kind === "segment" && node.id === targetNodeId && node.target_render_key !== null) {
+      changed = true;
+      return { ...node, target_render_key: null };
+    }
+    return node;
+  });
+  return changed ? next : nodes;
+}
+
+function invalidateFlowNodes(nodes: FlowNodeData[], targetNodeId: string): FlowNodeData[] {
+  let changed = false;
+  const next = nodes.map((node) => {
+    if (node.kind === "segment") {
+      if (node.id === targetNodeId && node.target_render_key !== null) {
+        changed = true;
+        return { ...node, target_render_key: null };
+      }
+      return node;
+    }
+    if (node.kind === "media") {
+      const nextBefore = invalidateCaptionNodes(node.before, targetNodeId);
+      const nextAfter = invalidateCaptionNodes(node.after, targetNodeId);
+      if (nextBefore !== node.before || nextAfter !== node.after) {
+        changed = true;
+        return { ...node, before: nextBefore, after: nextAfter };
+      }
+    }
+    return node;
+  });
+  return changed ? next : nodes;
+}
+
+function updateFlowOnSegmentChange(
+  flow: FlowDocumentData,
+  prevSeg: SegmentData | undefined,
+  nextSeg: SegmentData,
+): FlowDocumentData {
+  // 无论改文本还是只改公式，都会使旧 Markdown 快照版本失效；但纯改公式不改动 <mN/> 与正文码点，保持 target_render_key 零闪烁。
+  const invalidateLinks = !prevSeg || prevSeg.target !== nextSeg.target || prevSeg.status !== nextSeg.status;
+  const targetNodeId = `s-${nextSeg.id}`;
+  return {
+    ...flow,
+    markdown_version: null,
+    front_matter: invalidateLinks ? invalidateFlowNodes(flow.front_matter, targetNodeId) : flow.front_matter,
+    nodes: invalidateLinks ? invalidateFlowNodes(flow.nodes, targetNodeId) : flow.nodes,
+  };
+}
+
+/** 用一个段落更新文档数据（编辑、重翻、撤回之后），同步失效本地 Markdown 快照与受影响的译侧链接。 */
 export function withSegment(doc: DocumentData, seg: SegmentData): DocumentData {
-  return { ...doc, segments: doc.segments.map((s) => (s.id === seg.id ? seg : s)) };
+  const prevSeg = doc.segments.find((s) => s.id === seg.id);
+  return {
+    ...doc,
+    segments: doc.segments.map((s) => (s.id === seg.id ? seg : s)),
+    ...(doc.flow ? { flow: updateFlowOnSegmentChange(doc.flow, prevSeg, seg) } : {}),
+  };
 }

@@ -10,12 +10,22 @@ from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
 from pdftr.api.client_ip import resolve_client_ip
 from pdftr.api.deps import _build_limits, container, pipeline, resolve_existing_job_secrets, resolve_upload_secrets
-from pdftr.api.schemas import DocumentOut, ExportPrepareOut, JobOut, RetranslateManyIn, RevisionOut, SegmentOut
+from pdftr.api.schemas import (
+    DocumentOut,
+    ErrorOut,
+    ExportFormat,
+    ExportPrepareOut,
+    FlowDocumentOut,
+    JobOut,
+    RetranslateManyIn,
+    RevisionOut,
+    SegmentOut,
+)
 from pdftr.domain.job import JobOptions, JobStatus
 from pdftr.domain.submissions import NOTICE_VERSION, SubmissionContext
 from pdftr.pipeline import usecases
@@ -146,7 +156,7 @@ async def job_events(job_id: str, request: Request, p: PipelineDep) -> Streaming
 @router.get("/{job_id}/document", response_model=DocumentOut)
 def get_document(job_id: str, p: PipelineDep) -> DocumentOut:
     view = usecases.document_view(p, job_id)
-    return DocumentOut.of(
+    document = DocumentOut.of(
         view.job,
         view.document,
         view.segments,
@@ -155,15 +165,45 @@ def get_document(job_id: str, p: PipelineDep) -> DocumentOut:
         view.active_expansion,
         is_demo=usecases.is_protected_job(p, job_id),
     )
-
-
-EXPORT_TIMEOUT_S = 300
+    document.flow = FlowDocumentOut.model_validate(view.flow) if view.flow is not None else None
+    return document
 
 
 async def _download_access() -> AsyncIterator[ExitStack]:
     # 默认请求作用域覆盖文件响应的发送阶段，响应结束或断开后才释放工件保护。
     with ExitStack() as access:
         yield access
+
+
+@router.get(
+    "/{job_id}/flow/markdown",
+    response_class=Response,
+    responses={
+        200: {"content": {"text/markdown; charset=utf-8": {"schema": {"type": "string"}}}},
+        400: {"description": "任务尚未完成", "model": ErrorOut},
+        404: {"description": "任务不存在", "model": ErrorOut},
+        409: {"description": "Markdown 快照已失效", "model": ErrorOut},
+    },
+)
+async def flow_markdown(
+    job_id: str,
+    p: PipelineDep,
+    v: Annotated[str, Query(pattern=r"^[0-9a-f]{16}$")],
+    access: Annotated[ExitStack, Depends(_download_access)],
+    mode: Literal["mono", "dual"] = "mono",
+    download: bool = False,
+) -> Response:
+    if not access.enter_context(p.export_access(job_id)):
+        raise usecases.NotFound("任务不存在")
+    result = await usecases.flow_markdown(p, job_id, mode, v)
+    headers = {"Cache-Control": "private, no-store"}
+    if download:
+        headers["Content-Disposition"] = _disposition(result.filename, "document.md")
+    return FileResponse(result.path, media_type="text/markdown", headers=headers)
+
+
+EXPORT_TIMEOUT_S = 300
+_NO_STORE = {"Cache-Control": "no-store"}
 
 
 @router.get("/{job_id}/files/{name}")
@@ -191,28 +231,50 @@ def get_file(
     return FileResponse(path, media_type="application/pdf", headers={"Cache-Control": cache})
 
 
-@router.get("/{job_id}/blocks/{block_id}.png")
-def get_block_png(
+@router.get(
+    "/{job_id}/blocks/{block_id}.png",
+    responses={
+        503: {
+            "description": "裁图服务正忙",
+            "model": ErrorOut,
+            "headers": {"Retry-After": {"schema": {"type": "integer"}}},
+        },
+    },
+)
+async def get_block_png(
     job_id: str,
     block_id: str,
     p: PipelineDep,
+    request: Request,
+    access: Annotated[ExitStack, Depends(_download_access)],
     download: bool = False,
+    v: Annotated[int | None, Query(ge=1)] = None,
 ) -> Response:
     """按 MinerU 版面坐标高清裁剪论文插图或表格为白底 PNG，供阅读台一键复制或保存。"""
-    png = usecases.block_crop(p, job_id, block_id)
-    headers = {"Cache-Control": "private, max-age=86400"}
+    if not access.enter_context(p.export_access(job_id)):
+        raise usecases.NotFound("任务不存在")
+    path = await usecases.block_crop(p, job_id, block_id, v)
+    headers = {"Cache-Control": "private, max-age=900, immutable" if v is not None else "private, no-cache"}
     if download:
-        safe = "".join(ch for ch in block_id if ch.isalnum() or ch in "-_") or "figure"
-        headers["Content-Disposition"] = f'attachment; filename="{safe}.png"'
-    return Response(png, media_type="image/png", headers=headers)
+        headers["Content-Disposition"] = f'attachment; filename="{block_id}.png"'
+    stat = await run_thread(path.stat)
+    file = FileResponse(path, media_type="image/png", stat_result=stat, headers=headers)
+    tags = request.headers.get("If-None-Match", "").split(",")
+    if any(tag.strip().removeprefix("W/") in ("*", file.headers["ETag"]) for tag in tags):
+        return Response(status_code=304, headers={**headers, "ETag": file.headers["ETag"]})
+    return file
+
+
+def _disposition(filename: str, fallback: str) -> str:
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 async def _export_with_timeout(
-    p: Pipeline, job_id: str, mode: Literal["mono", "dual"], side: Literal["left", "right"]
+    p: Pipeline, job_id: str, mode: Literal["mono", "dual"], side: Literal["left", "right"], format: ExportFormat
 ) -> ExportResult:
     try:
         async with asyncio.timeout(EXPORT_TIMEOUT_S):
-            return await usecases.prepare_export(p, job_id, mode, side)
+            return await usecases.prepare_export(p, job_id, mode, side, format)
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="PDF 准备超过 5 分钟，请稍后重试") from exc
 
@@ -225,17 +287,28 @@ async def export_job(
     mode: Literal["mono", "dual"] = "mono",
     side: Literal["left", "right"] = "right",  # 双语对照时译文放在左边还是右边
     snapshot: str | None = Query(default=None, pattern=r"^[0-9a-f]{16}$"),
+    format: ExportFormat = "pdf",
 ) -> Response:
-    result = await _export_with_timeout(p, job_id, mode, side) if snapshot is None else None
+    if format == "markdown":
+        digest = snapshot or await run_thread(usecases.markdown_snapshot, p, job_id, mode)
+        return RedirectResponse(usecases.export_download_url(job_id, mode, side, digest, format), headers=_NO_STORE)
+    result = await _export_with_timeout(p, job_id, mode, side, format) if snapshot is None else None
     if not access.enter_context(p.export_access(job_id)):
         raise usecases.NotFound("导出文件尚未生成")
     if snapshot is not None:
-        result = await run_thread(usecases.published_export, p, job_id, mode, side, snapshot)
+        result = await run_thread(usecases.published_export, p, job_id, mode, side, snapshot, format)
     if result is None or not result.path.is_file():
         raise usecases.NotFound("导出文件尚未生成")
-    disposition = f"attachment; filename=\"translated.pdf\"; filename*=UTF-8''{quote(result.filename)}"
-    # 文件响应支持 HTTP Range：浏览器下载中断后可以续传
-    return FileResponse(result.path, media_type="application/pdf", headers={"Content-Disposition": disposition})
+    if format == "html":
+        media, fallback = "text/html; charset=utf-8", "document.html"
+    elif format == "markdown_zip":
+        media, fallback = "application/zip", "document.zip"
+    else:
+        media, fallback = "application/pdf", "translated.pdf"
+    return FileResponse(
+        result.path, media_type=media,
+        headers={**_NO_STORE, "Content-Disposition": _disposition(result.filename, fallback)},
+    )  # fmt: skip
 
 
 @router.post("/{job_id}/export/prepare", response_model=ExportPrepareOut)
@@ -244,13 +317,13 @@ async def prepare_export(
     p: PipelineDep,
     mode: Literal["mono", "dual"] = "mono",
     side: Literal["left", "right"] = "right",
+    format: ExportFormat = "pdf",
 ) -> ExportPrepareOut:
     """先生成或命中导出缓存，再让前端启动可见的浏览器下载。"""
-    result = await _export_with_timeout(p, job_id, mode, side)
-    query = f"mode={mode}&side={side}&snapshot={result.digest}"
+    result = await _export_with_timeout(p, job_id, mode, side, format)
     return ExportPrepareOut(
         filename=result.filename,
-        download_url=f"/api/jobs/{job_id}/export?{query}",
+        download_url=usecases.export_download_url(job_id, mode, side, result.digest, format),
         size_bytes=result.size_bytes,
         overflow_pages=list(result.overflow_pages),
     )

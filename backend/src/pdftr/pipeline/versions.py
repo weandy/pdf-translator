@@ -45,7 +45,7 @@ def purge_versions(artifacts: ArtifactStore, job: Job, now: datetime) -> None:
             continue
         for path in parent.iterdir():
             if parent == versions:
-                match = re.fullmatch(r"v([2-9][0-9]*|1[0-9]+)", path.name)
+                match = re.fullmatch(r"v([2-9]|[1-9][0-9]+)", path.name)
                 if match is None or int(match[1]) == job.content_version:
                     continue
                 if int(match[1]) < job.content_version:
@@ -64,3 +64,7 @@ def purge_versions(artifacts: ArtifactStore, job: Job, now: datetime) -> None:
     for path in [*(root / name for name in ("layout.json", "ir.json", "background.pdf")), *root.glob("links.v*.json")]:
         if path.is_file() and not path.is_symlink() and path.stat().st_mtime < cutoff:
             path.unlink(missing_ok=True)
+
+    # 首版裁图与根版面一起失效，避免长期保留已无法请求的图片。
+    if not (root / "ir.json").is_file():
+        discard_candidate(root / "crops")

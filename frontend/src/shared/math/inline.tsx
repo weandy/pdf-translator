@@ -5,9 +5,15 @@ import katex from "katex";
 import "katex/dist/katex.min.css";
 import { memo, type ReactNode } from "react";
 
+import {
+  analyzeFlowText,
+  cpSpanToLeafRanges,
+  linkRangesByCp,
+  type CpLinkSpan,
+} from "@/shared/text/flowText";
 import { linkRanges, type LinkTarget } from "@/shared/text/links";
 import { splitScript } from "@/shared/text/script";
-import { balanceRichParts, parseRich, tokenize, type RichNode } from "@/shared/text/split";
+import { type RichNode } from "@/shared/text/split";
 
 const cache = new Map<string, string | null>();
 const mathmlCache = new Map<string, string | null>();
@@ -49,11 +55,16 @@ export function renderMathml(latex: string, display = false): string | null {
   return ml;
 }
 
-/** 译文里的链接：网址（href）在新标签页打开，页内跳转（onActivate）由阅读器滚动过去。 */
-export interface InlineLink extends LinkTarget {
+export interface LinkAction {
   href?: string;
   onActivate?: () => void;
 }
+
+/** 译文里的链接（保版式路径）：网址（href）在新标签页打开，页内跳转（onActivate）由阅读器滚动过去。 */
+export interface InlineLink extends LinkTarget, LinkAction {}
+
+/** 基于 flow-text-v1 紧凑可见码点区间的链接（逐段阅读路径，零偏移且严守公式硬屏障）。 */
+export interface InlineCpLink extends CpLinkSpan, LinkAction {}
 
 interface Props {
   text: string;
@@ -61,11 +72,15 @@ interface Props {
   formulas: Record<string, { latex: string; bbox?: unknown }>;
   fallbackUrl: (key: string) => string;
   links?: InlineLink[];
+  /** flow-text-v1 码点区间链接；传入时优先按严格码点映射与公式硬屏障渲染 */
+  cpLinks?: InlineCpLink[];
+  /** 图注编号在紧凑可见码点流中占用的码点数，单趟渲染为 .no 粗体且不偏移链接坐标 */
+  captionNoCpLen?: number;
   /** 术语定位时只标出命中的词，不把整段当作定位目标。 */
   highlight?: string;
 }
 
-function anchor(link: InlineLink | undefined, children: ReactNode[], key: string): ReactNode {
+function anchor(link: LinkAction | undefined, children: ReactNode[], key: string): ReactNode {
   if (!link) return children;
   return (
     <a
@@ -142,41 +157,83 @@ function rich(nodes: RichNode[], key: string, leaf: Leaf = scripts): ReactNode[]
   });
 }
 
-function collect(nodes: RichNode[], out: string[]): void {
-  for (const n of nodes) {
-    if (typeof n === "string") out.push(n);
-    else collect(n.children, out);
-  }
-}
+export const InlineMathText = memo(function InlineMathText({
+  text,
+  formulas,
+  fallbackUrl,
+  links,
+  cpLinks,
+  captionNoCpLen,
+  highlight,
+}: Props) {
+  // 统一复用 flow-text-v1 单趟解析：公式不参与格式标签解析，但两侧文字沿用同一格式栈。
+  const { pieces, leaves, cpLen, positions, formulaBoundaries } = analyzeFlowText(text);
 
-export const InlineMathText = memo(function InlineMathText({ text, formulas, fallbackUrl, links, highlight }: Props) {
-  const raw = tokenize(text);
-  // 公式不参与文字格式解析，但两侧文字需要沿用同一个格式栈。
-  const textParts = balanceRichParts(raw.flatMap((piece) => (piece.kind === "text" ? [piece.text] : [])));
-  let textIndex = 0;
-  const pieces = raw.map((piece) => ({
-    piece,
-    rich: piece.kind === "text" ? parseRich(textParts[textIndex++] ?? "") : [],
-  }));
-  // 先按渲染顺序收集文字叶子，算出链接落在哪几段文字的哪几个字上，再逐段渲染
-  const leaves: string[] = [];
-  pieces.forEach((p) => collect(p.rich, leaves));
-  const ranges = links?.length ? linkRanges(leaves, links) : null;
+  const activeLinks: readonly LinkAction[] | undefined = cpLinks?.length ? cpLinks : links;
+  const ranges = cpLinks?.length
+    ? linkRangesByCp(leaves, formulaBoundaries, cpLinks)
+    : links?.length
+      ? linkRanges(leaves, links)
+      : null;
+
+  let captionByLeaf: Map<number, { start: number; end: number }> | null = null;
+  if (captionNoCpLen && captionNoCpLen > 0) {
+    const firstBoundary = formulaBoundaries[0] ?? cpLen;
+    const safeLen = Math.min(Math.floor(captionNoCpLen), cpLen, firstBoundary);
+    if (safeLen > 0) {
+      captionByLeaf = new Map();
+      for (const slice of cpSpanToLeafRanges(positions, 0, safeLen)) {
+        captionByLeaf.set(slice.leafIndex, { start: slice.start, end: slice.end });
+      }
+    }
+  }
+
   let next = 0;
   const renderLeaf = (s: string, key: string) => (highlight ? highlighted(s, key, highlight) : scripts(s, key));
+  const renderSpan = (
+    s: string,
+    start: number,
+    end: number,
+    captionRange: { start: number; end: number } | undefined,
+    key: string,
+  ): ReactNode[] => {
+    if (start >= end) return [];
+    if (!captionRange || end <= captionRange.start || start >= captionRange.end) {
+      return renderLeaf(s.slice(start, end), key);
+    }
+    const noStart = Math.max(start, captionRange.start);
+    const noEnd = Math.min(end, captionRange.end);
+    const out: ReactNode[] = [];
+    if (noStart > start) out.push(...renderLeaf(s.slice(start, noStart), `${key}b`));
+    if (noEnd > noStart) {
+      out.push(
+        <span key={`${key}n`} className="no">
+          {renderLeaf(s.slice(noStart, noEnd), `${key}n`)}
+        </span>,
+      );
+    }
+    if (end > noEnd) out.push(...renderLeaf(s.slice(noEnd, end), `${key}a`));
+    return out;
+  };
+
   const leaf: Leaf = (s, key) => {
-    const rs = ranges?.[next++] ?? [];
-    if (!rs.length) return renderLeaf(s, key);
+    const leafIndex = next++;
+    const rs = ranges?.[leafIndex] ?? [];
+    const captionRange = captionByLeaf?.get(leafIndex);
+    if (!rs.length) return renderSpan(s, 0, s.length, captionRange, key);
     const out: ReactNode[] = [];
     let at = 0;
     rs.forEach((r, j) => {
-      if (r.start > at) out.push(...renderLeaf(s.slice(at, r.start), `${key}t${j}`));
-      out.push(anchor(links?.[r.link], renderLeaf(s.slice(r.start, r.end), `${key}a${j}`), `${key}l${j}`));
+      if (r.start > at) out.push(...renderSpan(s, at, r.start, captionRange, `${key}t${j}`));
+      out.push(
+        anchor(activeLinks?.[r.link], renderSpan(s, r.start, r.end, captionRange, `${key}a${j}`), `${key}l${j}`),
+      );
       at = r.end;
     });
-    if (at < s.length) out.push(...renderLeaf(s.slice(at), `${key}t`));
+    if (at < s.length) out.push(...renderSpan(s, at, s.length, captionRange, `${key}t`));
     return out;
   };
+
   const nodes: ReactNode[] = pieces.map(({ piece, rich: parsed }, i) => {
     if (piece.kind === "text") return rich(parsed, String(i), leaf);
     const formula = formulas[piece.key];
@@ -190,7 +247,15 @@ export const InlineMathText = memo(function InlineMathText({ text, formulas, fal
         </code>
       );
     }
-    return <img key={i} className="math-fallback" data-latex={latex ?? undefined} src={fallbackUrl(piece.key)} alt={latex ?? piece.key} />;
+    return (
+      <img
+        key={i}
+        className="math-fallback"
+        data-latex={latex ?? undefined}
+        src={fallbackUrl(piece.key)}
+        alt={latex ?? piece.key}
+      />
+    );
   });
   return <>{nodes}</>;
 });

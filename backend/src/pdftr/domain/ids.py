@@ -1,6 +1,9 @@
 """稳定 ID 生成。"""
 
+import re
 import uuid
+
+ARTIFACT_BLOCK_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def new_job_id() -> str:

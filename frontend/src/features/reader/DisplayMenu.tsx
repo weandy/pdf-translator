@@ -1,24 +1,22 @@
 /**
- * 阅读台「显示」弹出菜单：集中收敛外观主题、深色纸面、对照排布与设置入口，
- * 让顶栏在 1280px 笔记本屏上始终保持单行舒展不折行。
+ * 阅读台「显示与设置」弹出菜单：集中收敛外观主题、护眼纸面、对照排布与模型设置入口，
+ * 让顶栏在 1280px 笔记本屏与 390px 手机端均保持清晰舒展。
  */
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useAnchoredMenu } from "@/shared/feedback/useAnchoredMenu";
-import type { DarkPaperMode, LightPaperMode, ReaderFontMode, ResolvedTheme } from "@/shared/theme/theme";
+import type { DarkPaperMode, LightPaperMode, ResolvedTheme } from "@/shared/theme/theme";
 
 interface Props {
   theme: ResolvedTheme;
   lightPaper: LightPaperMode;
   darkPaper: DarkPaperMode;
   side: "left" | "right";
-  readerFont: ReaderFontMode;
   onThemeChange: (theme: ResolvedTheme) => void;
   onLightPaperChange: (mode: LightPaperMode) => void;
   onDarkPaperChange: (mode: DarkPaperMode) => void;
   onSideChange: (side: "left" | "right") => void;
-  onReaderFontChange: (mode: ReaderFontMode) => void;
   onOpenSettings?: () => void;
 }
 
@@ -33,12 +31,10 @@ export function DisplayMenu({
   lightPaper,
   darkPaper,
   side,
-  readerFont,
   onThemeChange,
   onLightPaperChange,
   onDarkPaperChange,
   onSideChange,
-  onReaderFontChange,
   onOpenSettings,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -48,7 +44,7 @@ export function DisplayMenu({
   const menu = useAnchoredMenu(open, trigger, close, "right", root);
 
   useLayoutEffect(() => {
-    if (open) menu.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+    if (open) menu.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus({ preventScroll: true });
   }, [open, menu]);
 
   return (
@@ -162,27 +158,6 @@ export function DisplayMenu({
                   onClick={() => onSideChange("left")}
                 >
                   译文在左
-                </button>
-              </div>
-            </div>
-            <div className="display-menu-row">
-              <span className="display-menu-label">译文字体</span>
-              <div className="segmented segmented-compact" role="group" aria-label="译文字体">
-                <button
-                  type="button"
-                  className={readerFont === "sans" ? "on" : undefined}
-                  aria-pressed={readerFont === "sans"}
-                  onClick={() => onReaderFontChange("sans")}
-                >
-                  清晰黑体
-                </button>
-                <button
-                  type="button"
-                  className={readerFont === "serif" ? "on" : undefined}
-                  aria-pressed={readerFont === "serif"}
-                  onClick={() => onReaderFontChange("serif")}
-                >
-                  印刷宋体
                 </button>
               </div>
             </div>

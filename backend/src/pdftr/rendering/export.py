@@ -8,6 +8,7 @@
 
 import logging
 import re
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -22,9 +23,23 @@ from pdftr.domain.text import RICH_ATOM, RICH_TAG
 from pdftr.pdf_geometry import named_destination_point
 from pdftr.rendering.artifacts import pdf_destination
 from pdftr.rendering.background import crop_formula
-from pdftr.rendering.links import SKIP_DESTS, PdfLink, extract_links, locate, occurrences
+from pdftr.rendering.flow_text import CAPTION_NO as CAPTION_NO
+from pdftr.rendering.flow_text import caption_number, compact_text
+from pdftr.rendering.links import SKIP_DESTS, PdfLink, allowed_uri, extract_links, locate, occurrences
 from pdftr.rendering.typeset import LINE_HEIGHTS, drop_fake_scripts, normalize_cjk_spacing, wants_indent
-from pdftr.rendering.typesetter import _NO_START, FontSet, Line, Placed, Token, Typesetter
+from pdftr.rendering.typesetter import (
+    _NO_START,
+    FontSet,
+    Line,
+    LinkRange,
+    OrderedTextWriter,
+    Placed,
+    PlacedImage,
+    Token,
+    Typesetter,
+    link_rectangles,
+    link_slices,
+)
 
 log = logging.getLogger(__name__)
 
@@ -44,8 +59,6 @@ _ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
 _URL_CHAR = re.compile(r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]")
 _URL_TAIL = set(".,;:!?")
 _CLOSING_TAGS = re.compile(r"(?:</(?:b|i|sup|sub)>)*")
-# 图表标题开头的编号（“图 4.”“表2：”），按 GB/T 7713.2 用黑体（与前端 entities/document/model.ts 一致）
-CAPTION_NO = re.compile(r"^\s*(?:图|表)\s*[A-Z]?\d+(?:\.\d+)*[.:：．。]?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +474,8 @@ def _place(
     neighbors: Sequence[Block] = (),
     placed_images: dict[str, list[pymupdf.Rect]] | None = None,
     rules: Sequence[pymupdf.Rect] | None = None,
+    writer: OrderedTextWriter | None = None,
+    links: Sequence[PdfLink] = (),
 ) -> bool:
     """先收紧行距再缩小字号。返回译文是否有行未写入 PDF。"""
     box = _expand_title_box(block, _box(block) & page.rect, page.rect.width, neighbors)
@@ -545,10 +560,24 @@ def _place(
     if not lines:
         return False
     c = block.style.color
-    writer = pymupdf.TextWriter(page.rect)
-    ts.draw(page, writer, (box.x0, box.y0), box.width / scale, lines, bases, size, align, indent,
-            lambda key: images[key][0] if key in images else None, scale, placed, placed_images)  # fmt: skip
-    writer.write_text(page, color=((c >> 16 & 255) / 255, (c >> 8 & 255) / 255, (c & 255) / 255))
+    drawn = list(ts.position((box.x0, box.y0), box.width / scale, lines, bases, size, align, indent, scale))
+    runs = [item for item in drawn if isinstance(item, Placed) and item.track_links]
+    if placed is not None:
+        placed.extend(runs)
+    if placed_images is not None:
+        for item in drawn:
+            if isinstance(item, PlacedImage) and item.key in images:
+                placed_images.setdefault(item.key, []).append(item.box)
+
+    ordered = writer if writer is not None else OrderedTextWriter(page)
+    ordered.draw(
+        drawn,
+        ((c >> 16 & 255) / 255, (c >> 8 & 255) / 255, (c & 255) / 255),
+        lambda key: images[key][0] if key in images else None,
+        _link_ranges(runs, links),
+    )
+    if writer is None:
+        ordered.flush()
     return overflow
 
 
@@ -632,6 +661,7 @@ def _typeset_all(
     doc: Document,
     segments: list[Segment],
     font_dir: Path | None,
+    links: Sequence[PdfLink] = (),
 ) -> tuple[dict[str, list[Placed]], dict[str, dict[str, list[pymupdf.Rect]]], list[int]]:
     """把译文和回退原文排进去字背景页，返回落位文字、落位公式图矩形和截断译文的原页码。"""
     placed: dict[str, list[Placed]] = {}
@@ -640,70 +670,99 @@ def _typeset_all(
     ts = Typesetter(FontSet.load(font_dir))
     blocks = {b.id: b for b in doc.blocks()}
     by_page = {page.index: page.blocks for page in doc.pages}
-    page_rules: dict[int, list[pymupdf.Rect]] = {}
+    links_by_block: dict[str, list[PdfLink]] = defaultdict(list)
+    for link in links:
+        if link.block_id and link.text:
+            links_by_block[link.block_id].append(link)
+    by_output_page: dict[int, list[tuple[Block, Segment, int, str, set[str]]]] = defaultdict(list)
     for seg in segments:
-        images = _formula_images(src, seg)
         groups = _merge_render_parts(seg, blocks, by_page)
         texts = split_by_parts(_exported_text(seg), [group.chars for group in groups])
         for n, (group, piece) in enumerate(zip(groups, texts, strict=False)):
             block = group.block
-            if block is None or not piece.strip() or block.page >= len(out):
-                continue
+            if block is not None and piece.strip() and 0 <= block.page < len(out):
+                by_output_page[block.page].append((block, seg, n, piece, group.member_ids))
+
+    for page_no, work in sorted(by_output_page.items()):
+        images: dict[str, tuple[bytes, float, float]] = {}
+        page = out[page_no]
+        writer = OrderedTextWriter(page)
+        rules = _page_horizontal_rules(page)
+        previous: Segment | None = None
+        for block, seg, n, piece, members in sorted(work, key=lambda item: (item[0].order, item[0].bbox.y0)):
+            if seg is not previous:
+                images = _formula_images(src, seg)
+                previous = seg
             r = role(block, translated=bool(seg.target))
-            caption_no = ""
-            if r == "caption" and n == 0 and seg.target and (m := CAPTION_NO.match(piece)):
-                caption_no = m.group(0)
-            size = lambda key, imgs=images: imgs[key][1:] if key in imgs else None  # noqa: E731
             text = normalize_cjk_spacing(piece.strip()) if seg.target else piece.strip()
-            tokens = ts.tokenize(drop_fake_scripts(text), r, block.style.font_size, size, caption_no,
-                                 formulas=seg.formulas, located_formulas=seg.formula_refs)  # fmt: skip
+            text = drop_fake_scripts(text)
+            caption_no = caption_number(text) if r == "caption" and n == 0 else ""
+            tokens = ts.tokenize(
+                text, r, block.style.font_size,
+                lambda key, imgs=images: imgs[key][1:] if key in imgs else None, caption_no,
+                formulas=seg.formulas, located_formulas=seg.formula_refs,
+            )  # fmt: skip
             indent = bool(seg.target) and wants_indent(block, seg, first=n == 0)
-            neighbors = by_page[block.page]
-            runs = placed.setdefault(block.id, [])
-            drawn_images = placed_images.setdefault(block.id, {})
-            if len(group.member_ids) > 1:
-                neighbors = [other for other in neighbors if other.id not in group.member_ids]
-                for bid in group.member_ids:
-                    placed[bid] = runs
-                    placed_images[bid] = drawn_images
-            rules = page_rules.get(block.page)
-            if rules is None:
-                rules = _page_horizontal_rules(out[block.page])
-                page_rules[block.page] = rules
+            neighbors = (
+                [other for other in by_page[page_no] if other.id not in members]
+                if len(members) > 1
+                else (by_page[page_no])
+            )
+            runs: list[Placed] = []
+            drawn_images: dict[str, list[pymupdf.Rect]] = {}
+            for bid in members:
+                placed[bid] = runs
+                placed_images[bid] = drawn_images
             overflow = _place(
-                ts, out[block.page], block, tokens, indent, images, runs, bool(seg.target),
+                ts, page, block, tokens, indent, images, runs, bool(seg.target),
                 neighbors=neighbors, placed_images=drawn_images, rules=rules,
+                writer=writer, links=links_by_block.get(block.id, ()),
             )  # fmt: skip
             if overflow:
-                overflow_pages.add(block.page + 1)
+                overflow_pages.add(page_no + 1)
+        writer.flush()
     return placed, placed_images, sorted(overflow_pages)
 
 
-def _rects(runs: list[Placed], needle: str, nth: int) -> list[pymupdf.Rect]:
-    """紧凑文字 needle 第 nth 处在页面上占的矩形（跨行时每行一个）。"""
-    where = [(r, i) for r, run in enumerate(runs) for i, ch in enumerate(run.text) if not ch.isspace()]
-    text = "".join(runs[r].text[i] for r, i in where)
+def _link_range(text: str, needle: str, nth: int, key: int) -> LinkRange | None:
     starts = occurrences(text, needle)
-    if nth >= len(starts):
+    return (starts[nth], starts[nth] + len(needle), key) if 0 <= nth < len(starts) else None
+
+
+def _link_ranges(runs: list[Placed], links: Sequence[PdfLink]) -> list[LinkRange]:
+    if not links:
         return []
-    span = where[starts[nth] : starts[nth] + len(needle)]
-    lines: dict[float, pymupdf.Rect] = {}
-    for r in dict.fromkeys(r for r, _ in span):
-        idx = [i for rr, i in span if rr == r]
-        rect = runs[r].span(idx[0], idx[-1] + 1)
-        key = round(runs[r].baseline, 1)
-        lines[key] = lines[key] | rect if key in lines else rect
-    return list(lines.values())
+    text = compact_text("".join(run.text for run in runs))
+    ranges = sorted(
+        span for i, link in enumerate(links) if (span := _link_range(text, link.text, link.nth, i)) is not None
+    )
+    out: list[LinkRange] = []
+    for span in ranges:
+        if not out or span[0] >= out[-1][1]:
+            out.append(span)
+    return out
+
+
+def _rects(runs: list[Placed], needle: str, nth: int) -> list[pymupdf.Rect]:
+    """使用与字形着色相同的位置，跨行时按视觉行合并。"""
+    text = compact_text("".join(run.text for run in runs))
+    span = _link_range(text, needle, nth, 0)
+    return link_rectangles(runs, link_slices(runs, [span])).get(0, []) if span is not None else []
 
 
 _PDF_URI_ESCAPES = str.maketrans({"\\": r"\\", "(": r"\(", ")": r"\)", "\r": r"\r", "\n": r"\n"})
 
 
+def insert_external(page: pymupdf.Page, rect: pymupdf.Rect, uri: str) -> None:
+    if allowed_uri(uri):
+        # insert_link 把 URI 原样写进 PDF 字面字符串，需先保全反斜杠与括号。
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": rect, "uri": uri.translate(_PDF_URI_ESCAPES)})
+
+
 def _insert(page: pymupdf.Page, link: PdfLink, rect: pymupdf.Rect, dx: float = 0.0) -> None:
     """dx：双语对照拼页时目标页上同一半的横向偏移，让跳转目标落在同一半。"""
     if link.uri:
-        # insert_link 把 URI 原样写进 PDF 字面字符串，需先保全反斜杠与括号。
-        page.insert_link({"kind": pymupdf.LINK_URI, "from": rect, "uri": link.uri.translate(_PDF_URI_ESCAPES)})
+        insert_external(page, rect, link.uri)
     elif link.dest_page is not None:
         # extract_links 统一令 dest_y == dest_top（MuPDF 左上原点）；保留 dest_y 回退以兼容手造测试夹具
         dest_top = link.dest_top or link.dest_y
@@ -826,6 +885,8 @@ def place_links(
     blocks = {b.id: b for b in doc.blocks()}
     adjacent: dict[str, list[str]] = {}
     for prev, nxt in pairwise(segments):
+        if not prev.block_ids or not nxt.block_ids:
+            continue
         left, right = blocks.get(prev.block_ids[-1]), blocks.get(nxt.block_ids[0])
         if (
             left is None or right is None or left.page != right.page
@@ -933,7 +994,7 @@ def _export[T](
     block_pages = {b.id: b.page for b in doc.blocks()}
     block_to_seg = {bid: seg for seg in segments for bid in seg.block_ids}
     with pymupdf.open(original) as src, pymupdf.open(background) as translated:
-        placed, placed_images, overflow_pages = _typeset_all(src, translated, doc, segments, font_dir)
+        placed, placed_images, overflow_pages = _typeset_all(src, translated, doc, segments, font_dir, links)
         translated.subset_fonts()  # 中文字体只保留用到的字形
         if mode == "mono":
             # 清除译文块内未被去字删掉的旧链接，以及原稿遗留的无有效目标坏链，再按译文位置补回有效链接

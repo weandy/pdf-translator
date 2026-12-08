@@ -242,7 +242,7 @@ describe("任务下载", () => {
     const menu = document.querySelector<HTMLDivElement>('.download-menu[role="menu"]')!;
     expect(menu.parentElement).toBe(document.body);
     expect(menu.style.position).toBe("fixed");
-    expect(menu.querySelectorAll('[role="menuitem"]')).toHaveLength(3);
+    expect(menu.querySelectorAll('[role="menuitem"]')).toHaveLength(9);
     await act(async () => menu.firstElementChild!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
     expect(menu.isConnected).toBe(true);
     await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", {
@@ -270,11 +270,9 @@ describe("任务下载", () => {
     const menu = () => document.querySelector<HTMLDivElement>(".download-menu")!;
     await download(menu().querySelector("a")!);
     expect(toggle.disabled).toBe(true);
-    expect(toggle.textContent).toBe("下载 PDF");
+    expect(toggle.textContent).toBe("导出");
     expect(status.textContent).toBe("正在准备 PDF…");
-    expect([...menu().querySelectorAll("a")].map((link) => link.getAttribute("aria-disabled"))).toEqual([
-      "true", "true", "true",
-    ]);
+    expect([...menu().querySelectorAll("a")].every((link) => link.getAttribute("aria-disabled") === "true")).toBe(true);
 
     await act(async () => document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
     expect(menu().hidden).toBe(true);

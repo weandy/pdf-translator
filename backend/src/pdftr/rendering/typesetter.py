@@ -8,9 +8,8 @@
 - 段首缩进两字（§6.2.1.1）、行距由调用方给定；上下标缩小并升降，行内公式以图片排入。
 """
 
-import html
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
@@ -18,7 +17,8 @@ from pathlib import Path
 import pymupdf
 
 from pdftr.rendering import fonts
-from pdftr.rendering.typeset import latex_to_rich_text
+from pdftr.rendering.flow_text import WHITESPACE
+from pdftr.rendering.typeset import latex_to_math_spans
 
 _HAN = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _CJK = fonts.CJK_RUN  # 汉字与全角标点、中文引号等：逐字断行，用中文字体
@@ -26,7 +26,7 @@ _CJK = fonts.CJK_RUN  # 汉字与全角标点、中文引号等：逐字断行�
 _NO_START = set("，。、；：？！）》」』】〕〉”’…—,.;:?!)]}%")
 _NO_END = set("（《「『【〔〈“‘([{")
 _IMAGE_TRAILING_PUNCT = frozenset("，。；：、！？")
-_TOKEN = re.compile(r"<(/?)(sup|sub|b|i)>|<(m\d+)/>")
+_TOKEN = re.compile(r"<(/?)(sup|sub|b|i)>|<(m[0-9]+)/>")
 _SCRIPT_SCALE = 0.7  # 上下标字号
 _WORD_BREAK = re.compile(r"(?<=[A-Za-z0-9][/_\-–])(?=[A-Za-z0-9])")
 _SHORT_PARENS = re.compile(r"[A-Za-z0-9_]{0,10}\((?:[^()]|\([^()]*\))*\)[,.;:!?%]*")
@@ -164,11 +164,20 @@ class Placed:
     font: pymupdf.Font
     size: float
 
+    line: int = 0
+    track_links: bool = True
+
     def span(self, start: int, end: int) -> pymupdf.Rect:
         """第 start 到 end 个字（不含 end）占的矩形。"""
         x0 = self.x + self.font.text_length(self.text[:start], fontsize=self.size)  # pyright: ignore[reportArgumentType]
         x1 = self.x + self.font.text_length(self.text[:end], fontsize=self.size)  # pyright: ignore[reportArgumentType]
         return pymupdf.Rect(x0, self.baseline - self.size * 0.9, x1, self.baseline + self.size * 0.25)
+
+
+@dataclass(frozen=True, slots=True)
+class PlacedImage:
+    key: str
+    box: pymupdf.Rect
 
 
 @dataclass
@@ -258,13 +267,21 @@ class Typesetter:
         pos = 0
         depth = 0
         after_tag = False
-        if caption_no and text.startswith(caption_no):
-            depth = self._append_text_tokens(tokens, caption_no, Style(role, no=True), size)
-            pos = len(caption_no)
-        for m in _TOKEN.finditer(text, pos):
-            depth = self._append_text_tokens(
-                tokens, text[pos : m.start()], self._style(role, stack), size, depth=depth, after_tag=after_tag
-            )
+        remaining = len(caption_no)
+
+        def append_leaf(leaf: str) -> None:
+            nonlocal remaining, depth
+            style = self._style(role, stack)
+            n = min(len(leaf), remaining)
+            if n:
+                depth = self._append_text_tokens(
+                    tokens, leaf[:n], replace(style, no=True), size, depth=depth, after_tag=after_tag
+                )
+                remaining -= n
+            depth = self._append_text_tokens(tokens, leaf[n:], style, size, depth=depth, after_tag=after_tag or n > 0)
+
+        for m in _TOKEN.finditer(text):
+            append_leaf(text[pos : m.start()])
             pos = m.end()
             after_tag = not m.group(3)
             if key := m.group(3):
@@ -272,7 +289,7 @@ class Typesetter:
                 if wh:
                     tokens.append(Token("image", width=wh[0], height=wh[1], image=key))
                 elif formulas is not None and key in formulas and key not in located_formulas:
-                    runs = self._math_runs(latex_to_rich_text(formulas[key]), self._style(role, stack), size)
+                    runs = self._math_runs(latex_to_math_spans(formulas[key]), self._style(role, stack), size)
                     if runs:
                         tokens.append(Token("word", runs, sum(r.width for r in runs), track_links=False))
                 else:
@@ -283,22 +300,13 @@ class Typesetter:
                     stack.remove(m.group(2))
             else:
                 stack.append(m.group(2))
-        self._append_text_tokens(tokens, text[pos:], self._style(role, stack), size, depth=depth, after_tag=after_tag)
+        append_leaf(text[pos:])
         return tokens
 
-    def _math_runs(self, rich: str, style: Style, size: float) -> list[Run]:
+    def _math_runs(self, spans: Sequence[tuple[str, str]], style: Style, size: float) -> list[Run]:
         runs: list[Run] = []
-        scripts: list[str] = []
-        pos = 0
-        for tag in _TOKEN.finditer(rich):
-            script = scripts[-1] if scripts else style.script
-            runs.extend(self._runs(html.unescape(rich[pos : tag.start()]), replace(style, script=script), size))
-            if tag[1]:
-                scripts.pop()
-            else:
-                scripts.append(tag[2])
-            pos = tag.end()
-        runs.extend(self._runs(html.unescape(rich[pos:]), style, size))
+        for text, script in spans:
+            runs.extend(self._runs(text, replace(style, script=script or style.script), size))
         return runs
 
     @staticmethod
@@ -347,7 +355,7 @@ class Typesetter:
             attached = False
 
         for ch in text:
-            if ch.isspace():
+            if WHITESPACE.fullmatch(ch):
                 flush()
                 if out and out[-1].kind != "space":
                     runs = self._runs(" ", style, size)
@@ -564,6 +572,29 @@ class Typesetter:
         placed 不为 None 时，按书写顺序记下每段文字画在页面上的位置（给译文里的链接定位用）。
         placed_images 不为 None 时，记录每个公式占位符实际绘出的页面矩形（给公式内热点链接映射用）。
         """
+        for item in self.position(origin, width, lines, baselines, size, align, indent, scale):
+            if isinstance(item, PlacedImage):
+                if data := image_bytes(item.key):
+                    page.insert_image(item.box, stream=data)
+                    if placed_images is not None:
+                        placed_images.setdefault(item.key, []).append(item.box)
+            else:
+                writer.append((item.x, item.baseline), item.text, font=item.font, fontsize=item.size)  # pyright: ignore[reportArgumentType]
+                if placed is not None and item.track_links:
+                    placed.append(item)
+
+    def position(
+        self,
+        origin: tuple[float, float],
+        width: float,
+        lines: Sequence[Line],
+        baselines: Sequence[float],
+        size: float,
+        align: str,
+        indent: bool,
+        scale: float = 1.0,
+    ) -> Iterator[Placed | PlacedImage]:
+        """以最终位置和阅读顺序产出文字与公式图，由调用方按同一落位计算着色和热区。"""
         x0, y0 = origin
         for n, (line, base) in enumerate(zip(lines, baselines, strict=True)):
             lead = 2 * size if indent and n == 0 else 0.0
@@ -580,24 +611,124 @@ class Typesetter:
             for i, tok in enumerate(line.tokens):
                 x += line.glue[i] + (extra if i > 0 and not tok.attach else 0.0)
                 if tok.kind == "image":
-                    data = image_bytes(tok.image)
-                    if data:
-                        top = base + size * 0.15 - tok.height  # 底边略低于基线，与文字底部对齐
-                        rect = pymupdf.Rect(x, top, x + tok.width, top + tok.height)
-                        drawn = _scaled(rect, scale, x0, y0)
-                        page.insert_image(drawn, stream=data)
-                        if placed_images is not None and tok.image:
-                            placed_images.setdefault(tok.image, []).append(drawn)
+                    top = base + size * 0.15 - tok.height
+                    rect = pymupdf.Rect(x, top, x + tok.width, top + tok.height)
+                    yield PlacedImage(tok.image, _scaled(rect, scale, x0, y0))
                 else:
                     rx = x
                     for run in tok.runs:
-                        point = pymupdf.Point(x0 + rx * scale, y0 + (base - run.rise) * scale)
-                        writer.append(point, run.text, font=run.font, fontsize=run.size * scale)  # pyright: ignore[reportArgumentType]
-                        if placed is not None and tok.track_links:
-                            placed.append(Placed(run.text, point.x, point.y, run.font, run.size * scale))
+                        yield Placed(
+                            run.text,
+                            x0 + rx * scale,
+                            y0 + (base - run.rise) * scale,
+                            run.font,
+                            run.size * scale,
+                            n,
+                            tok.track_links,
+                        )
                         rx += run.width
                 x += tok.width
 
 
 def _scaled(rect: pymupdf.Rect, scale: float, x0: float, y0: float) -> pymupdf.Rect:
     return pymupdf.Rect(x0 + rect.x0 * scale, y0 + rect.y0 * scale, x0 + rect.x1 * scale, y0 + rect.y1 * scale)
+
+
+Color = tuple[float, float, float]
+LINK_BLUE: Color = (27 / 255, 79 / 255, 138 / 255)
+LinkRange = tuple[int, int, int]
+
+
+def link_slices(
+    drawn: Sequence[Placed | PlacedImage], ranges: Sequence[LinkRange], offset: int = 0
+) -> Iterator[tuple[int, int, int, int]]:
+    """按阅读顺序给出 (落位索引, 段内字形起点, 终点, 链接索引)。"""
+    pos = offset
+    active = 0
+    for i, run in enumerate(drawn):
+        if not isinstance(run, Placed) or not run.track_links:
+            continue
+        start: int | None = None
+        for j, ch in enumerate(run.text):
+            while active < len(ranges) and pos >= ranges[active][1]:
+                if start is not None:
+                    yield i, start, j, ranges[active][2]
+                    start = None
+                active += 1
+            if active == len(ranges):
+                return
+            lo = ranges[active][0]
+            space = WHITESPACE.fullmatch(ch) is not None
+            if (pos > lo if space else pos >= lo) and start is None:
+                start = j
+            if not space:
+                pos += 1
+        if start is not None:
+            yield i, start, len(run.text), ranges[active][2]
+
+
+def link_rectangles(
+    drawn: Sequence[Placed | PlacedImage], slices: Iterable[tuple[int, int, int, int]]
+) -> dict[int, list[pymupdf.Rect]]:
+    rectangles: dict[int, dict[int, pymupdf.Rect]] = {}
+    for index, lo, hi, key in slices:
+        item = drawn[index]
+        assert isinstance(item, Placed)
+        rect = item.span(lo, hi)
+        lines = rectangles.setdefault(key, {})
+        lines[item.line] = lines[item.line] | rect if item.line in lines else rect
+    return {key: list(lines.values()) for key, lines in rectangles.items()}
+
+
+class OrderedTextWriter:
+    """只在换色、插图或页末提交同色的连续字形。"""
+
+    def __init__(self, page: pymupdf.Page) -> None:
+        self.page = page
+        self.writer: pymupdf.TextWriter | None = None
+        self.color: Color = (0, 0, 0)
+
+    def flush(self) -> None:
+        if self.writer is not None:
+            self.writer.write_text(self.page, color=self.color)
+            self.writer = None
+
+    def image(self, box: pymupdf.Rect, data: bytes) -> None:
+        self.flush()
+        self.page.insert_image(box, stream=data)
+
+    def _append(self, run: Placed, lo: int, hi: int, color: Color) -> None:
+        if hi <= lo:
+            return
+        if self.writer is None or color != self.color:
+            self.flush()
+            self.writer = pymupdf.TextWriter(self.page.rect)
+            self.color = color
+        x = run.x if lo == 0 else run.span(lo, lo).x0
+        self.writer.append((x, run.baseline), run.text[lo:hi], font=run.font, fontsize=run.size)  # pyright: ignore[reportArgumentType]
+
+    def draw(
+        self,
+        drawn: Sequence[Placed | PlacedImage],
+        color: Color,
+        image_bytes: Callable[[str], bytes | None],
+        ranges: Sequence[LinkRange] = (),
+        offset: int = 0,
+    ) -> dict[int, list[pymupdf.Rect]]:
+        slices = list(link_slices(drawn, ranges, offset)) if ranges else []
+        pending = iter(slices)
+        next_slice = next(pending, None)
+        for i, item in enumerate(drawn):
+            if isinstance(item, PlacedImage):
+                if data := image_bytes(item.key):
+                    self.image(item.box, data)
+                continue
+            lo = 0
+            while next_slice is not None and next_slice[0] == i:
+                _, start, end, _ = next_slice
+                self._append(item, lo, start, color)
+                self._append(item, start, end, LINK_BLUE)
+                lo = end
+                next_slice = next(pending, None)
+            self._append(item, lo, len(item.text), color)
+        return link_rectangles(drawn, slices)

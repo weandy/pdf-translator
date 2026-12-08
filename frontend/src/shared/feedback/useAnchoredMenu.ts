@@ -47,7 +47,11 @@ export function useAnchoredMenu(
       button.focus();
     };
     const scroll = (event: Event) => {
-      if (!(event.target instanceof Node && panel.contains(event.target))) onClose();
+      const target = event.target;
+      if (target instanceof Node && panel.contains(target)) return;
+      if (target === window || target === document || (target instanceof Node && target.contains(button))) {
+        onClose();
+      }
     };
     position();
     document.addEventListener("pointerdown", outside);

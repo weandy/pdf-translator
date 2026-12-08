@@ -1,13 +1,15 @@
 """接口的请求/响应结构（DTO），与 IR 解耦；前端类型由 OpenAPI 生成（frontend/src/shared/api/schema.d.ts）。"""
 
+import math
 import re
 import unicodedata
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from pdftr.domain.expansion import ExpansionOp, ExpansionStage, ExpansionStatus
+from pdftr.domain.geometry import Rect
 from pdftr.domain.ir import Document, OutlineItem, Revision, Segment
 from pdftr.domain.job import Job, JobOptions, JobStatus
 from pdftr.domain.runtime_config import LlmPreset
@@ -121,6 +123,13 @@ class JobOut(BaseModel):
         )
 
 
+class ErrorOut(BaseModel):
+    detail: str
+
+
+ExportFormat = Literal["pdf", "reflow_pdf", "markdown", "markdown_zip", "html"]
+
+
 class ExportPrepareOut(BaseModel):
     """PDF 已生成或命中缓存后，供前端启动浏览器下载的信息。"""
 
@@ -169,6 +178,11 @@ class RectOut(BaseModel):
     y0: float
     x1: float
     y1: float
+
+    @classmethod
+    def of(cls, rect: Rect) -> "RectOut":
+        coords = rect.model_dump()
+        return cls(**{key: value if math.isfinite(value) else 0.0 for key, value in coords.items()})
 
 
 class BlockOut(BaseModel):
@@ -224,7 +238,7 @@ class SegmentOut(BaseModel):
     def of(cls, s: Segment) -> "SegmentOut":
         refs = s.formula_refs
         formulas = {
-            k: FormulaOut(latex=latex, page=refs[k].page, bbox=RectOut(**refs[k].bbox.model_dump()))
+            k: FormulaOut(latex=latex, page=refs[k].page, bbox=RectOut.of(refs[k].bbox))
             if k in refs
             else FormulaOut(latex=latex, page=None, bbox=None)
             for k, latex in s.formulas.items()
@@ -250,7 +264,7 @@ class LinkOut(BaseModel):
 
     @classmethod
     def of(cls, link: PdfLink) -> "LinkOut":
-        return cls(page=link.page, rect=RectOut(**link.rect.model_dump()), uri=link.uri, dest_page=link.dest_page,
+        return cls(page=link.page, rect=RectOut.of(link.rect), uri=link.uri, dest_page=link.dest_page,
                    dest_top=link.dest_top, block_id=link.block_id, text=link.text, nth=link.nth)  # fmt: skip
 
 
@@ -263,6 +277,79 @@ class OutlineOut(BaseModel):
     segment_id: str | None
 
 
+FlowRole = Literal["title", "heading", "paragraph", "caption", "footnote", "reference"]
+
+
+class FlowLinkOut(BaseModel):
+    side: Literal["source", "target"]
+    source_block_id: str
+    from_cp: int = Field(ge=0)
+    to_cp: int = Field(gt=0)
+    render_key: str
+    uri: str | None = None
+    dest_page: int | None = None
+    dest_y: float | None = None
+    dest_block_id: str | None = None
+    dest_node_id: str | None = None
+
+
+class FlowTextBase(BaseModel):
+    id: str
+    page: int
+    role: FlowRole
+    level: Literal[0, 1, 2, 3, 4] | None
+    source_render_key: str | None
+    links: list[FlowLinkOut]
+
+
+class FlowSegmentNodeOut(FlowTextBase):
+    kind: Literal["segment"]
+    segment_id: str
+    target_render_key: str | None
+
+
+class FlowTextNodeOut(FlowTextBase):
+    kind: Literal["text"]
+    block_id: str
+    raw_text: str
+    formulas: dict[str, str]
+
+
+class FlowMediaNodeOut(BaseModel):
+    kind: Literal["media"]
+    id: str
+    page: int
+    block_id: str
+    media_type: Literal["figure", "table", "formula", "code"]
+    raw_text: str | None
+    latex: str | None
+    formula_number: str | None = None
+    before: list[FlowSegmentNodeOut | FlowTextNodeOut]
+    after: list[FlowSegmentNodeOut | FlowTextNodeOut]
+
+
+class FlowPageGapNodeOut(BaseModel):
+    kind: Literal["page_gap"]
+    id: str
+    page: int
+    reason: Literal["not_published", "missing_layout", "unreadable", "empty"]
+
+
+FlowNodeOut = Annotated[
+    FlowSegmentNodeOut | FlowTextNodeOut | FlowMediaNodeOut | FlowPageGapNodeOut, Field(discriminator="kind")
+]
+
+
+class FlowDocumentOut(BaseModel):
+    content_version: int
+    text_protocol: Literal["flow-text-v1"] = "flow-text-v1"
+    markdown_version: str | None = None
+    translated_pages: list[int]
+    front_matter: list[FlowNodeOut]
+    nodes: list[FlowNodeOut]
+    outline_targets: list[str | None]
+
+
 class DocumentOut(BaseModel):
     job: JobOut
     title: str
@@ -270,6 +357,7 @@ class DocumentOut(BaseModel):
     segments: list[SegmentOut]
     links: list[LinkOut] = []
     outline: list[OutlineOut] = []
+    flow: FlowDocumentOut | None = None
 
     @classmethod
     def of(
@@ -288,7 +376,7 @@ class DocumentOut(BaseModel):
                 index=p.index, width=p.width, height=p.height, kind=p.kind.value, missing_layout=p.missing_layout,
                 blocks=[
                     BlockOut(id=b.id, page=b.page, type=b.type.value, level=b.level,
-                             bbox=RectOut(**b.bbox.model_dump()),
+                             bbox=RectOut.of(b.bbox),
                              font_size=b.style.font_size, bold=b.style.bold, italic=b.style.italic,
                              serif=b.style.serif, color=b.style.color, translatable=b.translatable,
                              list_item=b.list_item)
@@ -325,6 +413,8 @@ class RevisionOut(BaseModel):
     reverts: int | None
     reverted_by: int | None
     created_at: datetime
+    before_formulas: dict[str, str] | None = None
+    after_formulas: dict[str, str] | None = None
 
     @classmethod
     def of(cls, r: Revision) -> "RevisionOut":

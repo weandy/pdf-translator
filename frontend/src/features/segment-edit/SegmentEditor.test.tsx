@@ -197,8 +197,11 @@ describe("段落翻译失败反馈", () => {
     await act(async () => tipCopyBtn.click());
     expect(writeText).toHaveBeenLastCalledWith("$d_1$");
 
-    // 点击译文内公式展开就地 LaTeX 修改条
+    // 点击译文内公式展开就地 LaTeX 修改条，校验新版公式策略提示文案
     await act(async () => formulaNode.click());
+    expect(host.querySelector(".formula-inline-note")?.textContent?.trim()).toBe(
+      "网页和复制 Markdown 使用修改后的公式；有原文定位的公式在 PDF 中沿用原版公式图",
+    );
     const latexInput = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="公式 m1 的 LaTeX"]')!;
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     await act(async () => {

@@ -11,20 +11,30 @@ import re
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pymupdf
 from pydantic import BaseModel
 
 from pdftr.domain.geometry import Rect
-from pdftr.domain.ir import Document
+from pdftr.domain.ir import Block, Document
+from pdftr.domain.reflow import FlowContent, TextNode, valid_box
 from pdftr.pdf_geometry import named_destination_point, rect_coords
+from pdftr.rendering.flow_text import (
+    RICH_TOKEN,
+    WHITESPACE,
+    WHITESPACE_PATTERN,
+    FlowSide,
+    compact_text,
+    compute_render_key,
+    visible_stream,
+)
 
-VERSION = 14  # 旋转页链接锚点与命名目标使用可视坐标
-_PLACEHOLDER = re.compile(r"<m\d+/>|</?(?:sup|sub|b|i)>")
-_COMPACT_TOKEN = re.compile(r"<m\d+/>|<(/?)(sup)>|</?(?:sub|b|i)>|\s+|[\s\S]")
-_SPACE = re.compile(r"\s+")
+VERSION = 15
+_COMPACT_TOKEN = re.compile(rf"<m[0-9]+/>|<(/?)(sup)>|</?(?:sub|b|i)>|{WHITESPACE_PATTERN}|[\s\S]")
 _EDGE = " \t\n[]()（）【】,，;；:：.–—-−∗*†‡\u200b\ufeff"
 _NUMBER_ID = r"\d+(?:[.\-–]\d+)*[a-z]?"
 _NUMBER = re.compile(_NUMBER_ID, re.I)
@@ -98,6 +108,12 @@ class PdfLink(BaseModel):
     anchor: str = ""  # 原文里链接覆盖的文字
     kind: str = ""  # 命名跳转的类型（cite、figure、section…），没有时为空
     block_id: str | None = None  # 落在哪个译文块里；None 表示在译文块外，原位置不变
+    source_block_id: str | None = None  # 同页全量原文块，后续译文重定位不改写。
+    annotation_order: int = 0
+    anchor_count: int = 0
+    anchor_index: int | None = None
+    prefix: str = ""
+    suffix: str = ""
     whole: bool = False  # 链接覆盖了整块：译文里找不到对应文字时，给整块译文加链接
     text: str = ""  # 译文里对应的紧凑文字；找不到时为空，译文里不加这个链接
     nth: int = 0  # 是这一块紧凑译文里第几处 text（从 0 起）
@@ -107,7 +123,7 @@ class PdfLink(BaseModel):
 
 
 def compact(text: str) -> str:
-    return _SPACE.sub("", _PLACEHOLDER.sub("", text))
+    return compact_text(RICH_TOKEN.sub("", text))
 
 
 def _prepare_text(text: str) -> tuple[str, list[tuple[int, int]], str, list[int]]:
@@ -132,7 +148,7 @@ def _prepare_text(text: str) -> tuple[str, list[tuple[int, int]], str, list[int]
                 if depth == 0:
                     sup_start = len(out)
                 depth += 1
-        elif token.isspace() or token.startswith("<m"):
+        elif WHITESPACE.fullmatch(token) or token.startswith("<m"):
             spaced.append(" ")
         elif token.startswith("<") and token.endswith(">"):
             continue
@@ -324,16 +340,90 @@ def _source_reference_kind(lines: list[_TextLine], rect: pymupdf.Rect, number: s
     return next(iter(kinds)) if len(kinds) == 1 else ""
 
 
+def allowed_uri(uri: str) -> str | None:
+    if not uri or any(ord(ch) < 32 or ord(ch) == 127 for ch in uri):
+        return None
+    try:
+        url = urlsplit(uri)
+        if (url.scheme in ("http", "https") and url.hostname) or (url.scheme == "mailto" and url.path):
+            return uri
+    except ValueError:
+        pass
+    return None
+
+
+def _source_owner(area: pymupdf.Rect, lines: Sequence[_TextLine], blocks: Sequence[Block]) -> Block | None:
+    box = (area.x0, area.y0, area.x1, area.y1)
+    hits = [
+        ((x0 + x1) / 2, (y0 + y1) / 2)
+        for bounds, chars in lines
+        if _overlaps(box, bounds)
+        for (x0, y0, x1, y1), ch, _ in chars
+        if not WHITESPACE.fullmatch(ch)
+        and _char_overlap(box, (x0, y0, x1, y1))[0]
+        and _covers_char_x(box, (x0, y0, x1, y1))
+    ]
+    return max(
+        blocks,
+        key=lambda b: (
+            sum(b.bbox.contains_point(x, y, tol=0.5) for x, y in hits),
+            _overlap_area(area, b.bbox),
+            -b.bbox.area,
+        ),
+        default=None,
+    )
+
+
+def _block_chars(lines: Sequence[_TextLine], box: Rect) -> list[tuple[_Box, str]]:
+    area = (box.x0, box.y0, box.x1, box.y1)
+    return [
+        (glyph, ch)
+        for bounds, chars in lines
+        if _overlaps(area, bounds)
+        for glyph, ch, _ in chars
+        if not WHITESPACE.fullmatch(ch)
+        and box.contains_point((glyph[0] + glyph[2]) / 2, (glyph[1] + glyph[3]) / 2, tol=0.5)
+    ]
+
+
+def _anchor_evidence(link: PdfLink, chars: Sequence[tuple[_Box, str]]) -> None:
+    needle = compact_text(link.anchor)
+    text = "".join(ch for _, ch in chars)
+    starts = occurrences(text, needle)
+    link.anchor_count = len(starts)
+    if not starts:
+        return
+    rect = link.rect
+    area = (rect.x0, rect.y0, rect.x1, rect.y1)
+    hits = [
+        sum(_char_overlap(area, box)[0] and _covers_char_x(area, box) for box, _ in chars[p : p + len(needle)])
+        for p in starts
+    ]
+    best = max(hits)
+    if best and hits.count(best) == 1:
+        i = hits.index(best)
+        start, end = starts[i], starts[i] + len(needle)
+        link.anchor_index = i
+        link.prefix = text[max(0, start - 20) : start]
+        link.suffix = text[end : end + 20]
+
+
 def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[PdfLink]:
     """读出原文 PDF 的全部链接；translated：被替换成译文的块 id（这些块里的链接要在译文里重新定位）。"""
     ids = set(translated)
-    blocks = [b for b in doc.blocks() if b.id in ids]
+    by_page = {p.index: [b for b in p.blocks if valid_box(b.bbox)] for p in doc.pages}
     out: list[PdfLink] = []
     with pymupdf.open(pdf) as src:
         for page_no in range(len(src)):
             page = src[page_no]
             lines = None
-            for raw in page.get_links():
+            source_chars: dict[str, list[tuple[_Box, str]]] = {}
+            for annotation_order, raw in enumerate(page.get_links()):
+                if raw["kind"] not in (pymupdf.LINK_URI, pymupdf.LINK_GOTO, pymupdf.LINK_NAMED):
+                    continue
+                uri = allowed_uri(raw.get("uri") or "") if raw["kind"] == pymupdf.LINK_URI else None
+                if raw["kind"] == pymupdf.LINK_URI and uri is None:
+                    continue
                 if raw["kind"] != pymupdf.LINK_URI and (
                     raw.get("page", -1) is None or not 0 <= raw.get("page", -1) < len(src)
                 ):
@@ -361,9 +451,9 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                 ):
                     kind = _source_reference_kind(lines, r, core) or kind
                 link = PdfLink(page=page_no, rect=Rect(x0=r.x0, y0=r.y0, x1=r.x1, y1=r.y1),
-                               anchor=anchor, kind=kind)  # fmt: skip
-                if raw["kind"] == pymupdf.LINK_URI:
-                    link.uri = raw.get("uri") or ""
+                               anchor=anchor, kind=kind, annotation_order=annotation_order)  # fmt: skip
+                if uri is not None:
+                    link.uri = uri
                 else:
                     dest_page = src[raw["page"]]
                     to = raw.get("to")
@@ -378,8 +468,16 @@ def extract_links(pdf: Path, doc: Document, translated: Iterable[str]) -> list[P
                     link.dest_x = max(top_pt.x, 0.0)
                     link.dest_top = max(top_pt.y, 0.0)
                     link.dest_y = link.dest_top
-                candidates = [b for b in blocks if b.page == page_no and _overlap_area(r, b.bbox) > 0]
-                owner = max(candidates, key=lambda b: _overlap_area(r, b.bbox), default=None)
+                candidates = [b for b in by_page.get(page_no, ()) if _overlap_area(r, b.bbox) > 0]
+                source = _source_owner(r, lines, candidates)
+                if source is not None:
+                    link.source_block_id = source.id
+                    if source.id not in source_chars:
+                        source_chars[source.id] = _block_chars(lines, source.bbox)
+                    _anchor_evidence(link, source_chars[source.id])
+                owner = max(
+                    (b for b in candidates if b.id in ids), key=lambda b: _overlap_area(r, b.bbox), default=None
+                )
                 link.block_id = owner.id if owner else None
                 if owner is not None:
                     area = max(owner.bbox.width * owner.bbox.height, 1e-6)
@@ -806,4 +904,177 @@ def locate(
         for (bid, pos, word), matches in moves.items():
             if len(matches) == 1:
                 take(matches[0], bid, None, moved=(pos, word))
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class FlowLink:
+    side: FlowSide
+    source_block_id: str
+    from_cp: int
+    to_cp: int
+    render_key: str
+    uri: str | None = None
+    dest_page: int | None = None
+    dest_y: float | None = None
+    dest_block_id: str | None = None
+    dest_node_id: str | None = None
+
+
+class FlowTargets:
+    def __init__(self, doc: Document, flow: FlowContent) -> None:
+        self.nodes = flow.block_nodes
+        self.by_page = {
+            page.index: [b for b in page.blocks if b.id in self.nodes and valid_box(b.bbox)] for page in doc.pages
+        }
+
+    def resolve(self, page: int, y: float, x: float | None = None) -> tuple[str | None, str | None]:
+        def score(b: Block) -> tuple[float, float, float, int]:
+            box = b.bbox
+            dy = max(box.y0 - y, y - box.y1, 0)
+            dx = max(box.x0 - x, x - box.x1, 0) if x is not None else 0
+            return (dy * dy + dx * dx, abs(box.y0 - y), box.area, b.order)
+
+        block = min(self.by_page.get(page, ()), key=score, default=None)
+        return (block.id, self.nodes[block.id]) if block else (None, None)
+
+
+def _context_score(text: str, start: int, end: int, link: PdfLink) -> int:
+    before = text[max(0, start - len(link.prefix)) : start]
+    after = text[end : end + len(link.suffix)]
+
+    def common(a: str, b: str) -> int:
+        return next((i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), min(len(a), len(b)))
+
+    return common(before[::-1], link.prefix[::-1]) + common(after, link.suffix)
+
+
+def _flow_candidates(
+    link: PdfLink,
+    prepared: tuple[str, list[tuple[int, int]], str, list[int]],
+    peers: Sequence[PdfLink],
+    *,
+    source: bool,
+    uri_part: tuple[int, int] | None,
+) -> list[tuple[int, str]]:
+    text, sup, spaced, offsets = prepared
+    anchor = compact_text(link.anchor)
+    if source and anchor and (spots := occurrences(text, anchor)):
+        return [(i, anchor) for i in spots]
+    if uri_part is not None:
+        return _uri_part_candidates(text, link.uri, *uri_part, spaced, offsets)
+    if subfigure := _subfigure_part(link, peers):
+        return _subfigure_candidates(text, subfigure, sup)
+    if ref := _reference_spec(link):
+        return _reference_candidates(link, ref, prepared, bare=False) or _reference_candidates(
+            link, ref, prepared, bare=True
+        )
+    needle, starts = _literal_candidates(link, text, sup, spaced, offsets)
+    return [(i, needle) for i in starts]
+
+
+def _match_flow_side(
+    raw: str,
+    peers: Sequence[PdfLink],
+    side: FlowSide,
+    source_evidence: dict[int, tuple[int, int]],
+    *,
+    whole: bool = False,
+) -> list[tuple[PdfLink, int, int]]:
+    stream = visible_stream(raw)
+    prepared = _prepare_text(raw)
+    uri_parts = _uri_parts(peers)
+    matched: list[tuple[PdfLink, int, int]] = []
+    candidates: list[tuple[PdfLink, list[tuple[int, int]]]] = []
+    taken: list[tuple[int, int]] = []
+    for link in peers:
+        spots = _flow_candidates(link, prepared, peers, source=side == "source", uri_part=uri_parts.get(id(link)))
+        if not spots and whole and link.whole and link.uri:
+            spots = [(0, stream.compact)]
+        intervals = [
+            (start, start + len(word)) for start, word in spots if stream.valid_range(start, start + len(word))
+        ]
+        if intervals:
+            candidates.append((link, intervals))
+
+    # 原文词境可消歧时优先使用词境，其次使用相同候选数的原文序号。
+    for link, spots in candidates:
+        choice = None
+        if len(spots) == 1:
+            choice = 0
+        else:
+            scores = [_context_score(stream.compact, start, end, link) for start, end in spots]
+            best = max(scores)
+            count, index = source_evidence.get(id(link), (link.anchor_count, link.anchor_index))
+            if best >= 3 and scores.count(best) == 1:
+                choice = scores.index(best)
+            elif count == len(spots) and index is not None and index < len(spots):
+                choice = index
+            else:
+                repeated = [id(peer) for peer, ranges in candidates if ranges == spots]
+                if len(repeated) == len(spots):
+                    choice = repeated.index(id(link))
+        if choice is None:
+            continue
+        start, end = spots[choice]
+        if any(lo < end and start < hi for lo, hi in taken):
+            continue
+        matched.append((link, start, end))
+        taken.append((start, end))
+        if side == "source":
+            source_evidence[id(link)] = (len(spots), choice)
+    return sorted(matched, key=lambda item: item[1])
+
+
+def locate_flow_links(
+    job_id: str,
+    content_version: int,
+    doc: Document,
+    flow: FlowContent,
+    links: Iterable[PdfLink],
+    *,
+    targets: FlowTargets | None = None,
+) -> dict[str, list[FlowLink]]:
+    """按整段富文本分别定位原译链接，返回可直接切片的紧凑码点坐标。"""
+    if targets is None:
+        targets = FlowTargets(doc, flow)
+    text_nodes: dict[str, TextNode] = {node.id: node for node in flow.iter_text()}
+    by_node: dict[str, list[PdfLink]] = defaultdict(list)
+    for link in links:
+        if link.kind in SKIP_DESTS or not (allowed_uri(link.uri) if link.uri else link.dest_page is not None):
+            continue
+        block_id = link.source_block_id or link.block_id
+        node_id = flow.block_nodes.get(block_id) if block_id is not None else None
+        if node_id is not None and node_id in text_nodes:
+            by_node[node_id].append(link)
+    destinations: dict[tuple[int, float, float], tuple[str | None, str | None]] = {}
+    out: dict[str, list[FlowLink]] = {}
+    for node_id, group in by_node.items():
+        node = text_nodes[node_id]
+        peers = sorted(group, key=lambda link: (link.page, round(link.rect.y0), link.rect.x0, link.annotation_order))
+        evidence: dict[int, tuple[int, int]] = {}
+        sides: tuple[tuple[FlowSide, str | None], ...] = (("source", node.source), ("target", node.target))
+        placed: list[FlowLink] = []
+        for side, raw in sides:
+            if raw is None:
+                continue
+            whole = side == "target" and node.segment is not None and len(node.segment.block_ids) == 1
+            if not (matches := _match_flow_side(raw, peers, side, evidence, whole=whole)):
+                continue
+            key = compute_render_key(job_id, content_version, node_id, side, raw)
+            for link, start, end in matches:
+                block_id = link.source_block_id or link.block_id
+                assert block_id is not None
+                page = None if link.uri else link.dest_page
+                if page is None:
+                    placed.append(FlowLink(side, block_id, start, end, key, uri=link.uri))
+                    continue
+                y = link.dest_top or link.dest_y
+                coords = (page, y, link.dest_x)
+                if coords not in destinations:
+                    destinations[coords] = targets.resolve(page, y, link.dest_x)
+                dest_block, dest_node = destinations[coords]
+                placed.append(FlowLink(side, block_id, start, end, key, None, page, y, dest_block, dest_node))
+        if placed:
+            out[node_id] = placed
     return out

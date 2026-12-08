@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { api, setAuthHeaders, subscribeJob } from "@/shared/api/client";
+import { api, ApiError, blockImageUrl, exportUrl, setAuthHeaders, subscribeJob } from "@/shared/api/client";
 
 it("父任务已完成但补翻仍在运行时，继续接收 SSE 直到补翻结束", () => {
   class MockEventSource {
@@ -193,5 +193,44 @@ describe("接口客户端凭据隔离（默认不发送个人 Key）", () => {
       const headers = new Headers(call[1].headers);
       expect(headers.get("X-LLM-Key"), String(call[0])).toBe("sk-personal-secret");
     }
+  });
+
+  it("支持正交导出 format、blockImageUrl 版本参数与 flowMarkdown 409 可区分错误", async () => {
+    expect(exportUrl("job-1", "mono")).toBe("/api/jobs/job-1/export?mode=mono");
+    expect(exportUrl("job-1", "dual", "left")).toBe("/api/jobs/job-1/export?mode=dual&side=left");
+    expect(exportUrl("job-1", "dual", "right", "reflow_pdf")).toBe("/api/jobs/job-1/export?mode=dual&format=reflow_pdf");
+    expect(exportUrl("job-1", "dual", "right", "html")).toBe("/api/jobs/job-1/export?mode=dual&format=html");
+    expect(exportUrl("job-1", "mono", "right", "markdown_zip")).toBe("/api/jobs/job-1/export?mode=mono&format=markdown_zip");
+
+    expect(blockImageUrl("job-1", "fig/1")).toBe("/api/jobs/job-1/blocks/fig%2F1.png");
+    expect(blockImageUrl("job-1", "fig1", true)).toBe("/api/jobs/job-1/blocks/fig1.png?download=true");
+    expect(blockImageUrl("job-1", "fig1", { v: 3, download: true })).toBe("/api/jobs/job-1/blocks/fig1.png?v=3&download=true");
+
+    const controller = new AbortController();
+    await api.startExport("job-1", "dual", "right", controller.signal, "reflow_pdf");
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe("/api/jobs/job-1/export/start?mode=dual&side=right&format=reflow_pdf");
+    await api.startExport("job-1", "dual", "right", controller.signal, "html");
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe("/api/jobs/job-1/export/start?mode=dual&side=right&format=html");
+    await api.exportStatus("job-1", "dual", "right", "snap-html", controller.signal, "html");
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      "/api/jobs/job-1/export/status?mode=dual&side=right&snapshot=snap-html&format=html",
+    );
+    await api.exportStatus("job-1", "mono", "right", "snap1", controller.signal, "markdown");
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      "/api/jobs/job-1/export/status?mode=mono&side=right&snapshot=snap1&format=markdown",
+    );
+
+    fetchMock.mockResolvedValueOnce(new Response("# 标题\n", { status: 200 }));
+    const md = await api.flowMarkdown("job-1", { mode: "dual", v: "0123456789abcdef" });
+    expect(md).toBe("# 标题\n");
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe("/api/jobs/job-1/flow/markdown?mode=dual&v=0123456789abcdef");
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ detail: "快照已过期" }), { status: 409 }));
+    await expect(api.flowMarkdown("job-1", { mode: "mono", v: "0123456789abcdef" })).rejects.toMatchObject({
+      status: 409,
+      message: "快照已过期",
+    });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ detail: "stale" }), { status: 409 }));
+    await expect(api.flowMarkdown("job-1", { mode: "mono", v: "0123456789abcdef" })).rejects.toBeInstanceOf(ApiError);
   });
 });

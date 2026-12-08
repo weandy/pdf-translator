@@ -6,7 +6,6 @@
 - §6.2 正文两端对齐，末行左对齐。
 """
 
-import html
 import re
 
 from pdftr.domain.ir import Block, BlockType, Segment
@@ -89,67 +88,156 @@ _MATH_WRAPPERS = frozenset({
 })  # fmt: skip
 _MATH_TOKENS = re.compile(r"\\(?:[A-Za-z]+|[\s\S])|[\s\S]")
 _MATH_GROUP_OP = re.compile(r"[\s+\-−=*/×÷<>≤≥≈]")
-_MATH_SCRIPTS = re.compile(r"<(?:sub|sup)>.*?</(?:sub|sup)>")
 
 
-def latex_to_rich_text(latex: str) -> str:
-    """将没有原文坐标的简单公式降级为可读的 Unicode 和富文本上下标。"""
+def _merge_math_spans(spans: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    merged: list[tuple[str, str]] = []
+    for text, script in spans:
+        if not text:
+            continue
+        if merged and merged[-1][1] == script:
+            merged[-1] = (merged[-1][0] + text, script)
+        else:
+            merged.append((text, script))
+    while merged:
+        text, script = merged[0]
+        stripped = text.lstrip()
+        if stripped:
+            merged[0] = (stripped, script)
+            break
+        merged.pop(0)
+    while merged:
+        text, script = merged[-1]
+        stripped = text.rstrip()
+        if stripped:
+            merged[-1] = (stripped, script)
+            break
+        merged.pop()
+    return merged
+
+
+def latex_to_math_spans(latex: str) -> list[tuple[str, str]]:
+    """将没有原文坐标的简单公式拆成结构化 `(文字, 上下标角色)` 片段，避免字面 `<sup/sub>` 被误解析为标签。"""
+    environments = {
+        "matrix": ("", ""), "pmatrix": ("(", ")"), "bmatrix": ("[", "]"), "Bmatrix": ("{", "}"),
+        "vmatrix": ("|", "|"), "Vmatrix": ("‖", "‖"), "smallmatrix": ("", ""),
+        "cases": ("{ ", ""), "aligned": ("", ""), "alignedat": ("", ""), "array": ("", ""),
+        "gathered": ("", ""), "split": ("", ""),
+        "equation": ("", ""), "equation*": ("", ""), "align": ("", ""), "align*": ("", ""),
+    }  # fmt: skip
+    entities = {"&amp;": r"\&", "&gt;": ">", "&lt;": "<"}
+    latex = re.sub(r"&(?:amp|gt|lt);", lambda m: entities[m[0]], latex)
+    if any(name not in environments for name in re.findall(r"\\begin\s*\{([^{}]+)\}", latex)):
+        text = latex.strip()
+        return [(text, "")] if text else []
     tokens = _MATH_TOKENS.findall(latex)
+    active: list[str] = []
     pos = 0
 
-    def argument(depth: int) -> str:
+    def raw_argument(opening: str = "{") -> str:
+        nonlocal pos
+        start = pos
+        while pos < len(tokens) and tokens[pos].isspace():
+            pos += 1
+        if pos == len(tokens) or tokens[pos] != opening:
+            pos = start
+            return ""
+        pairs = {"{": "}", "[": "]"}
+        closing: list[str] = []
+        while pos < len(tokens):
+            token = tokens[pos]
+            pos += 1
+            if closing and token == closing[-1]:
+                closing.pop()
+            elif token == "{" or (opening == "[" and token == "[" and "}" not in closing):
+                closing.append(pairs[token])
+            if not closing:
+                break
+        return "".join(tokens[start:pos])
+
+    def argument(depth: int) -> list[tuple[str, str]]:
         nonlocal pos
         while pos < len(tokens) and tokens[pos].isspace():
             pos += 1
-        return atom(depth) if pos < len(tokens) and tokens[pos] != "}" else ""
+        return atom(depth) if pos < len(tokens) and tokens[pos] != "}" else []
 
-    def factor(rich: str) -> str:
-        plain = html.unescape(_MATH_SCRIPTS.sub("", rich)).strip()
-        return f"({rich})" if _MATH_GROUP_OP.search(plain) else rich
+    def factor(spans: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        plain = "".join(text for text, script in spans if not script).strip()
+        return [("(", ""), *spans, (")", "")] if _MATH_GROUP_OP.search(plain) else spans
 
-    def atom(depth: int) -> str:
+    def atom(depth: int) -> list[tuple[str, str]]:
         nonlocal pos
         token = tokens[pos]
         pos += 1
         if depth > 32:
             pos = len(tokens)
-            return "…"
+            return [("…", "")]
         if token == "{":
-            parts = []
+            parts: list[tuple[str, str]] = []
             while pos < len(tokens) and tokens[pos] != "}":
-                parts.append(atom(depth + 1))
+                parts.extend(atom(depth + 1))
             if pos < len(tokens):
                 pos += 1
-            return "".join(parts)
+            return parts
         if token in "$}":
-            return ""
+            return []
         if token in "_^":
             tag = "sub" if token == "_" else "sup"
             body = argument(depth + 1)
-            return f"<{tag}>{body}</{tag}>" if body else ""
+            return [(text, script or tag) for text, script in body if text]
         if not token.startswith("\\"):
-            return html.escape(token)
+            return [("  " if token == "&" and active else token, "")]
         command = token[1:]
         if command in {"frac", "dfrac", "tfrac"}:
             num, den = argument(depth + 1), argument(depth + 1)
-            return f"{factor(num)}/{factor(den)}" if num and den else num or den
+            return [*factor(num), ("/", ""), *factor(den)] if num and den else num or den
         if command == "sqrt":
-            return "√" + factor(argument(depth + 1))
+            return [("√", ""), *factor(argument(depth + 1))]
         if command in {"begin", "end"}:
-            argument(depth + 1)
-            return ""
+            raw = raw_argument()
+            name = raw.strip().removeprefix("{").removesuffix("}")
+            if name not in environments:
+                return [(token + raw, "")]
+            left, right = environments[name]
+            if command == "begin":
+                active.append(name)
+                if name in {"array", "alignedat"}:
+                    raw_argument("[")
+                    raw_argument()
+                return [(left, "")] if left else []
+            if active and active[-1] == name:
+                active.pop()
+            return [(right, "")] if right else []
         if command in _MATH_WRAPPERS or command in {"(", ")", "[", "]", "!"}:
             if command in {"left", "right"} and pos < len(tokens) and tokens[pos] == ".":
                 pos += 1
-            return ""
-        if command in {",", ";", ":", " ", "\\", "quad", "qquad"}:
-            return " "
-        return html.escape(_MATH_SYMBOLS.get(command) or command)
+            return []
+        if command == "\\":
+            if active:
+                raw_argument("[")
+                return [("; ", "")]
+            return [(" ", "")]
+        if command in {",", ";", ":", " ", "quad", "qquad"}:
+            return [(" ", "")]
+        if command in {"&", "%", "#", "_", "{", "}", "$", "|", ">", "<"}:
+            return [(command, "")]
+        if symbol := _MATH_SYMBOLS.get(command):
+            return [(symbol, "")]
+        # 未支持的命令保留反斜杠及其参数，避免破坏可读的 LaTeX。
+        args = []
+        while raw := raw_argument() or raw_argument("["):
+            args.append(raw)
+        return [(token + "".join(args), "")]
 
-    parts = []
+    parts: list[tuple[str, str]] = []
     while pos < len(tokens):
-        parts.append(atom(0))
-    return "".join(parts).strip()
+        parts.extend(atom(0))
+    return _merge_math_spans(parts)
+
+
+def latex_to_rich_text(latex: str) -> str:
+    """将没有原文坐标的简单公式降级为可读的 Unicode 和富文本上下标。"""
+    return "".join(f"<{script}>{text}</{script}>" if script else text for text, script in latex_to_math_spans(latex))
 
 
 def wants_indent(block: Block, segment: Segment, first: bool) -> bool:

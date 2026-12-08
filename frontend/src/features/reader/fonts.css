@@ -54,31 +54,38 @@
   font-display: swap;
 }
 
-.tblock {
+.tblock,
+.flow-doc {
   font-family: "Pdftr Times", "Nimbus Roman No9 L", "Times New Roman", "Liberation Serif", serif;
   font-weight: 400;
   /* 粗体必须使用字体族提供的真实字重，避免浏览器临时合成出不一致的字形。 */
   font-synthesis: none;
 }
-.tblock .zh {
-  font-family: "Pdftr Hei", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+.tblock .zh,
+.flow-doc .zh {
+  font-family: "Pdftr Song", "Source Han Serif CN", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif;
   font-weight: inherit;
   font-synthesis: none;
 }
-:root[data-reader-font="serif"] .tblock .zh {
-  font-family: "Pdftr Song", "Source Han Serif CN", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif;
-}
-.tblock.role-heading {
+.tblock.role-heading,
+.flow-doc .role-heading,
+.flow-doc .role-title {
   font-weight: 700;
   text-wrap: balance;
 }
 .tblock.role-heading .zh,
-.tblock .no .zh {
+.tblock .no .zh,
+.flow-doc .role-heading .zh,
+.flow-doc .role-title .zh,
+.flow-doc .no .zh {
   font-family: "Pdftr Hei", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", SimHei, sans-serif;
   font-weight: 700;
+  font-synthesis: none;
 }
-.tblock .no {
+.tblock .no,
+.flow-doc .no {
   font-weight: 700;
+  font-synthesis: none;
 }
 /* 排版规则（W3C《中文排版需求》）：正文与图注两端对齐（§6.2），段首缩进两字（§6.2.1.1）；与导出 PDF 一致 */
 .tblock.role-body,
@@ -95,10 +102,9 @@
   font-weight: 400;
   text-align: center;
 }
-/* 中文包装层必须继承 <b>，否则中文强调会被普通字重覆盖。 */
+/* 仅提升 <b> 字重，绝不给 .zh 设 font-family: inherit，否则粗体中文会错继承外层西文 Pdftr Times。 */
 .tblock b,
-.tblock b .zh {
-  font-family: inherit;
+.flow-doc b {
   font-weight: 700;
   font-synthesis: none;
 }

@@ -6,12 +6,13 @@ export type ThemePreference = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type DarkPaperMode = "night" | "dim";
 export type LightPaperMode = "white" | "gray" | "green";
-export type ReaderFontMode = "sans" | "serif";
 
 const KEY = "pdftr.theme.v1";
 const DARK_PAPER_KEY = "pdftr.dark_paper.v1";
 const LIGHT_PAPER_KEY = "pdftr.light_paper.v1";
-const READER_FONT_KEY = "pdftr.reader_font.v1";
+/** 保留旧键名仅作一次性升级提示判断与回滚兜底，严禁删除或改写该键原值。 */
+const LEGACY_READER_FONT_KEY = "pdftr.reader_font.v1";
+const SERIF_UNIFIED_NOTICE_KEY = "pdftr.notice.serif_unified.v1";
 const THEME_COLORS: Record<ResolvedTheme, string> = {
   light: "#eaeae3",
   dark: "#101113",
@@ -27,10 +28,6 @@ function isDarkPaperMode(value: unknown): value is DarkPaperMode {
 
 function isLightPaperMode(value: unknown): value is LightPaperMode {
   return value === "white" || value === "gray" || value === "green";
-}
-
-function isReaderFontMode(value: unknown): value is ReaderFontMode {
-  return value === "sans" || value === "serif";
 }
 
 function readStoredPreference(): ThemePreference {
@@ -49,9 +46,44 @@ function readStoredLightPaper(): LightPaperMode {
   return isLightPaperMode(raw) ? raw : "white";
 }
 
-function readStoredReaderFont(): ReaderFontMode {
-  const raw = readJSON<unknown>(READER_FONT_KEY, "sans");
-  return isReaderFontMode(raw) ? raw : "sans";
+function readRawLocalStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function canWriteLocalStorage(): boolean {
+  try {
+    const probe = "__pdftr_theme_probe__";
+    window.localStorage.setItem(probe, "1");
+    window.localStorage.removeItem(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let legacySansNoticeConsumed = false;
+
+/**
+ * 仅对历史显式保存过黑体偏好的老用户触发一次「已统一学术宋体」提示：
+ * - 核对现网 writeJSON 存盘格式 '"sans"'，并兼容裸值 "sans"；
+ * - 保留 pdftr.reader_font.v1 原值不删不改，方便需要时无损回滚；
+ * - 触发后落盘 pdftr.notice.serif_unified.v1，避免再次弹出。
+ */
+export function consumeLegacySansNotice(): boolean {
+  const legacy = readRawLocalStorage(LEGACY_READER_FONT_KEY);
+  if (legacy !== '"sans"' && legacy !== "sans") return false;
+  if (readRawLocalStorage(SERIF_UNIFIED_NOTICE_KEY) !== null) return false;
+  if (canWriteLocalStorage()) {
+    writeJSON(SERIF_UNIFIED_NOTICE_KEY, true);
+    return true;
+  }
+  if (legacySansNoticeConsumed) return false;
+  legacySansNoticeConsumed = true;
+  return true;
 }
 
 function systemPrefersDark(): boolean {
@@ -67,7 +99,6 @@ export function resolveTheme(preference: ThemePreference): ResolvedTheme {
 let preference: ThemePreference = readStoredPreference();
 let darkPaper: DarkPaperMode = readStoredDarkPaper();
 let lightPaper: LightPaperMode = readStoredLightPaper();
-let readerFont: ReaderFontMode = readStoredReaderFont();
 let initialized = false;
 const listeners = new Set<() => void>();
 
@@ -85,7 +116,7 @@ function applyTheme(next: ThemePreference): void {
   }
   root.dataset.darkPaper = darkPaper;
   root.dataset.lightPaper = lightPaper;
-  root.dataset.readerFont = readerFont;
+  delete root.dataset.readerFont;
   const resolved = resolveTheme(next);
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
   if (meta) {
@@ -102,7 +133,6 @@ export function initTheme(): void {
   preference = readStoredPreference();
   darkPaper = readStoredDarkPaper();
   lightPaper = readStoredLightPaper();
-  readerFont = readStoredReaderFont();
   applyTheme(preference);
   if (initialized || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
   initialized = true;
@@ -155,17 +185,8 @@ export function setLightPaperMode(next: LightPaperMode): void {
   notify();
 }
 
-export function setReaderFontMode(next: ReaderFontMode): void {
-  readerFont = next;
-  writeJSON(READER_FONT_KEY, next);
-  if (typeof document !== "undefined") {
-    document.documentElement.dataset.readerFont = next;
-  }
-  notify();
-}
-
 function getSnapshot(): string {
-  return `${preference}:${resolveTheme(preference)}:${darkPaper}:${lightPaper}:${readerFont}`;
+  return `${preference}:${resolveTheme(preference)}:${darkPaper}:${lightPaper}`;
 }
 
 export function useTheme(): {
@@ -173,12 +194,10 @@ export function useTheme(): {
   resolved: ResolvedTheme;
   darkPaper: DarkPaperMode;
   lightPaper: LightPaperMode;
-  readerFont: ReaderFontMode;
   toggle: () => void;
   setPreference: (next: ThemePreference) => void;
   setDarkPaper: (next: DarkPaperMode) => void;
   setLightPaper: (next: LightPaperMode) => void;
-  setReaderFont: (next: ReaderFontMode) => void;
   toggleDarkPaper: () => void;
 } {
   const snapshot = useSyncExternalStore(
@@ -187,26 +206,23 @@ export function useTheme(): {
       return () => listeners.delete(listener);
     },
     getSnapshot,
-    () => "system:light:night:white:sans",
+    () => "system:light:night:white",
   );
-  const [pref, resolved, dark, light, font] = snapshot.split(":") as [
+  const [pref, resolved, dark, light] = snapshot.split(":") as [
     ThemePreference,
     ResolvedTheme,
     DarkPaperMode,
     LightPaperMode,
-    ReaderFontMode,
   ];
   return {
     preference: pref,
     resolved,
     darkPaper: dark,
     lightPaper: light,
-    readerFont: font,
     toggle: toggleTheme,
     setPreference: setThemePreference,
     setDarkPaper: setDarkPaperMode,
     setLightPaper: setLightPaperMode,
-    setReaderFont: setReaderFontMode,
     toggleDarkPaper: toggleDarkPaperMode,
   };
 }

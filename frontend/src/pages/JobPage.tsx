@@ -16,7 +16,7 @@ import { DownloadMenu } from "@/features/export/DownloadMenu";
 import { TermsPanel } from "@/features/job-terms/TermsPanel";
 import { JobProgress } from "@/features/job-progress/JobProgress";
 import { DisplayMenu } from "@/features/reader/DisplayMenu";
-import { ReaderView, type LocatePage } from "@/features/reader/ReaderView";
+import { ReaderView, type LocatePage, type ReaderViewState } from "@/features/reader/ReaderView";
 import { RevisionList } from "@/features/revisions/RevisionList";
 import { SegmentEditor } from "@/features/segment-edit/SegmentEditor";
 import {
@@ -41,7 +41,7 @@ export function JobPage() {
   const { id = "" } = useParams();
   const location = useLocation();
   const outlet = useOutletContext<JobOutletContext | null>();
-  const { resolved: theme, lightPaper, darkPaper, readerFont, setPreference: setTheme, setLightPaper, setDarkPaper, setReaderFont } = useTheme();
+  const { resolved: theme, lightPaper, darkPaper, setPreference: setTheme, setLightPaper, setDarkPaper } = useTheme();
   const confirm = useConfirm();
   const [request, setLocateRequest] = useState<{ key: string; target: LocatePage } | null>(null);
   const { job, error, refresh } = useJob(id);
@@ -73,6 +73,36 @@ export function JobPage() {
   const [spot, setSpot] = useState<{ id: string; n: number; term?: { source: string; target: string } } | null>(null);
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set());
   const [revealKey, setRevealKey] = useState(0);
+  const [viewState, setViewState] = useState<ReaderViewState>({
+    mode: "both",
+    flowMode: "dual",
+    flowOrder: "target-first",
+    flowCardStyle: "card",
+    flowFontStep: 0,
+    flowAvailable: false,
+  });
+  const handleViewStateChange = useCallback((next: ReaderViewState) => {
+    setViewState((prev) =>
+      prev.mode === next.mode &&
+      prev.flowMode === next.flowMode &&
+      prev.flowOrder === next.flowOrder &&
+      prev.flowCardStyle === next.flowCardStyle &&
+      prev.flowFontStep === next.flowFontStep &&
+      prev.flowAvailable === next.flowAvailable
+        ? prev
+        : next,
+    );
+  }, []);
+  const refreshDocumentForMarkdown = useCallback(async (): Promise<string | null> => {
+    const queryKey = ["document", id, contentVersion] as const;
+    await qc.cancelQueries({ queryKey });
+    const fresh = await qc.fetchQuery({
+      queryKey,
+      queryFn: ({ signal }) => api.document(id, signal),
+      staleTime: 0,
+    });
+    return fresh.flow?.markdown_version ?? null;
+  }, [qc, id, contentVersion]);
   useEffect(() => {
     if (!showHistory && !showTerms && !focused) return;
     const onKey = (e: KeyboardEvent) => {
@@ -163,14 +193,25 @@ export function JobPage() {
   };
 
   const onChange = (seg: SegmentData) => {
-    qc.setQueryData<DocumentData>(["document", id, contentVersion], (d) => (d ? withSegment(d, seg) : d));
+    const queryKey = ["document", id, contentVersion] as const;
+    void qc.cancelQueries({ queryKey });
+    qc.setQueryData<DocumentData>(queryKey, (d) => (d ? withSegment(d, seg) : d));
+    void qc.invalidateQueries({ queryKey });
     void qc.invalidateQueries({ queryKey: ["revisions", id, contentVersion] });
     // 重翻会更新任务费用，编辑或重翻结束后立即刷新任务摘要，顶部费用与保留时间保持同步。
     refresh();
   };
   const onRevert = async (rev: Revision) => onChange(await api.revert(rev.id));
-  const onRestore = async (rev: Revision, target: string) => onChange(await api.editSegment(rev.segment_id, target));
+  const onRestore = async (rev: Revision, target: string, formulas?: Record<string, string>) =>
+    onChange(await api.editSegment(rev.segment_id, target, undefined, formulas));
   const currentTargets = Object.fromEntries(doc.segments.map((s) => [s.id, s.target] as const));
+  const currentFormulas = Object.fromEntries(
+    doc.segments.map((s) => [
+      s.id,
+      Object.fromEntries(Object.entries(s.formulas).map(([k, v]) => [k, v.latex] as const)),
+    ]),
+  );
+  const flowAvailable = Boolean(doc.flow && (doc.flow.front_matter.length > 0 || doc.flow.nodes.length > 0));
   const guardDirty = (action: () => void) => {
     if (!editorDirtyRef.current) {
       action();
@@ -379,12 +420,14 @@ export function JobPage() {
           spot={spot}
           marked={marked}
           rightPanelOpen={rightPanelOpen}
+          onViewStateChange={handleViewStateChange}
           actions={
             <>
               <button
                 type="button"
                 className={showTerms ? "quiet toolbar-btn on" : "quiet toolbar-btn"}
                 ref={termsButton}
+                aria-label="术语"
                 aria-pressed={showTerms}
                 onClick={() => {
                   guardDirty(() => {
@@ -408,13 +451,14 @@ export function JobPage() {
                   <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
                   <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
                 </svg>
-                <span>术语</span>
+                <span className="toolbar-btn-label">术语</span>
               </button>
               {!isDemo && (
                 <button
                   type="button"
                   className={showHistory ? "quiet toolbar-btn on" : "quiet toolbar-btn"}
                   ref={historyButton}
+                  aria-label={changes > 0 ? `修改记录 ${changes}` : "修改记录"}
                   aria-pressed={showHistory}
                   onClick={() => {
                     guardDirty(() => {
@@ -431,9 +475,10 @@ export function JobPage() {
                     <polyline points="1 4 1 10 7 10" />
                     <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
                   </svg>
-                  <span>
-                    <span className="wide-only">修改</span>记录{changes > 0 && <span className="num"> {changes}</span>}
+                  <span className="toolbar-btn-label">
+                    <span className="wide-only">修改</span>记录
                   </span>
+                  {changes > 0 && <span className="num">{changes}</span>}
                 </button>
               )}
               {!readOnly && publishedCount < job.page_count && (
@@ -447,15 +492,22 @@ export function JobPage() {
                 lightPaper={lightPaper}
                 darkPaper={darkPaper}
                 side={translationSide}
-                readerFont={readerFont}
                 onThemeChange={setTheme}
                 onLightPaperChange={setLightPaper}
                 onDarkPaperChange={setDarkPaper}
                 onSideChange={(nextSide) => savePrefs({ translationSide: nextSide })}
-                onReaderFontChange={setReaderFont}
                 onOpenSettings={outlet?.openSettings}
               />
-              <DownloadMenu jobId={id} contentVersion={contentVersion} onLocatePage={showPage} />
+              <DownloadMenu
+                jobId={id}
+                contentVersion={contentVersion}
+                onLocatePage={showPage}
+                inFlowView={viewState.mode === "flow"}
+                flowAvailable={flowAvailable}
+                defaultMarkdownMode={viewState.flowMode === "mono" ? "mono" : "dual"}
+                markdownVersion={doc.flow?.markdown_version ?? null}
+                onRefreshDocument={refreshDocumentForMarkdown}
+              />
             </>
           }
         />
@@ -474,6 +526,7 @@ export function JobPage() {
               revisions={revisions}
               labels={labels}
               currentTargets={currentTargets}
+              currentFormulas={currentFormulas}
               onRevert={onRevert}
               onRestore={onRestore}
               onOpen={reveal}
@@ -542,6 +595,7 @@ export function JobPage() {
               <RevisionList
                 revisions={revisions.filter((r) => r.segment_id === segment.id)}
                 currentTargets={currentTargets}
+                currentFormulas={currentFormulas}
                 onRevert={onRevert}
                 onRestore={onRestore}
                 readOnly={readOnly}

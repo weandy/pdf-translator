@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { initTheme, setLightPaperMode, setReaderFontMode, setThemePreference, toggleDarkPaperMode, toggleTheme } from "./theme";
+import {
+  consumeLegacySansNotice,
+  initTheme,
+  setLightPaperMode,
+  setThemePreference,
+  toggleDarkPaperMode,
+  toggleTheme,
+} from "./theme";
 
 describe("主题切换", () => {
   beforeEach(() => {
@@ -13,11 +20,11 @@ describe("主题切换", () => {
     initTheme();
   });
 
-  it("默认跟随系统，深色纸面为暗夜黑底、浅色纸面为原白纸、阅读字体为清晰黑体", () => {
+  it("默认跟随系统，深色纸面为暗夜黑底、浅色纸面为原白纸，且不再写入 data-reader-font", () => {
     expect(document.documentElement.dataset.theme).toBeUndefined();
     expect(document.documentElement.dataset.darkPaper).toBe("night");
     expect(document.documentElement.dataset.lightPaper).toBe("white");
-    expect(document.documentElement.dataset.readerFont).toBe("sans");
+    expect(document.documentElement.dataset.readerFont).toBeUndefined();
   });
 
   it("切换明暗主题时同步写入 data-theme 并持久化到本地", () => {
@@ -59,13 +66,30 @@ describe("主题切换", () => {
     expect(document.documentElement.dataset.lightPaper).toBe("gray");
   });
 
-  it("支持阅读字体在清晰黑体与印刷宋体之间切换并持久化", () => {
-    setReaderFontMode("serif");
-    expect(document.documentElement.dataset.readerFont).toBe("serif");
-    expect(JSON.parse(window.localStorage.getItem("pdftr.reader_font.v1") ?? "null")).toBe("serif");
+  it("全端统一宋体后：仅对显式保存 sans 的老用户触发一次提示，且保留原键不删", () => {
+    // 新用户未设置过旧键，不触发且不落盘
+    expect(consumeLegacySansNotice()).toBe(false);
+    expect(window.localStorage.getItem("pdftr.notice.serif_unified.v1")).toBeNull();
 
-    setReaderFontMode("sans");
-    expect(document.documentElement.dataset.readerFont).toBe("sans");
-    expect(JSON.parse(window.localStorage.getItem("pdftr.reader_font.v1") ?? "null")).toBe("sans");
+    // 已切过 serif 的老用户不触发
+    window.localStorage.setItem("pdftr.reader_font.v1", JSON.stringify("serif"));
+    expect(consumeLegacySansNotice()).toBe(false);
+    expect(window.localStorage.getItem("pdftr.reader_font.v1")).toBe('"serif"');
+
+    // 现网 JSON 格式 '"sans"' 仅触发一次，原键原值保留
+    window.localStorage.setItem("pdftr.reader_font.v1", JSON.stringify("sans"));
+    initTheme();
+    expect(document.documentElement.dataset.readerFont).toBeUndefined();
+    expect(consumeLegacySansNotice()).toBe(true);
+    expect(window.localStorage.getItem("pdftr.reader_font.v1")).toBe('"sans"');
+    expect(window.localStorage.getItem("pdftr.notice.serif_unified.v1")).toBe("true");
+    expect(consumeLegacySansNotice()).toBe(false);
+
+    // 兼容裸值 "sans"
+    window.localStorage.clear();
+    window.localStorage.setItem("pdftr.reader_font.v1", "sans");
+    expect(consumeLegacySansNotice()).toBe(true);
+    expect(window.localStorage.getItem("pdftr.reader_font.v1")).toBe("sans");
+    expect(consumeLegacySansNotice()).toBe(false);
   });
 });

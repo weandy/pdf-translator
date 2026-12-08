@@ -63,6 +63,7 @@ vi.mock("@/features/reader/ReaderView", () => ({
     editingOpen,
     onSelectSegment,
     onEditSegment,
+    onViewStateChange,
   }: ComponentProps<typeof ReaderView>) => (
     <div
       data-spot={spot?.id}
@@ -74,6 +75,24 @@ vi.mock("@/features/reader/ReaderView", () => ({
     >
       {heading}
       <p>阅读器</p>
+      {onViewStateChange && (
+        <button
+          type="button"
+          data-testid="mock-flow-source"
+          onClick={() =>
+            onViewStateChange({
+              mode: "flow",
+              flowMode: "source",
+              flowOrder: "target-first",
+              flowCardStyle: "card",
+              flowFontStep: 0,
+              flowAvailable: true,
+            })
+          }
+        >
+          切逐段仅原文
+        </button>
+      )}
       {onSelectSegment && (
         <button type="button" data-testid="mock-click-first" onClick={() => onSelectSegment("first")}>
           单击首段
@@ -190,7 +209,7 @@ describe("任务完成后的阅读数据等待", () => {
     const reader = host.querySelector("[data-pdf]");
     expect(reader?.getAttribute("data-pdf")).toContain("?v=1");
     expect(host.textContent).toContain("仅翻译了 1/3 页");
-    await click("下载 PDF");
+    await click("导出");
     expect(document.querySelector(".download-menu[role=menu]")).not.toBeNull();
     currentJob = { ...prior, active_expansion: op };
     await render();
@@ -261,14 +280,14 @@ describe("任务完成后的阅读数据等待", () => {
     expect(document).toHaveBeenCalledTimes(2);
   });
 
-  it("阅读数据就绪后直接展示阅读器，仅保留工具栏中的下载入口", async () => {
+  it("阅读数据就绪后直接展示阅读器，仅保留工具栏中的导出入口", async () => {
     const doc: DocumentData = { job, title: "合成文档", pages: [], segments: [], links: [], outline: [] };
     client.setQueryData(["document", "synthetic", 1], doc);
     vi.spyOn(api, "document").mockResolvedValue(doc);
     await render();
     expect(host.textContent).toContain("阅读器");
     expect(host.textContent).not.toContain("已翻译 0/0 段");
-    expect(host.textContent).toContain("下载 PDF");
+    expect(host.textContent).toContain("导出");
     expect(host.textContent).not.toContain("开始阅读");
     expect(host.querySelector(".completion-bar")).toBeNull();
   });
@@ -291,7 +310,12 @@ describe("任务完成后的阅读数据等待", () => {
 
   it("中间段重翻成功后更新数量，保留当前译文，继续检查时不跳过后一段", async () => {
     const doc = await renderFailed();
-    vi.spyOn(api, "retranslate").mockResolvedValue({ ...doc.segments[1]!, target: "合成译文", status: "done", applied: true, notice: "" });
+    const updatedSeg = { ...doc.segments[1]!, target: "合成译文", status: "done" as const, applied: true, notice: "" };
+    vi.spyOn(api, "retranslate").mockResolvedValue(updatedSeg);
+    vi.spyOn(api, "document").mockResolvedValue({
+      ...doc,
+      segments: doc.segments.map((s) => (s.id === updatedSeg.id ? updatedSeg : s)),
+    });
     await click("3 段未完成翻译 · 点击定位");
     await click("下一处");
     await click("重翻");
@@ -308,7 +332,7 @@ describe("任务完成后的阅读数据等待", () => {
     const doc = failedDoc();
     doc.segments = doc.segments.slice(0, 1);
     client.setQueryData(["document", "synthetic", 1], doc);
-    vi.spyOn(api, "document").mockResolvedValue(doc);
+    const docSpy = vi.spyOn(api, "document").mockResolvedValue(doc);
     const retranslate = vi.spyOn(api, "retranslate").mockRejectedValueOnce(new Error("合成服务失败"));
     await render();
     await click("1 段未完成翻译 · 点击定位");
@@ -316,7 +340,9 @@ describe("任务完成后的阅读数据等待", () => {
     await click("重翻");
     expect(host.textContent).toContain("合成服务失败");
     expect(host.textContent).toContain("待处理 1 / 1");
-    retranslate.mockResolvedValue({ ...doc.segments[0]!, target: "合成译文", status: "done", applied: true, notice: "" });
+    const fixedSeg = { ...doc.segments[0]!, target: "合成译文", status: "done" as const, applied: true, notice: "" };
+    retranslate.mockResolvedValue(fixedSeg);
+    docSpy.mockResolvedValue({ ...doc, segments: [fixedSeg] });
     await click("重翻");
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(host.textContent).not.toContain("未完成翻译");
@@ -399,8 +425,151 @@ describe("任务完成后的阅读数据等待", () => {
     expect(host.textContent).toContain("上传我的论文可逐段编辑");
     expect(host.textContent).not.toContain("修改记录");
     expect(host.textContent).toContain("术语");
-    expect(host.textContent).toContain("下载 PDF");
+    expect(host.textContent).toContain("导出");
     expect(host.querySelector('[data-editable="false"]')).not.toBeNull();
     expect(host.querySelector('[aria-label="段落编辑"]')).toBeNull();
+  });
+
+  it("编辑保存触发 §2.3 闭环：先置空 markdown_version 与局部 target_render_key 并刷新 /document", async () => {
+    const base = failedDoc();
+    base.segments[0] = {
+      ...base.segments[0]!,
+      target: "旧译文",
+      status: "done",
+    };
+    base.flow = {
+      content_version: 1,
+      text_protocol: "flow-text-v1",
+      markdown_version: "1111222233334444",
+      translated_pages: [0],
+      front_matter: [],
+      nodes: [
+        {
+          kind: "segment",
+          id: "s-first",
+          segment_id: "first",
+          page: 0,
+          role: "paragraph",
+          level: null,
+          source_render_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          target_render_key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          links: [],
+        },
+      ],
+      outline_targets: [],
+    };
+    client.setQueryData(["document", "synthetic", 1], base);
+    let resolveRefetch!: (doc: DocumentData) => void;
+    const docSpy = vi.spyOn(api, "document").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRefetch = resolve;
+        }),
+    );
+    vi.spyOn(api, "editSegment").mockResolvedValue({
+      ...base.segments[0]!,
+      target: "新译文",
+      status: "edited",
+    });
+
+    await render();
+    await click("校对首段");
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="译文"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(textarea, "新译文");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("保存修改");
+
+    // 刷新完成前立即乐观置空 markdown_version 与受影响节点的 target_render_key
+    const optimistic = client.getQueryData<DocumentData>(["document", "synthetic", 1]);
+    expect(optimistic?.flow?.markdown_version).toBeNull();
+    const firstNode = optimistic?.flow?.nodes[0];
+    expect(firstNode?.kind === "segment" && firstNode.target_render_key).toBeNull();
+    expect(docSpy).toHaveBeenCalled();
+
+    // 新快照到达后原子换回最新 render_key 与 markdown_version
+    const refreshedDoc: DocumentData = {
+      ...base,
+      segments: [{ ...base.segments[0]!, target: "新译文", status: "edited" }, ...base.segments.slice(1)],
+      flow: {
+        ...base.flow,
+        markdown_version: "5555666677778888",
+        nodes: [
+          {
+            kind: "segment",
+            id: "s-first",
+            segment_id: "first",
+            page: 0,
+            role: "paragraph",
+            level: null,
+            source_render_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            target_render_key: "cccccccccccccccccccccccccccccccc",
+            links: [],
+          },
+        ],
+      },
+    };
+    await act(async () => {
+      resolveRefetch(refreshedDoc);
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const finalDoc = client.getQueryData<DocumentData>(["document", "synthetic", 1]);
+    expect(finalDoc?.flow?.markdown_version).toBe("5555666677778888");
+    const finalNode = finalDoc?.flow?.nodes[0];
+    expect(finalNode?.kind === "segment" && finalNode.target_render_key).toBe("cccccccccccccccccccccccccccccccc");
+  });
+
+  it("逐段仅原文模式下导出默认回落双语，且显示与设置菜单不含 A-/A+ 控件", async () => {
+    const doc = failedDoc();
+    doc.flow = {
+      content_version: 1,
+      text_protocol: "flow-text-v1",
+      markdown_version: "1111222233334444",
+      translated_pages: [0],
+      front_matter: [],
+      nodes: [
+        {
+          kind: "segment",
+          id: "s-first",
+          segment_id: "first",
+          page: 0,
+          role: "paragraph",
+          level: null,
+          source_render_key: null,
+          target_render_key: null,
+          links: [],
+        },
+      ],
+      outline_targets: [],
+    };
+    client.setQueryData(["document", "synthetic", 1], doc);
+    vi.spyOn(api, "document").mockResolvedValue(doc);
+    vi.spyOn(api, "flowMarkdown").mockResolvedValue("# 合成内容\n");
+    await render();
+
+    // 切到逐段 source 模式
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="mock-flow-source"]')?.click();
+    });
+
+    // 打开显示与设置菜单：不含 A- / A+ / Aa
+    const displayBtn = host.querySelector<HTMLButtonElement>('button[aria-label="显示与设置"]')!;
+    await act(async () => displayBtn.click());
+    const displayMenu = document.querySelector<HTMLDivElement>(".display-menu")!;
+    expect(displayMenu).not.toBeNull();
+    expect(displayMenu.textContent).not.toContain("A-");
+    expect(displayMenu.textContent).not.toContain("A+");
+    expect(displayMenu.textContent).not.toContain("Aa");
+
+    // 打开导出菜单：Markdown 快捷复制默认语言仍回落为「双语」，并含逐段精读网页（.html）
+    await click("导出");
+    const menu = document.querySelector<HTMLDivElement>('.download-menu[role="menu"]')!;
+    const dualBtn = [...menu.querySelectorAll<HTMLButtonElement>(".download-menu-copy-head button")].find(
+      (b) => b.textContent === "双语",
+    )!;
+    expect(dualBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(menu.textContent).toContain("逐段精读网页（.html）");
   });
 });

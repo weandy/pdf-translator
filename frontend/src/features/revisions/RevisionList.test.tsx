@@ -150,4 +150,72 @@ describe("修改记录的变化展示", () => {
     await act(async () => redoBtn.click());
     expect(onRestore).toHaveBeenCalledWith(undo, "版本二");
   });
+
+  it("支持公式 diff（KaTeX 视觉对比 + LaTeX 源码差异）、仅改公式摘要、历史未记录提示及恢复透传 formulas", async () => {
+    const onRestore = vi.fn().mockResolvedValue(undefined);
+    const formulaOnlyRev = revision({
+      id: 10,
+      action: "edit",
+      before: "能量为 <m1/> 且满足 <m2/>。",
+      after: "能量为 <m1/> 且满足 <m2/>。",
+      before_formulas: { m1: "E=mc", m2: "a+b" },
+      after_formulas: { m1: "E=mc^2", m2: "a+b" },
+      reverted_by: 11,
+    });
+    const undoFormulaRev = revision({
+      id: 11,
+      action: "revert",
+      reverts: 10,
+      before: "能量为 <m1/> 且满足 <m2/>。",
+      after: "能量为 <m1/> 且满足 <m2/>。",
+      before_formulas: { m1: "E=mc^2", m2: "a+b" },
+      after_formulas: { m1: "E=mc", m2: "a+b" },
+      reverted_by: null,
+    });
+    const legacyRev = revision({
+      id: 1,
+      before: "含公式 <m1/> 的旧记录",
+      after: "修改后 <m1/> 的旧记录",
+      before_formulas: null,
+      after_formulas: null,
+    });
+
+    await act(async () =>
+      root.render(
+        <ConfirmProvider>
+          <RevisionList
+            revisions={[legacyRev, formulaOnlyRev, undoFormulaRev]}
+            currentTargets={{ synthetic: "能量为 <m1/> 且满足 <m2/>。" }}
+            currentFormulas={{ synthetic: { m1: "E=mc", m2: "a+b" } }}
+            onRevert={vi.fn().mockResolvedValue(undefined)}
+            onRestore={onRestore}
+          />
+        </ConfirmProvider>,
+      ),
+    );
+
+    // 仅改公式时摘要展示「修改了 1 处公式」并渲染 KaTeX 与 LaTeX diff
+    expect(host.textContent).toContain("修改了 1 处公式");
+    expect(host.querySelectorAll(".revision-formula-katex").length).toBeGreaterThanOrEqual(2);
+    expect(host.querySelector('[aria-label="公式 1 LaTeX 差异"]')?.textContent).toContain("^2");
+    // 旧记录 null 清晰标注「历史公式未记录」
+    expect(host.textContent).toContain("历史公式未记录");
+
+    // 文本相同但公式不同，允许点击「恢复此版本」与「撤销撤回」并透传对应 formulas
+    const restoreBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "恢复此版本")!;
+    expect(restoreBtn).toBeDefined();
+    await act(async () => restoreBtn.click());
+    expect(onRestore).toHaveBeenCalledWith(formulaOnlyRev, "能量为 <m1/> 且满足 <m2/>。", {
+      m1: "E=mc^2",
+      m2: "a+b",
+    });
+
+    const redoBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "撤销撤回")!;
+    expect(redoBtn).toBeDefined();
+    await act(async () => redoBtn.click());
+    expect(onRestore).toHaveBeenCalledWith(undoFormulaRev, "能量为 <m1/> 且满足 <m2/>。", {
+      m1: "E=mc^2",
+      m2: "a+b",
+    });
+  });
 });

@@ -647,8 +647,8 @@ def test_fusion_checks_column_barrier_after_relocating_lines(kind: BlockType) ->
 
 
 def test_cite_links_match_explicit_chinese_and_english_prefixes_only():
-    assert LINKS_VERSION == 14
-    assert EXPORT_CACHE_VERSION == 35
+    assert LINKS_VERSION == 15
+    assert EXPORT_CACHE_VERSION == 37
 
     def cite(anchor: str, x: float) -> PdfLink:
         return PdfLink(

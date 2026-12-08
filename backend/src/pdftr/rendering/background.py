@@ -4,6 +4,7 @@
 图片、表格线、独立公式、页眉页码都保留。阅读器在背景页上叠加译文。
 """
 
+import math
 from collections import Counter, defaultdict, deque
 from collections.abc import Collection, Iterable, Sequence
 from math import ceil, floor
@@ -677,6 +678,7 @@ def crop_block_png(
     zoom: float = 3.0,
     pad: float = 3.0,
     max_side: int = 3200,
+    max_pixels: int = 4_000_000,
 ) -> bytes:
     """按 MinerU 解析坐标从原版矢量 PDF 高清裁剪图表/表格为白底无损 PNG，供阅读器一键复制与保存。"""
     with pymupdf.open(pdf) as doc:
@@ -686,7 +688,12 @@ def crop_block_png(
         clip = pymupdf.Rect(bbox.x0 - pad, bbox.y0 - pad, bbox.x1 + pad, bbox.y1 + pad) & p.rect
         if clip.is_empty or clip.width < 1 or clip.height < 1:
             return b""
-        safe_zoom = min(zoom, max_side / max(clip.width, clip.height))
+        # 对齐像素网格后每个维度最多多出两个像素，先限制 Pixmap 的实际分配量。
+        w, h = clip.width, clip.height
+        budget = max_pixels - 4
+        border = 2 * (w + h)
+        area_zoom = 2 * budget / (border + math.sqrt(border * border + 4 * w * h * budget))
+        safe_zoom = min(zoom, (max_side - 2) / max(w, h), area_zoom)
         pix = p.get_pixmap(
             matrix=pymupdf.Matrix(safe_zoom, safe_zoom), clip=clip, colorspace=pymupdf.csRGB, alpha=False
         )

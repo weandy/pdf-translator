@@ -38,6 +38,7 @@ from pdftr.glossary.matcher import TermMatcher, TermSelection
 from pdftr.glossary.normalize import normalize_terms
 from pdftr.parsing.mineru_plan import preview_requested_pages
 from pdftr.parsing.port import LayoutCache, LayoutParser, ParseError, ParseProgress
+from pdftr.pipeline.crops import CropService
 from pdftr.pipeline.events import EventBus
 from pdftr.pipeline.memory import release_memory
 from pdftr.pipeline.secrets import Secrets, SecretStore
@@ -116,6 +117,7 @@ class PipelineDeps:
     llm_concurrency: int = 0  # 0 = 按服务商自动选择（translation.service.default_concurrency）
     price_overrides_loader: PriceOverridesLoader | None = None
     protected_job_ids_loader: ProtectedJobIdsLoader | None = None
+    crops: CropService | None = None
 
 
 # 阶段的中文名（错误说明里用，与前端 STAGE_LABELS 一致）
@@ -296,6 +298,7 @@ class ExportResult(NamedTuple):
 class Pipeline:
     def __init__(self, deps: PipelineDeps) -> None:
         self.deps = deps
+        self.crops = deps.crops or CropService()
         # 解析可以几篇同时进行；免费任务在解析阶段额外受软上限约束，至少给自备 Key 留 1 席；
         # 对齐与生成背景页用 PyMuPDF，耗内存，一次一篇；
         # 术语抽取与翻译按通道独立排队（byok_llm / free_llm），避免免费队列卡死自备 Key
@@ -637,8 +640,8 @@ class Pipeline:
             )
 
     def pending_work_count(self) -> int:
-        """停机时还需等待的流水线任务与导出。"""
-        return self.active_count() + sum(not task.done() for task in self._exports.values())
+        """停机时还需等待的流水线任务、导出和裁图。"""
+        return self.active_count() + sum(not task.done() for task in self._exports.values()) + len(self.crops.futures())
 
     def begin_mutation(self, job_id: str) -> bool:
         """占用一个任务的用户修改槽，避免两个请求同时覆盖段落或修改记录。"""
@@ -671,12 +674,15 @@ class Pipeline:
                 self.deps.store.save_job(job)
 
     async def wait_all(self, timeout: float | None = None) -> bool:
-        """等待在途的翻译和导出，超时返回 False。"""
+        """等待在途的翻译、导出和裁图，超时返回 False。"""
+        crops = [asyncio.wrap_future(future) for future in self.crops.futures()]
+        for crop in crops:
+            crop.add_done_callback(lambda item: item.exception() if not item.cancelled() else None)
         with self._state_guard:
             tasks = [*self._tasks.values(), *(task for _, task in self._expansions.values()), *self._exports.values()]
-        if not tasks:
+        if not (tasks or crops):
             return True
-        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        _, pending = await asyncio.wait([*tasks, *crops], timeout=timeout)
         return not pending
 
     # ---- 执行 ----

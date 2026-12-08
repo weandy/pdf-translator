@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from "react";
 
-import { exportUrl, type ExportMode } from "@/shared/api/client";
+import { exportUrl, type ExportFormat, type ExportMode } from "@/shared/api/client";
 
 import { downloadNative, preparePdfExport } from "./prepareExport";
 
@@ -10,6 +10,7 @@ interface Props {
   jobId: string;
   mode: ExportMode;
   side?: "left" | "right";
+  format?: ExportFormat;
   children: ReactNode;
   role?: "menuitem";
   className?: string;
@@ -20,15 +21,27 @@ interface Props {
   onPreparingChange?: (preparing: boolean) => void;
 }
 
-/** 先准备服务端 PDF，再启动浏览器下载，避免慢生成时用户重复点击。 */
+/** 先准备服务端导出文件（原版式 PDF / 重排 PDF / 精读网页 / Markdown / 含图 ZIP），再启动浏览器下载，避免慢生成时用户重复点击。 */
 export function ExportDownloadLink(props: Props) {
-  return <DownloadLink key={`${props.jobId}:${props.mode}:${props.side ?? "right"}`} {...props} />;
+  return (
+    <DownloadLink
+      key={`${props.jobId}:${props.format ?? "pdf"}:${props.mode}:${props.side ?? "right"}`}
+      {...props}
+    />
+  );
+}
+
+function preparingMessage(format: ExportFormat | undefined): string {
+  if (format === "html") return "正在准备精读网页…";
+  if (format === "markdown" || format === "markdown_zip") return "正在准备 Markdown…";
+  return "正在准备 PDF…";
 }
 
 function DownloadLink({
   jobId,
   mode,
   side = "right",
+  format,
   children,
   role,
   className,
@@ -49,10 +62,13 @@ function DownloadLink({
   const preparing = feedback.state === "preparing";
   const blocked = disabled || preparing;
 
-  useEffect(() => () => {
-    active.current?.abort();
-    releasePreparing.current?.();
-  }, []);
+  useEffect(
+    () => () => {
+      active.current?.abort();
+      releasePreparing.current?.();
+    },
+    [],
+  );
 
   const report = (state: ExportDownloadState, message = "", pages: number[] = []) => {
     setFeedback({ state, message, pages });
@@ -63,7 +79,6 @@ function DownloadLink({
     event.preventDefault();
     if (blocked || releasePreparing.current) return;
 
-    // 同步加锁，避免界面重新渲染前的点击重复提交；卸载时释放上层格式选择。
     const controller = new AbortController();
     active.current = controller;
     const release = () => {
@@ -75,14 +90,22 @@ function DownloadLink({
     };
     releasePreparing.current = release;
     onPreparingChange?.(true);
-    report("preparing");
+    report("preparing", preparingMessage(format));
     try {
-      const prepared = await preparePdfExport({ jobId, mode, side }, controller.signal);
+      const prepared = await preparePdfExport({ jobId, mode, side, format }, controller.signal);
       controller.signal.throwIfAborted();
       downloadNative(prepared.download_url, prepared.filename);
       report("started", "", prepared.overflow_pages ?? []);
     } catch (cause) {
-      if (!controller.signal.aborted) report("error", cause instanceof Error ? cause.message : "PDF 准备失败，请重试");
+      if (!controller.signal.aborted) {
+        const fallback =
+          format === "html"
+            ? "精读网页准备失败，请重试"
+            : format === "markdown" || format === "markdown_zip"
+              ? "Markdown 准备失败，请重试"
+              : "PDF 准备失败，请重试";
+        report("error", cause instanceof Error ? cause.message : fallback);
+      }
     } finally {
       release();
     }
@@ -93,7 +116,7 @@ function DownloadLink({
       <a
         role={role}
         className={`${className ?? ""}${blocked ? " disabled" : ""}`}
-        href={exportUrl(jobId, mode, side)}
+        href={exportUrl(jobId, mode, side, format)}
         download
         aria-busy={preparing}
         aria-disabled={blocked || undefined}
@@ -122,7 +145,7 @@ export function ExportDownloadStatus({
 }) {
   const statusText = {
     idle: "",
-    preparing: "正在准备 PDF…",
+    preparing: message || "正在准备 PDF…",
     started: message || "已开始下载",
     error: message || "下载失败，请重试",
   }[state];
@@ -137,9 +160,14 @@ export function ExportDownloadStatus({
       {statusText}
       {state === "started" && pages.length > 0 && (
         <span>
-          ，第 {pages.slice(0, 8).map((page, index) => (
-            <span key={page}>{index > 0 && "、"}{renderOverflowPage?.(page) ?? page}</span>
-          ))} 页{pages.length > 8 && `等共 ${pages.length} 页`}部分译文未写入 PDF
+          ，第{" "}
+          {pages.slice(0, 8).map((page, index) => (
+            <span key={page}>
+              {index > 0 && "、"}
+              {renderOverflowPage?.(page) ?? page}
+            </span>
+          ))}{" "}
+          页{pages.length > 8 && `等共 ${pages.length} 页`}部分译文未写入 PDF
         </span>
       )}
     </small>

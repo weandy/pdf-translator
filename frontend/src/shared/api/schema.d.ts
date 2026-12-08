@@ -201,6 +201,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/jobs/{job_id}/flow/markdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Flow Markdown */
+        get: operations["flow_markdown_api_jobs__job_id__flow_markdown_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/jobs/{job_id}/files/{name}": {
         parameters: {
             query?: never;
@@ -1399,6 +1416,7 @@ export interface components {
              * @default []
              */
             outline: components["schemas"]["OutlineOut"][];
+            flow?: components["schemas"]["FlowDocumentOut"] | null;
         };
         /** EditIn */
         EditIn: {
@@ -1415,6 +1433,11 @@ export interface components {
             name: string;
             /** Status */
             status: string;
+            /** Detail */
+            detail: string;
+        };
+        /** ErrorOut */
+        ErrorOut: {
             /** Detail */
             detail: string;
         };
@@ -1544,6 +1567,157 @@ export interface components {
              * @default
              */
             detail: string;
+        };
+        /** FlowDocumentOut */
+        FlowDocumentOut: {
+            /** Content Version */
+            content_version: number;
+            /**
+             * Text Protocol
+             * @default flow-text-v1
+             * @constant
+             */
+            text_protocol: "flow-text-v1";
+            /** Markdown Version */
+            markdown_version?: string | null;
+            /** Translated Pages */
+            translated_pages: number[];
+            /** Front Matter */
+            front_matter: (components["schemas"]["FlowSegmentNodeOut"] | components["schemas"]["FlowTextNodeOut"] | components["schemas"]["FlowMediaNodeOut"] | components["schemas"]["FlowPageGapNodeOut"])[];
+            /** Nodes */
+            nodes: (components["schemas"]["FlowSegmentNodeOut"] | components["schemas"]["FlowTextNodeOut"] | components["schemas"]["FlowMediaNodeOut"] | components["schemas"]["FlowPageGapNodeOut"])[];
+            /** Outline Targets */
+            outline_targets: (string | null)[];
+        };
+        /** FlowLinkOut */
+        FlowLinkOut: {
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "source" | "target";
+            /** Source Block Id */
+            source_block_id: string;
+            /** From Cp */
+            from_cp: number;
+            /** To Cp */
+            to_cp: number;
+            /** Render Key */
+            render_key: string;
+            /** Uri */
+            uri?: string | null;
+            /** Dest Page */
+            dest_page?: number | null;
+            /** Dest Y */
+            dest_y?: number | null;
+            /** Dest Block Id */
+            dest_block_id?: string | null;
+            /** Dest Node Id */
+            dest_node_id?: string | null;
+        };
+        /** FlowMediaNodeOut */
+        FlowMediaNodeOut: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "media";
+            /** Id */
+            id: string;
+            /** Page */
+            page: number;
+            /** Block Id */
+            block_id: string;
+            /**
+             * Media Type
+             * @enum {string}
+             */
+            media_type: "figure" | "table" | "formula" | "code";
+            /** Raw Text */
+            raw_text: string | null;
+            /** Latex */
+            latex: string | null;
+            /** Formula Number */
+            formula_number?: string | null;
+            /** Before */
+            before: (components["schemas"]["FlowSegmentNodeOut"] | components["schemas"]["FlowTextNodeOut"])[];
+            /** After */
+            after: (components["schemas"]["FlowSegmentNodeOut"] | components["schemas"]["FlowTextNodeOut"])[];
+        };
+        /** FlowPageGapNodeOut */
+        FlowPageGapNodeOut: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "page_gap";
+            /** Id */
+            id: string;
+            /** Page */
+            page: number;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "not_published" | "missing_layout" | "unreadable" | "empty";
+        };
+        /** FlowSegmentNodeOut */
+        FlowSegmentNodeOut: {
+            /** Id */
+            id: string;
+            /** Page */
+            page: number;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "title" | "heading" | "paragraph" | "caption" | "footnote" | "reference";
+            /** Level */
+            level: (0 | 1 | 2 | 3 | 4) | null;
+            /** Source Render Key */
+            source_render_key: string | null;
+            /** Links */
+            links: components["schemas"]["FlowLinkOut"][];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "segment";
+            /** Segment Id */
+            segment_id: string;
+            /** Target Render Key */
+            target_render_key: string | null;
+        };
+        /** FlowTextNodeOut */
+        FlowTextNodeOut: {
+            /** Id */
+            id: string;
+            /** Page */
+            page: number;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "title" | "heading" | "paragraph" | "caption" | "footnote" | "reference";
+            /** Level */
+            level: (0 | 1 | 2 | 3 | 4) | null;
+            /** Source Render Key */
+            source_render_key: string | null;
+            /** Links */
+            links: components["schemas"]["FlowLinkOut"][];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "text";
+            /** Block Id */
+            block_id: string;
+            /** Raw Text */
+            raw_text: string;
+            /** Formulas */
+            formulas: {
+                [key: string]: string;
+            };
         };
         /**
          * FormulaOut
@@ -2227,6 +2401,14 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Before Formulas */
+            before_formulas?: {
+                [key: string]: string;
+            } | null;
+            /** After Formulas */
+            after_formulas?: {
+                [key: string]: string;
+            } | null;
         };
         /** RollbackIn */
         RollbackIn: {
@@ -3103,6 +3285,68 @@ export interface operations {
             };
         };
     };
+    flow_markdown_api_jobs__job_id__flow_markdown_get: {
+        parameters: {
+            query: {
+                v: string;
+                mode?: "mono" | "dual";
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/markdown; charset=utf-8": string;
+                };
+            };
+            /** @description 任务尚未完成 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description 任务不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description Markdown 快照已失效 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_file_api_jobs__job_id__files__name__get: {
         parameters: {
             query?: {
@@ -3141,6 +3385,7 @@ export interface operations {
         parameters: {
             query?: {
                 download?: boolean;
+                v?: number | null;
             };
             header?: never;
             path: {
@@ -3169,6 +3414,16 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description 裁图服务正忙 */
+            503: {
+                headers: {
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
         };
     };
     export_job_api_jobs__job_id__export_get: {
@@ -3177,6 +3432,7 @@ export interface operations {
                 mode?: "mono" | "dual";
                 side?: "left" | "right";
                 snapshot?: string | null;
+                format?: "pdf" | "reflow_pdf" | "markdown" | "markdown_zip" | "html";
             };
             header?: never;
             path: {
@@ -3211,6 +3467,7 @@ export interface operations {
             query?: {
                 mode?: "mono" | "dual";
                 side?: "left" | "right";
+                format?: "pdf" | "reflow_pdf" | "markdown" | "markdown_zip" | "html";
             };
             header?: never;
             path: {
@@ -3404,6 +3661,7 @@ export interface operations {
             query?: {
                 mode?: "mono" | "dual";
                 side?: "left" | "right";
+                format?: "pdf" | "reflow_pdf" | "markdown" | "markdown_zip" | "html";
             };
             header?: never;
             path: {
@@ -3448,6 +3706,7 @@ export interface operations {
                 snapshot: string;
                 mode?: "mono" | "dual";
                 side?: "left" | "right";
+                format?: "pdf" | "reflow_pdf" | "markdown" | "markdown_zip" | "html";
             };
             header?: never;
             path: {

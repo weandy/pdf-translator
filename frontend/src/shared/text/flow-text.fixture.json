@@ -1,0 +1,185 @@
+{
+  "protocol": "flow-text-v1",
+  "whitespace_pattern": "[\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]",
+  "visible_stream": [
+    {
+      "name": "cjk_latin_spaceCjkLatin_equivalence",
+      "raw": "使用Transformer模型见Fig. 1与[12]。",
+      "alt_raw": "使用 Transformer 模型见 Fig. 1 与 [12]。",
+      "compact": "使用Transformer模型见Fig.1与[12]。",
+      "cp_len": 27,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 16, "to_cp": 21, "valid": true, "leaf_texts": ["Fig. 1"] },
+        { "from_cp": 22, "to_cp": 26, "valid": true, "leaf_texts": ["[12]"] }
+      ]
+    },
+    {
+      "name": "formula_hard_barrier",
+      "raw": "设<m1/>见Fig. 1与<m2/>后文",
+      "alt_raw": "设 <m1/> 见 Fig. 1 与 <m2/> 后文",
+      "compact": "设见Fig.1与后文",
+      "cp_len": 10,
+      "formula_boundaries": [1, 8],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 1, "valid": true, "leaf_texts": ["设"] },
+        { "from_cp": 2, "to_cp": 7, "valid": true, "leaf_texts": ["Fig. 1"] },
+        { "from_cp": 8, "to_cp": 10, "valid": true, "leaf_texts": ["后文"] },
+        { "from_cp": 0, "to_cp": 2, "valid": false, "leaf_texts": null },
+        { "from_cp": 7, "to_cp": 9, "valid": false, "leaf_texts": null },
+        { "from_cp": 0, "to_cp": 10, "valid": false, "leaf_texts": null }
+      ]
+    },
+    {
+      "name": "edge_and_adjacent_formulas",
+      "raw": "<m1/>甲<m2/><m3/>乙<m4/>",
+      "compact": "甲乙",
+      "cp_len": 2,
+      "formula_boundaries": [0, 1, 2],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 1, "valid": true, "leaf_texts": ["甲"] },
+        { "from_cp": 1, "to_cp": 2, "valid": true, "leaf_texts": ["乙"] },
+        { "from_cp": 0, "to_cp": 2, "valid": false, "leaf_texts": null }
+      ]
+    },
+    {
+      "name": "whitelist_nested_and_cross_formula_styles",
+      "raw": "<b><i>Fig.</i> <sup>1</sup><sub>a</sub></b>与<b>前<m1/>后</b>",
+      "compact": "Fig.1a与前后",
+      "cp_len": 9,
+      "formula_boundaries": [8],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 6, "valid": true, "leaf_texts": ["Fig.", "1", "a"] },
+        { "from_cp": 7, "to_cp": 9, "valid": false, "leaf_texts": null }
+      ]
+    },
+    {
+      "name": "unclosed_and_stray_closing_whitelist_tags",
+      "raw": "</i><b>未闭合<i>文本</b>仍可见</sub>",
+      "compact": "未闭合文本仍可见",
+      "cp_len": 8,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 8, "valid": true, "leaf_texts": ["未闭合", "文本", "仍可见"] }
+      ]
+    },
+    {
+      "name": "non_whitelist_and_uppercase_tags_literal",
+      "raw": "<foo>bar</foo> <B>粗</B> <b class=\"x\">属性<script>s</script>",
+      "compact": "<foo>bar</foo><B>粗</B><bclass=\"x\">属性<script>s</script>",
+      "cp_len": 54,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 14, "valid": true, "leaf_texts": ["<foo>bar</foo>"] },
+        { "from_cp": 14, "to_cp": 22, "valid": true, "leaf_texts": ["<B>粗</B>"] }
+      ]
+    },
+    {
+      "name": "html_entities_kept_literal_without_decoding",
+      "raw": "A &amp; B &lt; C &gt; D &#x20; E &nbsp; F",
+      "compact": "A&amp;B&lt;C&gt;D&#x20;E&nbsp;F",
+      "cp_len": 31,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 1, "to_cp": 6, "valid": true, "leaf_texts": ["&amp;"] },
+        { "from_cp": 7, "to_cp": 11, "valid": true, "leaf_texts": ["&lt;"] },
+        { "from_cp": 17, "to_cp": 23, "valid": true, "leaf_texts": ["&#x20;"] }
+      ]
+    },
+    {
+      "name": "unified_whitespace_full_union",
+      "raw": "A\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020B\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200AC\u2028\u2029\u202F\u205F\u3000\uFEFFD",
+      "compact": "ABCD",
+      "cp_len": 4,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 2, "valid": true, "leaf_texts": ["A\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020B"] },
+        { "from_cp": 2, "to_cp": 4, "valid": true, "leaf_texts": ["C\u2028\u2029\u202F\u205F\u3000\uFEFFD"] }
+      ]
+    },
+    {
+      "name": "zwj_combining_and_non_bmp_math_surrogate_pairs",
+      "raw": "空间 𝔛 与 e\u0301 及 a\u200Db 见 𝔛[1] 𠮷",
+      "compact": "空间𝔛与e\u0301及a\u200Db见𝔛[1]𠮷",
+      "cp_len": 16,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 2, "to_cp": 3, "valid": true, "leaf_texts": ["𝔛"] },
+        { "from_cp": 4, "to_cp": 6, "valid": true, "leaf_texts": ["e\u0301"] },
+        { "from_cp": 7, "to_cp": 10, "valid": true, "leaf_texts": ["a\u200Db"] },
+        { "from_cp": 11, "to_cp": 15, "valid": true, "leaf_texts": ["𝔛[1]"] },
+        { "from_cp": 15, "to_cp": 16, "valid": true, "leaf_texts": ["𠮷"] }
+      ]
+    },
+    {
+      "name": "invalid_bounds_and_whitespace_only_with_formula",
+      "raw": "  \u3000<m1/>\u00A0 ",
+      "compact": "",
+      "cp_len": 0,
+      "formula_boundaries": [0],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 0, "valid": false, "leaf_texts": null },
+        { "from_cp": 0, "to_cp": 1, "valid": false, "leaf_texts": null },
+        { "from_cp": -1, "to_cp": 0, "valid": false, "leaf_texts": null }
+      ]
+    },
+    {
+      "name": "anchor_internal_spaces_preserved_and_outer_spaces_trimmed",
+      "raw": "  Fig.   1  and  Table  2  ",
+      "compact": "Fig.1andTable2",
+      "cp_len": 14,
+      "formula_boundaries": [],
+      "link_checks": [
+        { "from_cp": 0, "to_cp": 5, "valid": true, "leaf_texts": ["Fig.   1"] },
+        { "from_cp": 8, "to_cp": 14, "valid": true, "leaf_texts": ["Table  2"] },
+        { "from_cp": 5, "to_cp": 5, "valid": false, "leaf_texts": null },
+        { "from_cp": 8, "to_cp": 15, "valid": false, "leaf_texts": null }
+      ]
+    }
+  ],
+  "caption_no": [
+    { "name": "zh_fig_space_dot", "raw": "图 4. 模型性能", "matched": "图 4.", "cp_len": 3 },
+    { "name": "zh_table_tight_fullwidth_colon", "raw": "表2：结果", "matched": "表2：", "cp_len": 3 },
+    { "name": "zh_supp_fig_letter_subpanel", "raw": "附图 S1(a)：补充实验结果", "matched": "附图 S1(a)：", "cp_len": 8 },
+    { "name": "zh_supp_table_roman", "raw": "附表 IX：消融实验对比", "matched": "附表 IX：", "cp_len": 5 },
+    { "name": "zh_table_fullwidth_digits", "raw": "表 ２．１：全角数字编号", "matched": "表 ２．１：", "cp_len": 5 },
+    { "name": "zh_algorithm_dot", "raw": "算法 1. 迭代优化流程", "matched": "算法 1.", "cp_len": 4 },
+    { "name": "zh_scheme_tight_roman", "raw": "方案IV 合成路线", "matched": "方案IV", "cp_len": 4 },
+    { "name": "zh_fig_fullwidth_paren_period", "raw": "图 1（b）。中文括号句号", "matched": "图 1（b）。", "cp_len": 6 },
+    { "name": "zh_supp_fig_hyphen_nested", "raw": "附图 A-2.1：多级编号", "matched": "附图 A-2.1：", "cp_len": 8 },
+    { "name": "zh_table_endash_range", "raw": "表 3–4. 短破折号编号", "matched": "表 3–4.", "cp_len": 5 },
+    { "name": "zh_leading_mixed_unicode_whitespace", "raw": " \u3000\u00A0\u0085图\u20022.1：混合空白", "matched": " \u3000\u00A0\u0085图\u20022.1：", "cp_len": 5 },
+    { "name": "en_fig_tight_dot_alpha", "raw": "Fig.1a: Overview", "matched": "Fig.1a:", "cp_len": 7 },
+    { "name": "en_fig_supp_nested_paren", "raw": "Fig. S2.1(a): Result", "matched": "Fig. S2.1(a):", "cp_len": 12 },
+    { "name": "en_table_upper_roman", "raw": "TABLE IV. Summary", "matched": "TABLE IV.", "cp_len": 8 },
+    { "name": "en_table_digit_upper_alpha", "raw": "Table 1B: Ablation", "matched": "Table 1B:", "cp_len": 8 },
+    { "name": "en_scheme_dot", "raw": "Scheme 1. Pathway", "matched": "Scheme 1.", "cp_len": 8 },
+    { "name": "en_figure_tight_digit", "raw": "Figure1: Tight numbering", "matched": "Figure1:", "cp_len": 8 },
+    { "name": "en_figure_tight_letter_digit", "raw": "FigureS1: Tight letter prefix", "matched": "FigureS1:", "cp_len": 9 },
+    { "name": "en_algorithm_nested", "raw": "Algorithm 2.3: Optimization", "matched": "Algorithm 2.3:", "cp_len": 13 },
+    { "name": "en_alg_abbr_dot", "raw": "Alg. 1. Training loop", "matched": "Alg. 1.", "cp_len": 6 },
+    { "name": "en_tab_abbr_letter_subpanel", "raw": "Tab. A.2(b). Metrics", "matched": "Tab. A.2(b).", "cp_len": 11 },
+    { "name": "en_fig_uppercase_abbr", "raw": "FIG. 12: Uppercase abbreviation", "matched": "FIG. 12:", "cp_len": 7 },
+    { "name": "en_table_larger_roman", "raw": "Table XIV: Extended results", "matched": "Table XIV:", "cp_len": 9 },
+    { "name": "rich_bold_caption_no", "raw": "<b>图 3.</b> 富文本加粗图注", "matched": "图 3.", "cp_len": 3 },
+    { "name": "rich_split_italic_caption_no", "raw": "<i>Fig.</i> 1a: Split tag caption", "matched": "Fig. 1a:", "cp_len": 7 },
+    { "name": "rich_stray_closing_tag_before_caption", "raw": "</b>图 5：孤立闭标签后", "matched": "图 5：", "cp_len": 3 },
+    { "name": "formula_immediately_after_caption_no", "raw": "图 1<m1/> 编号后紧跟公式", "matched": "图 1", "cp_len": 2 },
+    { "name": "neg_formula_splits_caption_no", "raw": "图 <m1/>4. 公式打断编号", "matched": "", "cp_len": 0 },
+    { "name": "neg_leading_formula_truncates_prefix", "raw": "<m1/>图 1. 开头即公式", "matched": "", "cp_len": 0 },
+    { "name": "neg_non_whitelist_tag_blocks_prefix", "raw": "<foo>图 1. 非白名单标签", "matched": "", "cp_len": 0 },
+    { "name": "neg_uppercase_tag_literal_blocks_prefix", "raw": "<B>图 1.</B> 大写标签不剥离", "matched": "", "cp_len": 0 },
+    { "name": "neg_zh_inline_reference", "raw": "如图 4 所示，性能提升显著。", "matched": "", "cp_len": 0 },
+    { "name": "neg_table_is_shown", "raw": "TABLE IS SHOWN BELOW", "matched": "", "cp_len": 0 },
+    { "name": "neg_fig_ivth_ordinal", "raw": "Fig. IVth edition", "matched": "", "cp_len": 0 },
+    { "name": "neg_fig_mixed_word", "raw": "Fig. MIXED signals", "matched": "", "cp_len": 0 },
+    { "name": "neg_figure_iv_no_separator", "raw": "FigureIV overview", "matched": "", "cp_len": 0 },
+    { "name": "neg_fig_1abc_multi_alpha", "raw": "Fig. 1abc invalid suffix", "matched": "", "cp_len": 0 },
+    { "name": "neg_table_1a_var_underscore", "raw": "Table 1a_var identifier", "matched": "", "cp_len": 0 },
+    { "name": "neg_tables_plural", "raw": "Tables 1 and 2 show comparisons", "matched": "", "cp_len": 0 },
+    { "name": "neg_fig_lowercase_roman", "raw": "Fig. iv. lowercase roman rejected", "matched": "", "cp_len": 0 },
+    { "name": "neg_fig_alpha_then_dot_digit", "raw": "Fig. 1a.2 invalid dotted tail", "matched": "", "cp_len": 0 },
+    { "name": "neg_table_roman_then_dot_digit", "raw": "Table II.1 invalid roman dot digit", "matched": "", "cp_len": 0 },
+    { "name": "neg_table_double_letter_prefix", "raw": "Table A.B.1 double alpha prefix", "matched": "", "cp_len": 0 }
+  ]
+}

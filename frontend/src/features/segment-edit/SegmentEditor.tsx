@@ -499,7 +499,7 @@ export function SegmentEditor({
                 </div>
               ) : (
                 <p className="hint formula-inline-note">
-                  修改后上方译文与复制实时生效；导出 PDF 仍沿用原论文高清公式原图。
+                  网页和复制 Markdown 使用修改后的公式；有原文定位的公式在 PDF 中沿用原版公式图
                 </p>
               )}
             </div>

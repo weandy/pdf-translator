@@ -31,6 +31,7 @@ from pdftr.api import (
 from pdftr.api.admin_deps import AdminSecurityMiddleware
 from pdftr.container import Container, build_container
 from pdftr.domain.llm import ChatError
+from pdftr.pipeline.crops import CropBusy, CropFailure
 from pdftr.pipeline.usecases import Conflict, Forbidden, NotFound, ServiceBusy, UserError, purge_expired
 from pdftr.pipeline.workers import run_thread
 from pdftr.storage.runtime_config import RevisionConflictError
@@ -235,10 +236,12 @@ def create_app(container: Container | None = None) -> FastAPI:
             pipeline_drained = True
             if pending:
                 rem = max(0.0, deadline - time.monotonic())
-                log.info("等待 %d 项翻译与导出工作完成（最多 %.1f 秒）", pending, rem)
+                log.info("等待 %d 项翻译、导出与裁图工作完成（最多 %.1f 秒）", pending, rem)
                 pipeline_drained = await c.pipeline.wait_all(rem)
                 if not pipeline_drained:
                     log.warning("仍有任务未完成，服务停止后可从断点重试")
+            # 即使只有空闲裁图子进程，也要在停机时回收。
+            await run_thread(c.pipeline.crops.close)
             if owns_container:
                 if purge_drained and pipeline_drained:
                     await run_thread(c.close)
@@ -292,7 +295,13 @@ def create_app(container: Container | None = None) -> FastAPI:
         finally:
             if reserved_mode is not None:
                 c.pipeline.release_upload(reserved_mode)
-        if request.url.path.rstrip("/") == "/api/exports/bundle" or request.url.path.startswith("/api/exports/bundle/"):
+        path = request.url.path.rstrip("/")
+        if path.startswith("/api/jobs/") and path.endswith("/flow/markdown"):
+            response.headers["Cache-Control"] = "private, no-store"
+        elif path.startswith("/api/exports/bundle") or (
+            path.startswith("/api/jobs/")
+            and ("/export" in path or (response.status_code >= 400 and "/blocks/" in path and path.endswith(".png")))
+        ):
             response.headers["Cache-Control"] = "no-store"
         for k, v in _SECURITY_HEADERS.items():
             response.headers.setdefault(k, v)
@@ -321,6 +330,16 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.exception_handler(ServiceBusy)
     async def service_busy(_: Request, e: ServiceBusy) -> JSONResponse:
         return JSONResponse({"detail": str(e)}, status_code=503, headers={"Retry-After": "300"})
+
+    @app.exception_handler(CropBusy)
+    async def crop_busy(_: Request, e: CropBusy) -> JSONResponse:
+        return JSONResponse(
+            {"detail": str(e)}, status_code=503, headers={"Retry-After": "2", "Cache-Control": "no-store"}
+        )
+
+    @app.exception_handler(CropFailure)
+    async def crop_failure(_: Request, e: CropFailure) -> JSONResponse:
+        return JSONResponse({"detail": str(e)}, status_code=500, headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(ChatError)
     async def chat_error(_: Request, e: ChatError) -> JSONResponse:

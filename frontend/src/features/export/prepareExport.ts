@@ -1,9 +1,10 @@
-import { api, ApiError, type ExportMode, type ExportPrepare } from "@/shared/api/client";
+import { api, ApiError, type ExportFormat, type ExportMode, type ExportPrepare } from "@/shared/api/client";
 
 export interface ExportTarget {
   jobId: string;
   mode: ExportMode;
   side: "left" | "right";
+  format?: ExportFormat;
 }
 
 export async function exportRequest<T>(
@@ -43,10 +44,18 @@ function pollDelay(signal: AbortSignal): Promise<void> {
 }
 
 export async function preparePdfExport(
-  { jobId, mode, side }: ExportTarget,
+  { jobId, mode, side, format }: ExportTarget,
   signal: AbortSignal,
 ): Promise<ExportPrepare & { snapshot: string }> {
-  const start = () => exportRequest((requestSignal) => api.startExport(jobId, mode, side, requestSignal), signal);
+  const customFormat = format && format !== "pdf" ? format : undefined;
+  const start = () =>
+    exportRequest(
+      (requestSignal) =>
+        customFormat
+          ? api.startExport(jobId, mode, side, requestSignal, customFormat)
+          : api.startExport(jobId, mode, side, requestSignal),
+      signal,
+    );
   let result = await start();
   let restarted = false;
   for (;;) {
@@ -59,14 +68,27 @@ export async function preparePdfExport(
       result = await start();
       continue;
     }
-    if (result.status !== "preparing") throw new Error(result.detail || "PDF 准备失效，请重新下载");
+    if (result.status !== "preparing") {
+      const fallback =
+        customFormat === "html"
+          ? "精读网页准备失效，请重新下载"
+          : customFormat === "markdown" || customFormat === "markdown_zip"
+            ? "Markdown 准备失效，请重新下载"
+            : "PDF 准备失效，请重新下载";
+      throw new Error(result.detail || fallback);
+    }
     await pollDelay(signal);
     result = await exportRequest(
-      (requestSignal) => api.exportStatus(jobId, mode, side, result.snapshot, requestSignal),
+      (requestSignal) =>
+        customFormat
+          ? api.exportStatus(jobId, mode, side, result.snapshot, requestSignal, customFormat)
+          : api.exportStatus(jobId, mode, side, result.snapshot, requestSignal),
       signal,
     );
   }
 }
+
+export const prepareExport = preparePdfExport;
 
 export function downloadNative(url: string, filename: string): void {
   const link = document.createElement("a");

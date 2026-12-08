@@ -374,7 +374,8 @@ class Container:
         )
 
     def close(self) -> None:
-        """统一释放所有底层 SQLite 存储连接（Windows 下便于清理临时目录）。"""
+        """释放裁图进程、ZIP 线程池和底层 SQLite 连接。"""
+        self.pipeline.crops.close()
         self.bundles.close()
         for resource in (self.pipeline.deps.store, self.pipeline.deps.cache, self.pipeline.deps.layout_cache):
             closer = getattr(resource, "close", None)

@@ -233,6 +233,23 @@ class Revision(BaseModel):
     reverts: int | None = None  # action=revert 时，撤回的是哪一步
     reverted_by: int | None = None  # 这一步已被哪一次撤回作废
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    before_formulas: dict[str, str] | None = None
+    after_formulas: dict[str, str] | None = None
+
+
+def revision_between(
+    before: Segment,
+    after: Segment,
+    action: RevisionAction,
+    *,
+    reverts: int | None = None,
+) -> Revision:
+    return Revision(
+        job_id=after.job_id, segment_id=after.id, action=action, reverts=reverts,
+        before=before.target, before_status=before.status, before_quality=before.quality,
+        after=after.target, after_status=after.status, after_quality=after.quality,
+        before_formulas=before.formulas.copy(), after_formulas=after.formulas.copy(),
+    )  # fmt: skip
 
 
 class OutlineItem(BaseModel):

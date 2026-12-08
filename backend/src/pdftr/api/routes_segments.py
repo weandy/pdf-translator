@@ -48,7 +48,8 @@ async def retranslate(segment_id: str, body: RetranslateIn, request: Request, p:
 @router.post("/revisions/{revision_id}/revert", response_model=SegmentOut)
 def revert(revision_id: int, p: PipelineDep) -> SegmentOut:
     """撤回某一步：这一段恢复到那一步之前，之后对这一段的修改一并作废。"""
-    return SegmentOut.of(usecases.revert_revision(p, revision_id))
+    restored = usecases.revert_revision(p, revision_id)
+    return SegmentOut.of(restored)
 
 
 @router.get("/{segment_id}/formulas/{key}.png")

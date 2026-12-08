@@ -1047,3 +1047,112 @@ def test_cancelled_layout_cache_write_joins_before_task_can_be_deleted(tmp_path,
         asyncio.run(run())
         with closing(sqlite3.connect(tmp_path / "layout_cache.db")) as db:
             assert db.execute("SELECT count(*) FROM layout_cache").fetchone() == (0,)
+
+
+def test_interleaved_exports_and_formula_revision_snapshot(client: TestClient):
+    job = _wait(client, _upload(client).json()["id"])
+    assert job["status"] == "done", job
+    root = f"/api/jobs/{job['id']}"
+    whole = client.get(f"{root}/document").json()
+    flow = whole["flow"]
+    assert flow["text_protocol"] == "flow-text-v1" and flow["content_version"] == job["content_version"]
+    assert flow["translated_pages"] == [0, 1]
+    assert len(flow["outline_targets"]) == len(whole["outline"])
+    assert any(node["role"] == "title" and node["level"] == 0 for node in flow["front_matter"])
+    chain = next(segment for segment in whole["segments"] if segment["formulas"])
+    node = next(node for node in flow["nodes"] if node.get("segment_id") == chain["id"])
+    assert node["source_render_key"] and node["target_render_key"]
+    assert {link["side"] for link in node["links"]} == {"source", "target"}
+    assert "raw_text" not in node
+    old = flow["markdown_version"]
+    assert re.fullmatch("[0-9a-f]{16}", old)
+
+    def markdown(version: str, mode: str = "dual"):
+        return client.get(f"{root}/flow/markdown", params={"v": version, "mode": mode})
+
+    previous = markdown(old)
+    assert previous.status_code == 200 and previous.headers["content-type"] == "text/markdown; charset=utf-8"
+    assert previous.headers["cache-control"] == "private, no-store"
+    assert previous.text.startswith("# 译:A Synthetic Title\n\n> A Synthetic Title")
+    assert "$f(x)$" in previous.text and "#s-" not in previous.text
+
+    edited = client.patch(
+        f"/api/segments/{chain['id']}",
+        json={"target": chain["target"], "formulas": {"m1": "f(x)+1"}},
+    )
+    assert edited.status_code == 200, edited.text
+    (change,) = client.get(f"{root}/revisions").json()
+    assert change["before"] == change["after"]
+    assert change["before_formulas"] == {"m1": "f(x)"} and change["after_formulas"] == {"m1": "f(x)+1"}
+    refreshed = client.get(f"{root}/document").json()["flow"]
+    current = refreshed["markdown_version"]
+    assert current != old
+    now = next(item for item in refreshed["nodes"] if item["id"] == node["id"])
+    assert now["target_render_key"] == node["target_render_key"] and now["links"] == node["links"]
+    assert markdown(old).content == previous.content
+    stale = markdown(old, "mono")
+    assert stale.status_code == 409 and stale.headers["cache-control"] == "private, no-store"
+
+    formats = {
+        "pdf": "application/pdf",
+        "reflow_pdf": "application/pdf",
+        "markdown": "text/markdown",
+        "markdown_zip": "application/zip",
+        "html": "text/html; charset=utf-8",
+    }
+    for format, content_type in formats.items():
+        params = {"format": format, "mode": "dual", "side": "left"}
+        started = client.post(f"{root}/export/start", params=params)
+        assert started.status_code in (200, 202) and started.json()["snapshot"] == current
+        status = started.json()
+        for _ in range(80):
+            if status["status"] != "preparing":
+                break
+            time.sleep(0.05)
+            polled = client.get(f"{root}/export/status", params={**params, "snapshot": current})
+            assert polled.status_code == 200
+            status = polled.json()
+        assert status["status"] == "ready", status
+        assert status["size_bytes"] > 0
+        prepared = client.post(f"{root}/export/prepare", params=params)
+        assert prepared.headers["cache-control"] == "no-store"
+        assert prepared.json()["download_url"] == status["download_url"]
+        result = client.get(status["download_url"])
+        assert result.status_code == 200 and result.headers["content-type"].startswith(content_type)
+        if format == "markdown":
+            assert "/flow/markdown?" in status["download_url"]
+            assert "$f(x)+1$" in result.text and result.content == markdown(current).content
+            redirected = client.get(f"{root}/export", params={**params, "snapshot": current}, follow_redirects=False)
+            assert redirected.status_code == 307 and redirected.headers["location"] == status["download_url"]
+        elif format == "markdown_zip":
+            with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+                (md,) = [name for name in archive.namelist() if name.endswith(".md")]
+                assert b"$f(x)+1$" in archive.read(md)
+                assert any(name.startswith("assets/") for name in archive.namelist())
+                assert all(member.compress_type == 0 for member in archive.infolist())
+        elif format == "html":
+            assert status["filename"] == "A Synthetic Title_精读.html"
+            assert status["size_bytes"] == len(result.content)
+            assert result.headers["content-disposition"].startswith('attachment; filename="document.html";')
+            assert result.headers["cache-control"] == "no-store"
+            assert result.headers["content-security-policy"] == "default-src 'none'; frame-ancestors 'none'"
+            assert result.headers["x-content-type-options"] == "nosniff"
+            assert result.text.index("跨栏续接") < result.text.index("continues in the next column")
+            assert 'class="inline-formula" src="data:image/png;base64,' in result.text
+        else:
+            with pymupdf.open(stream=result.content) as opened:
+                assert opened[0].rect.width == pytest.approx(1200 if format == "pdf" else 595.28, abs=0.01)
+        if format != "pdf":
+            repeated = client.post(f"{root}/export/start", params={**params, "side": "right"})
+            assert repeated.status_code == 200 and repeated.json()["download_url"] == status["download_url"]
+
+    html_mono = client.get(f"{root}/export", params={"format": "html", "mode": "mono"})
+    assert html_mono.status_code == 200 and "跨栏续接" in html_mono.text
+    assert "continues in the next column" not in html_mono.text
+
+    reverted = client.post(f"/api/segments/revisions/{change['id']}/revert")
+    assert reverted.status_code == 200 and reverted.json()["formulas"]["m1"]["latex"] == "f(x)"
+    changes = client.get(f"{root}/revisions").json()
+    assert changes[0]["reverted_by"] == changes[1]["id"]
+    assert changes[1]["before_formulas"] == {"m1": "f(x)+1"} and changes[1]["after_formulas"] == {"m1": "f(x)"}
+    assert client.get(f"{root}/document").json()["flow"]["markdown_version"] == old

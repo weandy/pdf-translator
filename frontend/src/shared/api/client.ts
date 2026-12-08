@@ -3,7 +3,7 @@
  *
  * Key 保存在用户浏览器里，由 app 层通过 setAuthHeaders 注入（shared 层不依赖上层的设置模块）。
  */
-import type { components } from "@/shared/api/schema";
+import type { components, operations } from "@/shared/api/schema";
 
 export type Job = components["schemas"]["JobOut"];
 export type Expansion = components["schemas"]["ExpansionOut"];
@@ -15,6 +15,17 @@ export type RetranslateSegment = components["schemas"]["RetranslateSegmentOut"];
 export type SegmentData = components["schemas"]["SegmentOut"];
 export type LinkData = components["schemas"]["LinkOut"];
 export type OutlineData = components["schemas"]["OutlineOut"];
+export type FlowDocumentData = components["schemas"]["FlowDocumentOut"];
+export type FlowSegmentNodeData = components["schemas"]["FlowSegmentNodeOut"];
+export type FlowTextNodeData = components["schemas"]["FlowTextNodeOut"];
+export type FlowMediaNodeData = components["schemas"]["FlowMediaNodeOut"];
+export type FlowPageGapNodeData = components["schemas"]["FlowPageGapNodeOut"];
+export type FlowNodeData = FlowDocumentData["nodes"][number];
+export type FlowLinkData = components["schemas"]["FlowLinkOut"];
+export type FlowRole = FlowSegmentNodeData["role"];
+export type ExportFormat = NonNullable<
+  NonNullable<operations["start_export_api_jobs__job_id__export_start_post"]["parameters"]["query"]>["format"]
+>;
 export type ServerConfig = components["schemas"]["ConfigOut"];
 export type FreeChannelPublic = components["schemas"]["FreeChannelPublicOut"];
 export type LlmPreset = components["schemas"]["LlmPreset"];
@@ -242,27 +253,74 @@ export const api = {
     );
   },
   jobTerms: (jobId: string) => request<TermUse[]>(`/api/jobs/${jobId}/terms`),
-  prepareExport: async (jobId: string, mode: ExportMode, side: "left" | "right" = "right") => {
+  prepareExport: async (
+    jobId: string,
+    mode: ExportMode,
+    side: "left" | "right" = "right",
+    format?: ExportFormat,
+  ) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 310000);
+    const params = new URLSearchParams({ mode, side });
+    if (format && format !== "pdf") params.set("format", format);
     try {
-      return await request<ExportPrepare>(`/api/jobs/${jobId}/export/prepare?mode=${mode}&side=${side}`, {
+      return await request<ExportPrepare>(`/api/jobs/${jobId}/export/prepare?${params}`, {
         method: "POST",
         signal: controller.signal,
       });
     } catch (error) {
-      if (controller.signal.aborted) throw new ApiError(408, "PDF 准备超时，请稍后重试");
+      if (controller.signal.aborted) throw new ApiError(408, "导出准备超时，请稍后重试");
       throw error;
     } finally {
       clearTimeout(timer);
     }
   },
-  startExport: (jobId: string, mode: ExportMode, side: "left" | "right", signal: AbortSignal) =>
-    request<ExportStatus>(`/api/jobs/${jobId}/export/start?mode=${mode}&side=${side}`, { method: "POST", signal }),
-  exportStatus: (jobId: string, mode: ExportMode, side: "left" | "right", snapshot: string, signal: AbortSignal) =>
-    request<ExportStatus>(
-      `/api/jobs/${jobId}/export/status?${new URLSearchParams({ mode, side, snapshot })}`, { signal },
-    ),
+  startExport: (
+    jobId: string,
+    mode: ExportMode,
+    side: "left" | "right",
+    signal: AbortSignal,
+    format?: ExportFormat,
+  ) => {
+    const params = new URLSearchParams({ mode, side });
+    if (format && format !== "pdf") params.set("format", format);
+    return request<ExportStatus>(`/api/jobs/${jobId}/export/start?${params}`, { method: "POST", signal });
+  },
+  exportStatus: (
+    jobId: string,
+    mode: ExportMode,
+    side: "left" | "right",
+    snapshot: string,
+    signal: AbortSignal,
+    format?: ExportFormat,
+  ) => {
+    const params = new URLSearchParams({ mode, side, snapshot });
+    if (format && format !== "pdf") params.set("format", format);
+    return request<ExportStatus>(`/api/jobs/${jobId}/export/status?${params}`, { signal });
+  },
+  flowMarkdown: async (
+    jobId: string,
+    params: { mode: ExportMode; v: string; download?: boolean },
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const query = new URLSearchParams({ mode: params.mode, v: params.v });
+    if (params.download) query.set("download", "true");
+    const res = await fetch(`/api/jobs/${jobId}/flow/markdown?${query}`, {
+      signal,
+      headers: { Accept: "text/markdown, application/json" },
+    });
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { detail?: unknown };
+        if (typeof body.detail === "string") detail = body.detail;
+      } catch {
+        // 非 JSON 错误体
+      }
+      throw new ApiError(res.status, detail);
+    }
+    return await res.text();
+  },
   createExportBundle: (items: ExportBundleItem[], signal: AbortSignal) =>
     request<ExportBundle>("/api/exports/bundle", { method: "POST", ...json({ items }), signal }),
   parseGlossary: (file: File, ai: boolean) => {
@@ -309,11 +367,30 @@ export const api = {
 export const fileUrl = (jobId: string, name: "original.pdf" | "background.pdf", version?: number) =>
   `/api/jobs/${jobId}/files/${name}${name === "background.pdf" && version !== undefined ? `?v=${version}` : ""}`;
 export type ExportMode = "mono" | "dual";
-export const exportUrl = (jobId: string, mode: ExportMode, side: "left" | "right" = "right") =>
-  `/api/jobs/${jobId}/export?mode=${mode}${mode === "dual" ? `&side=${side}` : ""}`;
+export const exportUrl = (
+  jobId: string,
+  mode: ExportMode,
+  side: "left" | "right" = "right",
+  format?: ExportFormat,
+) => {
+  const params = new URLSearchParams({ mode });
+  if (mode === "dual" && (!format || format === "pdf")) params.set("side", side);
+  if (format && format !== "pdf") params.set("format", format);
+  return `/api/jobs/${jobId}/export?${params}`;
+};
 export const formulaUrl = (segmentId: string, key: string) => `/api/segments/${segmentId}/formulas/${key}.png`;
-export const blockImageUrl = (jobId: string, blockId: string, download = false) =>
-  `/api/jobs/${jobId}/blocks/${encodeURIComponent(blockId)}.png${download ? "?download=true" : ""}`;
+export const blockImageUrl = (
+  jobId: string,
+  blockId: string,
+  options?: boolean | { v?: number; download?: boolean },
+) => {
+  const parsed = typeof options === "boolean" ? { download: options } : (options ?? {});
+  const params = new URLSearchParams();
+  if (parsed.v !== undefined) params.set("v", String(parsed.v));
+  if (parsed.download) params.set("download", "true");
+  const query = params.toString();
+  return `/api/jobs/${jobId}/blocks/${encodeURIComponent(blockId)}.png${query ? `?${query}` : ""}`;
+};
 
 /** 订阅任务进度（SSE）。返回取消订阅函数。 */
 export function subscribeJob(id: string, onJob: (job: Job) => void, onError?: () => void): () => void {

@@ -38,7 +38,7 @@ export function OutlinePanel({ items, activeIndex, onGo, onClose }: Props) {
             >
               <span className="outline-title">{it.title}</span>
               {it.translated && <small>{it.translated}</small>}
-              <small className="outline-page num">{it.page + 1}</small>
+              <small className="outline-page num">P{String(it.page + 1).padStart(2, "0")}</small>
             </button>
           </li>
         ))}

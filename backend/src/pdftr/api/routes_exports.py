@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from pdftr.api.deps import container, pipeline
-from pdftr.api.schemas import ExportBundleIn, ExportBundleOut, ExportBundleStaleOut, ExportStatusOut
+from pdftr.api.schemas import ExportBundleIn, ExportBundleOut, ExportBundleStaleOut, ExportFormat, ExportStatusOut
 from pdftr.pipeline import bundle, usecases
 from pdftr.pipeline.runner import ExportResult, Pipeline
 from pdftr.pipeline.workers import run_thread
@@ -37,12 +37,18 @@ def protect_access_logs() -> None:
         logger.addFilter(_BundleAccessFilter())
 
 
-def _ready(job_id: str, mode: str, side: str, result: ExportResult) -> ExportStatusOut:
+def _ready(
+    job_id: str,
+    mode: Literal["mono", "dual"],
+    side: Literal["left", "right"],
+    result: ExportResult,
+    format: ExportFormat,
+) -> ExportStatusOut:
     return ExportStatusOut(
         status="ready",
         snapshot=result.digest,
         filename=result.filename,
-        download_url=f"/api/jobs/{job_id}/export?mode={mode}&side={side}&snapshot={result.digest}",
+        download_url=usecases.export_download_url(job_id, mode, side, result.digest, format),
         size_bytes=result.size_bytes,
         overflow_pages=list(result.overflow_pages),
     )
@@ -59,11 +65,12 @@ async def start_export(
     response: Response,
     mode: Literal["mono", "dual"] = "mono",
     side: Literal["left", "right"] = "right",
+    format: ExportFormat = "pdf",
 ) -> ExportStatusOut:
     response.headers.update(_NO_STORE)
-    digest, result = await usecases.start_export(p, job_id, mode, side)
+    digest, result = await usecases.start_export(p, job_id, mode, side, format)
     if result is not None:
-        return _ready(job_id, mode, side, result)
+        return _ready(job_id, mode, side, result, format)
     response.status_code = 202
     return ExportStatusOut(status="preparing", snapshot=digest)
 
@@ -76,11 +83,12 @@ async def export_status(
     snapshot: Annotated[str, Query(pattern=r"^[0-9a-f]{16}$")],
     mode: Literal["mono", "dual"] = "mono",
     side: Literal["left", "right"] = "right",
+    format: ExportFormat = "pdf",
 ) -> ExportStatusOut:
     response.headers.update(_NO_STORE)
-    state, result, detail = await usecases.export_status(p, job_id, mode, side, snapshot)
+    state, result, detail = await usecases.export_status(p, job_id, mode, side, snapshot, format)
     if result is not None:
-        return _ready(job_id, mode, side, result)
+        return _ready(job_id, mode, side, result, format)
     return ExportStatusOut(status=state, snapshot=snapshot, detail=detail)
 
 

@@ -4,9 +4,9 @@
 """
 
 import asyncio
-import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import tempfile
@@ -24,33 +24,42 @@ from pydantic import BaseModel
 
 from pdftr.domain.document_name import download_filename, paper_title, paper_title_blocks
 from pdftr.domain.expansion import ExpansionOp
-from pdftr.domain.ids import new_job_id
+from pdftr.domain.ids import ARTIFACT_BLOCK_ID, new_job_id
 from pdftr.domain.ir import (
     BlockType,
     Document,
     OutlineItem,
     Quality,
     Revision,
-    RevisionAction,
     Segment,
     SegmentStatus,
+    revision_between,
 )
 from pdftr.domain.job import STAGES, Job, JobOptions, JobStatus
 from pdftr.domain.llm import ChatError, ChatOptions, ChatUsage
+from pdftr.domain.reflow import MediaNode, valid_box
 from pdftr.domain.submissions import SubmissionContext
 from pdftr.domain.text import LETTER_HEADING, NUMBERED_HEADING, RICH_TAG, ROMAN_HEADING, normalize_term_key
+from pdftr.domain.zip_names import html_filename, markdown_filename
 from pdftr.extraction.chars import page_count
 from pdftr.extraction.outline import pdf_outline
 from pdftr.glossary.user_import import ParsedGlossary, parse_upload
+from pdftr.pipeline.crops import CropBusy, CropFailure, CropMissing
+from pdftr.pipeline.flow import EXPORT_CACHE_VERSION, ExportFormat, assemble_flow, snapshot
 from pdftr.pipeline.memory import release_memory
 from pdftr.pipeline.runner import ExportResult, Pipeline, chat_session, load_context, load_document
 from pdftr.pipeline.secrets import Secrets
 from pdftr.pipeline.versions import purge_versions, version_artifact
 from pdftr.pipeline.workers import finish_on_cancel, run_thread
-from pdftr.rendering.background import crop_block_png, crop_png
+from pdftr.rendering.artifacts import pdf_destination
+from pdftr.rendering.background import crop_png
+from pdftr.rendering.crop_worker import CropSpec
 from pdftr.rendering.export import ExportMode, Side, export_pdf_to_path, page_links, place_links
+from pdftr.rendering.flow_html import export_html
 from pdftr.rendering.links import VERSION as LINKS_VERSION
 from pdftr.rendering.links import PdfLink
+from pdftr.rendering.markdown import export_markdown
+from pdftr.rendering.reflow_pdf import export_reflow_pdf
 from pdftr.storage.port import RetranslateConflict
 from pdftr.translation.batching import placeholder_problems, rich_text_problems
 from pdftr.translation.cost import Price, cost_cny, is_deepseek_peak
@@ -456,8 +465,6 @@ def purge_expired(
     return removed
 
 
-# 导出 PDF 的生成方式（排版、字体、链接等）变了就加一，让已缓存的导出文件失效
-EXPORT_CACHE_VERSION = 35  # 背景去字保护独立公式
 _EXPORT_LOCKS = tuple(threading.Lock() for _ in range(16))
 
 
@@ -469,31 +476,63 @@ class _Export:
     segments: list[Segment]
     path: Path
     digest: str
+    format: ExportFormat
 
 
-def _export_path(pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, digest: str) -> Path:
-    return pipeline.deps.artifacts.job_dir(job_id) / "exports" / f"{mode}-{side}-{digest}.pdf"
+_EXPORT_SUFFIX = {"pdf": ".pdf", "reflow_pdf": ".pdf", "markdown": ".md", "markdown_zip": ".zip", "html": ".html"}
 
 
-def _export_snapshot(pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side) -> _Export:
+def _export_side(mode: ExportMode, side: Side, format: ExportFormat) -> Side:
+    return side if format == "pdf" and mode == "dual" else "right"
+
+
+def _export_path(
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, digest: str, format: ExportFormat = "pdf"
+) -> Path:
+    prefix = f"{mode}-{_export_side(mode, side, format)}" if format == "pdf" else f"{format}-{mode}"
+    return pipeline.deps.artifacts.job_dir(job_id) / "exports" / f"{prefix}-{digest}{_EXPORT_SUFFIX[format]}"
+
+
+def export_download_url(job_id: str, mode: ExportMode, side: Side, digest: str, format: ExportFormat = "pdf") -> str:
+    root = f"/api/jobs/{job_id}"
+    if format == "markdown":
+        return f"{root}/flow/markdown?mode={mode}&v={digest}&download=true"
+    selected = "" if format == "pdf" else f"&format={format}"
+    return f"{root}/export?mode={mode}&side={_export_side(mode, side, format)}&snapshot={digest}{selected}"
+
+
+def _export_snapshot(
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, format: ExportFormat = "pdf"
+) -> _Export:
     with pipeline.content_access():
-        job = get_job(pipeline, job_id)
+        job, segments = pipeline.deps.store.job_segments(job_id)
+        if job is None:
+            raise NotFound("任务不存在")
         if job.status is not JobStatus.DONE:
             raise UserError("任务完成后才能下载")
-        segments = pipeline.deps.store.segments(job_id)
-    state = json.dumps(
-        [EXPORT_CACHE_VERSION, job.content_version, [(s.id, s.target, s.status.value) for s in segments]],
-        ensure_ascii=False,
-    )
-    digest = hashlib.sha256(state.encode()).hexdigest()[:16]
-    return _Export(job, mode, side, segments, _export_path(pipeline, job_id, mode, side, digest), digest)
+    digest = snapshot(job, segments)
+    return _Export(job, mode, _export_side(mode, side, format), segments,
+                   _export_path(pipeline, job_id, mode, side, digest, format), digest, format)  # fmt: skip
 
 
 def _export_result(
-    doc: Document, job: Job, mode: ExportMode, path: Path, digest: str, meta: "_ExportMeta"
+    doc: Document,
+    job: Job,
+    mode: ExportMode,
+    path: Path,
+    digest: str,
+    meta: "_ExportMeta",
+    format: ExportFormat = "pdf",
 ) -> ExportResult:
     title = paper_title(doc.pages, fallback=doc.meta.title)
-    filename = download_filename(title, job.filename, bilingual=mode == "dual")
+    if format in ("markdown", "markdown_zip"):
+        filename = Path(markdown_filename(title or job.filename)).with_suffix(_EXPORT_SUFFIX[format]).name
+    elif format == "html":
+        filename = html_filename(title or job.filename, bilingual=mode == "dual")
+    else:
+        filename = download_filename(title, job.filename, bilingual=mode == "dual")
+        if format == "reflow_pdf":
+            filename = filename.removesuffix(".pdf") + "_重排.pdf"
     return ExportResult(filename, path, meta.size_bytes, digest, meta.overflow_pages, meta.crc32)
 
 
@@ -561,10 +600,21 @@ def _write_export_meta(pdf: Path, overflow_pages: list[int]) -> _ExportMeta:
         return write_export_meta(pdf, tuple(overflow_pages), pdf.stat().st_size, export_crc32(file))
 
 
+def _published_meta(path: Path, format: ExportFormat) -> _ExportMeta | None:
+    if format == "markdown":
+        # Markdown 只发布一个原子文件，复制端点和下载共用此成品。
+        try:
+            return _ExportMeta((), path.stat().st_size, None)
+        except FileNotFoundError:
+            return None
+    return _read_export_meta(path)
+
+
 def _cleanup_exports(export: _Export) -> None:
     out = export.path
     cutoff = time.time() - 900
-    for old in out.parent.glob(f"{export.mode}-{export.side}-*.pdf"):
+    prefix = out.stem.removesuffix(f"-{export.digest}")
+    for old in out.parent.glob(f"{prefix}-*{out.suffix}"):
         with suppress(OSError):
             if old != out and old.stat().st_mtime < cutoff:
                 meta = old.with_suffix(".meta.json")
@@ -574,8 +624,9 @@ def _cleanup_exports(export: _Export) -> None:
                     old.unlink()
     for meta in out.parent.glob("*.meta.json"):
         with suppress(OSError):
-            pdf = meta.with_name(meta.name.removesuffix(".meta.json") + ".pdf")
-            if not pdf.is_file() and meta.stat().st_mtime < cutoff:
+            stem = meta.name.removesuffix(".meta.json")
+            suffix = _EXPORT_SUFFIX.get(stem.partition("-")[0], _EXPORT_SUFFIX["pdf"])
+            if not meta.with_name(stem + suffix).is_file() and meta.stat().st_mtime < cutoff:
                 meta.unlink()
     for partial in out.parent.glob("*.part"):
         with suppress(OSError):
@@ -583,63 +634,99 @@ def _cleanup_exports(export: _Export) -> None:
                 partial.unlink()
 
 
+def _generate_export(pipeline: Pipeline, export: _Export, doc: Document) -> list[int]:
+    deps = pipeline.deps
+    job, out, version = export.job, export.path, export.job.content_version
+    original = deps.artifacts.path(job.id, "original.pdf")
+    raw = _raw_links(pipeline, job.id, doc, export.segments, version)
+    if export.format == "pdf":
+        return export_pdf_to_path(
+            original, version_artifact(deps.artifacts, job.id, version, "background.pdf"),
+            doc, export.segments, export.mode, deps.font_dir, export.side, raw, out=out,
+        )  # fmt: skip
+
+    view = assemble_flow(job, doc, export.segments, raw)
+    flow, links = (view.content, view.links) if view is not None else (None, {})
+    title = paper_title(doc.pages, fallback=doc.meta.title)
+
+    def crop(node: MediaNode) -> Path | None:
+        block = node.block
+        ir_path = version_artifact(deps.artifacts, job.id, version, "ir.json")
+        spec = CropSpec(original, block.page, block.bbox, ir_path.parent / "crops" / f"{block.id}.png")
+        if not valid_box(block.bbox) or not ARTIFACT_BLOCK_ID.fullmatch(block.id):
+            return None
+        try:
+            return pipeline.crops.for_export((job.id, version, block.id), spec)
+        except (CropBusy, CropFailure, OSError) as exc:
+            log.warning("导出使用原页占位 job=%s block=%s reason=%s", job.id, block.id, type(exc).__name__)
+            return None
+
+    if export.format == "reflow_pdf":
+        export_reflow_pdf(original, out, flow, export.mode, links, crop, title=title, font_dir=deps.font_dir)
+    elif export.format == "html":
+        outline = build_outline(original, doc, export.segments)
+        export_html(original, out, flow, export.mode, links, crop, title=title, outline=outline)
+    else:
+        export_markdown(out, flow, export.mode, links, name=title or job.filename,
+                        crop=crop if export.format == "markdown_zip" else None)  # fmt: skip
+    return []
+
+
 def _render_export(pipeline: Pipeline, export: _Export) -> ExportResult:
     job_id, out = export.job.id, export.path
-    deps = pipeline.deps
     with _EXPORT_LOCKS[hash(out) % len(_EXPORT_LOCKS)]:
-        # 等待本机名额或路径锁期间，任务可能已重新进入翻译。
         if get_job(pipeline, job_id).status is not JobStatus.DONE:
             raise UserError("任务完成后才能下载")
-        version = export.job.content_version
-        doc = load_document(deps, job_id, version)
-        pages = _read_export_meta(out)
-        if pages is None:
-            # PDF 缺失时，旧旁路文件也可能仍有效，必须在重建前撤下提交标记。
+        doc = load_document(pipeline.deps, job_id, export.job.content_version)
+        meta = _published_meta(out, export.format)
+        if meta is None:
             out.with_suffix(".meta.json").unlink(missing_ok=True)
             try:
-                overflow_pages = export_pdf_to_path(
-                    deps.artifacts.path(job_id, "original.pdf"),
-                    version_artifact(deps.artifacts, job_id, version, "background.pdf"),
-                    doc, export.segments, export.mode, deps.font_dir, export.side,
-                    _raw_links(pipeline, job_id, doc, export.segments, version), out=out,
-                )  # fmt: skip
-                pages = _write_export_meta(out, overflow_pages)
+                overflow = _generate_export(pipeline, export, doc)
+                if export.format == "markdown":
+                    meta = _ExportMeta((), out.stat().st_size, None)
+                else:
+                    meta = _write_export_meta(out, overflow)
             finally:
                 release_memory()
             with suppress(UserError, NotFound, OSError):
-                if _export_snapshot(pipeline, job_id, export.mode, export.side).path == out:
+                if _export_snapshot(pipeline, job_id, export.mode, export.side, export.format).path == out:
                     with pipeline.export_cleanup_access(job_id) as allowed:
                         if allowed:
                             _cleanup_exports(export)
-    return _export_result(doc, export.job, export.mode, out, export.digest, pages)
+    return _export_result(doc, export.job, export.mode, out, export.digest, meta, export.format)
 
 
 def _lookup_export(
-    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, format: ExportFormat = "pdf"
 ) -> tuple[_Export, ExportResult | None]:
     with pipeline.export_access(job_id) as allowed:
         if not allowed:
             raise NotFound("任务不存在")
-        export = _export_snapshot(pipeline, job_id, mode, side)
-        pages = _read_export_meta(export.path)
-        if pages is None:
+        export = _export_snapshot(pipeline, job_id, mode, side, format)
+        meta = _published_meta(export.path, format)
+        if meta is None:
             return export, None
         doc = load_document(pipeline.deps, job_id, export.job.content_version)
-        return export, _export_result(doc, export.job, mode, export.path, export.digest, pages)
+        return export, _export_result(doc, export.job, mode, export.path, export.digest, meta, format)
 
 
-def published_export(pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, digest: str) -> ExportResult:
+def published_export(
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, digest: str, format: ExportFormat = "pdf"
+) -> ExportResult:
     """在调用方持有下载保护期间读取已提交的快照。"""
     job = get_job(pipeline, job_id)
-    path = _export_path(pipeline, job_id, mode, side, digest)
-    pages = _read_export_meta(path)
-    if pages is None:
+    path = _export_path(pipeline, job_id, mode, side, digest, format)
+    meta = _published_meta(path, format)
+    if meta is None:
         raise NotFound("导出快照已失效，请重新下载")
-    return _export_result(load_document(pipeline.deps, job_id, job.content_version), job, mode, path, digest, pages)
+    return _export_result(
+        load_document(pipeline.deps, job_id, job.content_version), job, mode, path, digest, meta, format
+    )
 
 
 def export_job(pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side = "right") -> tuple[str, Path]:
-    """兼容同步调用，按格式和译文快照复用磁盘缓存。"""
+    """兼容同步调用，按译文快照复用保版式 PDF。"""
     export, cached = _lookup_export(pipeline, job_id, mode, side)
     if cached is not None:
         return cached.filename, cached.path
@@ -650,11 +737,12 @@ def export_job(pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side = "
         return result.filename, result.path
 
 
-async def prepare_export(pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side = "right") -> ExportResult:
-    export, cached = await run_thread(_lookup_export, pipeline, job_id, mode, side)
+async def prepare_export(
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side = "right", format: ExportFormat = "pdf"
+) -> ExportResult:
+    export, cached = await run_thread(_lookup_export, pipeline, job_id, mode, side, format)
     if cached is not None:
         return cached
-
     return await pipeline.export_once(export.path, lambda: _render_export_async(pipeline, export))
 
 
@@ -667,16 +755,16 @@ async def _render_export_async(pipeline: Pipeline, export: _Export) -> ExportRes
 
 
 async def start_export(
-    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, format: ExportFormat = "pdf"
 ) -> tuple[str, ExportResult | None]:
-    export, cached = await run_thread(_lookup_export, pipeline, job_id, mode, side)
+    export, cached = await run_thread(_lookup_export, pipeline, job_id, mode, side, format)
     if cached is None:
         pipeline.start_export(export.path, lambda: _render_export_async(pipeline, export))
     return export.digest, cached
 
 
 async def export_status(
-    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, digest: str
+    pipeline: Pipeline, job_id: str, mode: ExportMode, side: Side, digest: str, format: ExportFormat = "pdf"
 ) -> tuple[Literal["preparing", "ready", "failed", "expired"], ExportResult | None, str]:
     def lookup() -> ExportResult | None:
         with pipeline.export_access(job_id) as allowed:
@@ -684,20 +772,42 @@ async def export_status(
                 raise NotFound("任务不存在")
             get_job(pipeline, job_id)
             try:
-                return published_export(pipeline, job_id, mode, side, digest)
+                return published_export(pipeline, job_id, mode, side, digest, format)
             except NotFound:
                 return None
 
-    path = _export_path(pipeline, job_id, mode, side, digest)
+    path = _export_path(pipeline, job_id, mode, side, digest, format)
     state, detail = pipeline.export_task_state(path)
     cached = await run_thread(lookup)
     if cached is not None:
         return "ready", cached, ""
-    # 在读取磁盘期间可能刚发布，保留在途状态，下一次轮询即可命中。
     if state == "preparing":
         return state, None, detail
     state, detail = pipeline.export_task_state(path)
     return state, None, detail
+
+
+async def flow_markdown(pipeline: Pipeline, job_id: str, mode: ExportMode, digest: str) -> ExportResult:
+    def lookup() -> _Export | ExportResult:
+        job = get_job(pipeline, job_id)
+        if job.status is not JobStatus.DONE:
+            raise UserError("任务完成后才能导出 Markdown")
+        try:
+            return published_export(pipeline, job_id, mode, "right", digest, "markdown")
+        except NotFound:
+            export = _export_snapshot(pipeline, job_id, mode, "right", "markdown")
+            if digest != export.digest:
+                raise Conflict("Markdown 快照已失效，请刷新文档后重试") from None
+            return export
+
+    state = await run_thread(lookup)
+    if isinstance(state, ExportResult):
+        return state
+    return await pipeline.export_once(state.path, lambda: _render_export_async(pipeline, state))
+
+
+def markdown_snapshot(pipeline: Pipeline, job_id: str, mode: ExportMode) -> str:
+    return _export_snapshot(pipeline, job_id, mode, "right", "markdown").digest
 
 
 def cancel_job(pipeline: Pipeline, job_id: str) -> Job:
@@ -758,6 +868,7 @@ class DocumentView(BaseModel):
     links: list[PdfLink] = []
     outline: list[OutlineItem] = []
     active_expansion: ExpansionOp | None = None
+    flow: dict[str, object] | None = None
 
 
 _RUN_IN_HEADING = re.compile(r"^\s*<(b|i)>(.*?)</\1>", re.DOTALL)
@@ -784,7 +895,7 @@ def _run_in_prefixes(text: str) -> tuple[str, str]:
 def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[OutlineItem]:
     """目录以原文为准：优先用 PDF 书签；没有书签时用识别出的标题，按编号（“3.1” → 二级）定层级。
     每项尽量配上对应标题段落的译文。"""
-    first = {s.block_ids[0]: s for s in segments}
+    first = {s.block_ids[0]: s for s in segments if s.block_ids}
     paper = paper_title_blocks(doc.pages)
     paper_blocks = {b.id for b in paper}
     heads = []
@@ -874,7 +985,8 @@ def build_outline(pdf: Path, doc: Document, segments: list[Segment]) -> list[Out
                 level = 1
             else:
                 level = block.level if block.level is not None else 1
-        out.append(OutlineItem(title=text, level=max(1, min(int(level), 4)), page=block.page, top=block.bbox.y0,
+        top = block.bbox.y0 if math.isfinite(block.bbox.y0) else 0.0
+        out.append(OutlineItem(title=text, level=max(1, min(int(level), 4)), page=block.page, top=top,
                                translated=translated(seg), segment_id=seg.id if seg else None))  # fmt: skip
     return out
 
@@ -909,12 +1021,8 @@ def _raw_links(
         started = time.monotonic()
         log.info("开始提取阅读链接 job=%s", job_id)
         links = page_links(pipeline.deps.artifacts.path(job_id, "original.pdf"), doc, segments)
-        tmp = cache.with_suffix(".part")
-        try:
+        with pdf_destination(cache) as tmp:
             tmp.write_text(json.dumps([x.model_dump(mode="json") for x in links], ensure_ascii=False), encoding="utf-8")
-            tmp.replace(cache)
-        finally:
-            tmp.unlink(missing_ok=True)
         log.info("阅读链接已缓存 job=%s links=%d elapsed_ms=%d", job_id, len(links), _ms(started))
         return links
 
@@ -924,20 +1032,24 @@ def document_view(pipeline: Pipeline, job_id: str) -> DocumentView:
         if not allowed:
             raise NotFound("任务不存在")
         with pipeline.content_access():
-            job = get_job(pipeline, job_id)
+            job, segments = pipeline.deps.store.job_segments(job_id)
+            if job is None:
+                raise NotFound("任务不存在")
             if STAGES.index("segment") > (STAGES.index(job.stage) if job.stage in STAGES else len(STAGES)):
                 raise UserError("文档尚未解析完成")
-            segments = pipeline.deps.store.segments(job_id)
             active = pipeline.active_expansion(job_id)
-        doc = load_document(pipeline.deps, job_id, job.content_version)
+            doc = load_document(pipeline.deps, job_id, job.content_version)
         links: list[PdfLink] = []
+        raw: list[PdfLink] = []
         if job.status is JobStatus.DONE:
             raw = _raw_links(pipeline, job_id, doc, segments, job.content_version)
             links = place_links(raw, doc, segments, _reader_text)
         outline = build_outline(pipeline.deps.artifacts.path(job_id, "original.pdf"), doc, segments)
+        assembled = assemble_flow(job, doc, segments, raw)
         return DocumentView(
-            job=job, document=doc, segments=segments, links=links, outline=outline, active_expansion=active
-        )
+            job=job, document=doc, segments=segments, links=links, outline=outline, active_expansion=active,
+            flow=assembled.payload(job, segments, outline) if assembled is not None else None,
+        )  # fmt: skip
 
 
 def _segment(pipeline: Pipeline, segment_id: str) -> Segment:
@@ -945,20 +1057,6 @@ def _segment(pipeline: Pipeline, segment_id: str) -> Segment:
     if seg is None:
         raise NotFound("段落不存在")
     return seg
-
-
-def _record(
-    pipeline: Pipeline, before: Segment, after: Segment, action: RevisionAction, reverts: int | None = None
-) -> None:
-    pipeline.deps.store.add_revision(_revision(before, after, action, reverts))
-
-
-def _revision(before: Segment, after: Segment, action: RevisionAction, reverts: int | None = None) -> Revision:
-    return Revision(
-        job_id=after.job_id, segment_id=after.id, action=action, reverts=reverts,
-        before=before.target, before_status=before.status, before_quality=before.quality,
-        after=after.target, after_status=after.status, after_quality=after.quality,
-    )  # fmt: skip
 
 
 def edit_segment(
@@ -1003,9 +1101,10 @@ def edit_segment(
         if updated_formulas is not None:
             seg.formulas = updated_formulas
         seg.failure_reason = ""
-        pipeline.deps.store.save_segments([seg])
-        if before.target != seg.target:
-            _record(pipeline, before, seg, "edit")
+        try:
+            pipeline.deps.store.commit_edit(before, seg)
+        except RetranslateConflict as exc:
+            raise Conflict(str(exc)) from exc
         return seg
     finally:
         pipeline.end_mutation(seg.job_id)
@@ -1076,28 +1175,10 @@ def revert_revision(pipeline: Pipeline, revision_id: int) -> Segment:
     if not pipeline.begin_mutation(rev.job_id):
         raise UserError(pipeline.mutation_blocked_message(rev.job_id))
     try:
-        seg = _segment(pipeline, rev.segment_id)
-        before = seg.model_copy()
-        seg.target, seg.status, seg.quality = rev.before, rev.before_status, rev.before_quality
-        store.save_segments([seg])
-        undo = store.add_revision(
-            Revision(
-                job_id=seg.job_id, segment_id=seg.id, action="revert", reverts=rev.id,
-                before=before.target, before_status=before.status, before_quality=before.quality,
-                after=seg.target, after_status=seg.status, after_quality=seg.quality,
-            )
-        )  # fmt: skip
-        later = [
-            r.model_copy(update={"reverted_by": undo.id})
-            for r in store.revisions(seg.job_id)
-            if r.segment_id == seg.id
-            and r.id >= rev.id
-            and r.id != undo.id
-            and r.action != "revert"
-            and r.reverted_by is None
-        ]
-        store.save_revisions(later)
-        return seg
+        try:
+            return store.commit_revert(rev.id)
+        except RetranslateConflict as exc:
+            raise Conflict(str(exc)) from exc
     finally:
         pipeline.end_mutation(rev.job_id)
 
@@ -1243,7 +1324,9 @@ async def _retranslate_segments(
                 out.target, out.status, out.quality = before.target, before.status, before.quality
                 notice = "本次重翻未通过校验，已保留原有译文"
             if applied:
-                revisions_to_add.append(_revision(before, out, "careful" if quality == "careful" else "retranslate"))
+                revisions_to_add.append(
+                    revision_between(before, out, "careful" if quality == "careful" else "retranslate")
+                )
             results.append((out, applied, notice))
         try:
             deps.store.commit_retranslate(
@@ -1309,28 +1392,35 @@ def formula_crop(pipeline: Pipeline, segment_id: str, key: str) -> bytes:
     return crop_png(pipeline.deps.artifacts.path(seg.job_id, "original.pdf"), ref.page, ref.bbox)
 
 
-_COPYABLE_MEDIA_TYPES = frozenset({BlockType.FIGURE, BlockType.TABLE})
-
-
-def block_crop(pipeline: Pipeline, job_id: str, block_id: str) -> bytes:
-    """按 MinerU 解析出的图表/表格坐标从 original.pdf 高清裁剪白底 PNG。"""
+def _crop_spec(
+    pipeline: Pipeline,
+    job_id: str,
+    block_id: str,
+    version: int | None,
+) -> tuple[int, CropSpec]:
     deps = pipeline.deps
-    with pipeline.export_access(job_id) as allowed:
-        if not allowed:
-            raise NotFound("任务不存在")
-        with pipeline.content_access():
-            job = get_job(pipeline, job_id)
-        doc = load_document(deps, job_id, job.content_version)
-        block = doc.block(block_id)
-        if block is None or block.type not in _COPYABLE_MEDIA_TYPES:
-            raise NotFound("图表不存在")
-        pdf = deps.artifacts.path(job_id, "original.pdf")
-        if not pdf.is_file():
-            raise NotFound("原文件不存在")
-        png = crop_block_png(pdf, block.page, block.bbox)
-    if not png:
+    with pipeline.content_access():
+        job = get_job(pipeline, job_id)
+        selected = version or job.content_version
+        if selected > job.content_version:
+            raise NotFound("版面版本尚未发布")
+    try:
+        return selected, pipeline.crops.request(
+            deps.artifacts, job_id, selected, block_id, lambda: load_document(deps, job_id, selected)
+        )
+    except CropMissing as exc:
+        raise NotFound(str(exc)) from exc
+
+
+async def block_crop(pipeline: Pipeline, job_id: str, block_id: str, version: int | None = None) -> Path:
+    selected, spec = await run_thread(_crop_spec, pipeline, job_id, block_id, version)
+    try:
+        path = await pipeline.crops.get((job_id, selected, block_id), spec, lambda: pipeline.export_access(job_id))
+    except CropMissing as exc:
+        raise NotFound(str(exc)) from exc
+    if path is None:
         raise NotFound("图表区域为空")
-    return png
+    return path
 
 
 class Estimate(BaseModel):

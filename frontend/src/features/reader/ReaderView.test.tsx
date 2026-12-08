@@ -785,6 +785,11 @@ describe("阅读位置恢复、手动段落定位与虚拟化搜索", () => {
     const items = Array.from(container.querySelectorAll<HTMLLIElement>(".outline li"));
     const btns = Array.from(container.querySelectorAll<HTMLButtonElement>(".outline .outline-item"));
     expect(items.map((li) => li.style.paddingLeft)).toEqual(["0px", "0px", "28px"]);
+    expect(Array.from(container.querySelectorAll<HTMLElement>(".outline .outline-page")).map((el) => el.textContent)).toEqual([
+      "P01",
+      "P01",
+      "P02",
+    ]);
     // 第 1 页顶部应亮 Abstract（而非同页末尾 1 Introduction）
     expect(btns[0]!.classList.contains("on")).toBe(true);
     expect(btns[1]!.classList.contains("on")).toBe(false);

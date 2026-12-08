@@ -847,6 +847,112 @@
     }
    }
   },
+  "/api/jobs/{job_id}/flow/markdown": {
+   "get": {
+    "tags": [
+     "jobs"
+    ],
+    "summary": "Flow Markdown",
+    "operationId": "flow_markdown_api_jobs__job_id__flow_markdown_get",
+    "parameters": [
+     {
+      "name": "job_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Job Id"
+      }
+     },
+     {
+      "name": "v",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^[0-9a-f]{16}$",
+       "title": "V"
+      }
+     },
+     {
+      "name": "mode",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "enum": [
+        "mono",
+        "dual"
+       ],
+       "type": "string",
+       "default": "mono",
+       "title": "Mode"
+      }
+     },
+     {
+      "name": "download",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false,
+       "title": "Download"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "text/markdown; charset=utf-8": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "任务尚未完成",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorOut"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "任务不存在",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorOut"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Markdown 快照已失效",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/jobs/{job_id}/files/{name}": {
    "get": {
     "tags": [
@@ -953,6 +1059,23 @@
        "default": false,
        "title": "Download"
       }
+     },
+     {
+      "name": "v",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "integer",
+         "minimum": 1
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "V"
+      }
      }
     ],
     "responses": {
@@ -961,6 +1084,23 @@
       "content": {
        "application/json": {
         "schema": {}
+       }
+      }
+     },
+     "503": {
+      "description": "裁图服务正忙",
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorOut"
+        }
        }
       }
      },
@@ -1038,6 +1178,23 @@
        ],
        "title": "Snapshot"
       }
+     },
+     {
+      "name": "format",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "enum": [
+        "pdf",
+        "reflow_pdf",
+        "markdown",
+        "markdown_zip",
+        "html"
+       ],
+       "type": "string",
+       "default": "pdf",
+       "title": "Format"
+      }
      }
     ],
     "responses": {
@@ -1106,6 +1263,23 @@
        "type": "string",
        "default": "right",
        "title": "Side"
+      }
+     },
+     {
+      "name": "format",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "enum": [
+        "pdf",
+        "reflow_pdf",
+        "markdown",
+        "markdown_zip",
+        "html"
+       ],
+       "type": "string",
+       "default": "pdf",
+       "title": "Format"
       }
      }
     ],
@@ -1413,6 +1587,23 @@
        "default": "right",
        "title": "Side"
       }
+     },
+     {
+      "name": "format",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "enum": [
+        "pdf",
+        "reflow_pdf",
+        "markdown",
+        "markdown_zip",
+        "html"
+       ],
+       "type": "string",
+       "default": "pdf",
+       "title": "Format"
+      }
      }
     ],
     "responses": {
@@ -1502,6 +1693,23 @@
        "type": "string",
        "default": "right",
        "title": "Side"
+      }
+     },
+     {
+      "name": "format",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "enum": [
+        "pdf",
+        "reflow_pdf",
+        "markdown",
+        "markdown_zip",
+        "html"
+       ],
+       "type": "string",
+       "default": "pdf",
+       "title": "Format"
       }
      }
     ],
@@ -3862,6 +4070,16 @@
       "type": "array",
       "title": "Outline",
       "default": []
+     },
+     "flow": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/FlowDocumentOut"
+       },
+       {
+        "type": "null"
+       }
+      ]
      }
     },
     "type": "object",
@@ -3925,6 +4143,19 @@
      "detail"
     ],
     "title": "EnvLockItem"
+   },
+   "ErrorOut": {
+    "properties": {
+     "detail": {
+      "type": "string",
+      "title": "Detail"
+     }
+    },
+    "type": "object",
+    "required": [
+     "detail"
+    ],
+    "title": "ErrorOut"
    },
    "Estimate": {
     "properties": {
@@ -4284,6 +4515,540 @@
      "snapshot"
     ],
     "title": "ExportStatusOut"
+   },
+   "FlowDocumentOut": {
+    "properties": {
+     "content_version": {
+      "type": "integer",
+      "title": "Content Version"
+     },
+     "text_protocol": {
+      "type": "string",
+      "const": "flow-text-v1",
+      "title": "Text Protocol",
+      "default": "flow-text-v1"
+     },
+     "markdown_version": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Markdown Version"
+     },
+     "translated_pages": {
+      "items": {
+       "type": "integer"
+      },
+      "type": "array",
+      "title": "Translated Pages"
+     },
+     "front_matter": {
+      "items": {
+       "oneOf": [
+        {
+         "$ref": "#/components/schemas/FlowSegmentNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowTextNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowMediaNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowPageGapNodeOut"
+        }
+       ],
+       "discriminator": {
+        "propertyName": "kind",
+        "mapping": {
+         "media": "#/components/schemas/FlowMediaNodeOut",
+         "page_gap": "#/components/schemas/FlowPageGapNodeOut",
+         "segment": "#/components/schemas/FlowSegmentNodeOut",
+         "text": "#/components/schemas/FlowTextNodeOut"
+        }
+       }
+      },
+      "type": "array",
+      "title": "Front Matter"
+     },
+     "nodes": {
+      "items": {
+       "oneOf": [
+        {
+         "$ref": "#/components/schemas/FlowSegmentNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowTextNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowMediaNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowPageGapNodeOut"
+        }
+       ],
+       "discriminator": {
+        "propertyName": "kind",
+        "mapping": {
+         "media": "#/components/schemas/FlowMediaNodeOut",
+         "page_gap": "#/components/schemas/FlowPageGapNodeOut",
+         "segment": "#/components/schemas/FlowSegmentNodeOut",
+         "text": "#/components/schemas/FlowTextNodeOut"
+        }
+       }
+      },
+      "type": "array",
+      "title": "Nodes"
+     },
+     "outline_targets": {
+      "items": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "type": "array",
+      "title": "Outline Targets"
+     }
+    },
+    "type": "object",
+    "required": [
+     "content_version",
+     "translated_pages",
+     "front_matter",
+     "nodes",
+     "outline_targets"
+    ],
+    "title": "FlowDocumentOut"
+   },
+   "FlowLinkOut": {
+    "properties": {
+     "side": {
+      "type": "string",
+      "enum": [
+       "source",
+       "target"
+      ],
+      "title": "Side"
+     },
+     "source_block_id": {
+      "type": "string",
+      "title": "Source Block Id"
+     },
+     "from_cp": {
+      "type": "integer",
+      "minimum": 0.0,
+      "title": "From Cp"
+     },
+     "to_cp": {
+      "type": "integer",
+      "exclusiveMinimum": 0.0,
+      "title": "To Cp"
+     },
+     "render_key": {
+      "type": "string",
+      "title": "Render Key"
+     },
+     "uri": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Uri"
+     },
+     "dest_page": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dest Page"
+     },
+     "dest_y": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dest Y"
+     },
+     "dest_block_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dest Block Id"
+     },
+     "dest_node_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dest Node Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "side",
+     "source_block_id",
+     "from_cp",
+     "to_cp",
+     "render_key"
+    ],
+    "title": "FlowLinkOut"
+   },
+   "FlowMediaNodeOut": {
+    "properties": {
+     "kind": {
+      "type": "string",
+      "const": "media",
+      "title": "Kind"
+     },
+     "id": {
+      "type": "string",
+      "title": "Id"
+     },
+     "page": {
+      "type": "integer",
+      "title": "Page"
+     },
+     "block_id": {
+      "type": "string",
+      "title": "Block Id"
+     },
+     "media_type": {
+      "type": "string",
+      "enum": [
+       "figure",
+       "table",
+       "formula",
+       "code"
+      ],
+      "title": "Media Type"
+     },
+     "raw_text": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Raw Text"
+     },
+     "latex": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Latex"
+     },
+     "formula_number": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Formula Number"
+     },
+     "before": {
+      "items": {
+       "anyOf": [
+        {
+         "$ref": "#/components/schemas/FlowSegmentNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowTextNodeOut"
+        }
+       ]
+      },
+      "type": "array",
+      "title": "Before"
+     },
+     "after": {
+      "items": {
+       "anyOf": [
+        {
+         "$ref": "#/components/schemas/FlowSegmentNodeOut"
+        },
+        {
+         "$ref": "#/components/schemas/FlowTextNodeOut"
+        }
+       ]
+      },
+      "type": "array",
+      "title": "After"
+     }
+    },
+    "type": "object",
+    "required": [
+     "kind",
+     "id",
+     "page",
+     "block_id",
+     "media_type",
+     "raw_text",
+     "latex",
+     "before",
+     "after"
+    ],
+    "title": "FlowMediaNodeOut"
+   },
+   "FlowPageGapNodeOut": {
+    "properties": {
+     "kind": {
+      "type": "string",
+      "const": "page_gap",
+      "title": "Kind"
+     },
+     "id": {
+      "type": "string",
+      "title": "Id"
+     },
+     "page": {
+      "type": "integer",
+      "title": "Page"
+     },
+     "reason": {
+      "type": "string",
+      "enum": [
+       "not_published",
+       "missing_layout",
+       "unreadable",
+       "empty"
+      ],
+      "title": "Reason"
+     }
+    },
+    "type": "object",
+    "required": [
+     "kind",
+     "id",
+     "page",
+     "reason"
+    ],
+    "title": "FlowPageGapNodeOut"
+   },
+   "FlowSegmentNodeOut": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "title": "Id"
+     },
+     "page": {
+      "type": "integer",
+      "title": "Page"
+     },
+     "role": {
+      "type": "string",
+      "enum": [
+       "title",
+       "heading",
+       "paragraph",
+       "caption",
+       "footnote",
+       "reference"
+      ],
+      "title": "Role"
+     },
+     "level": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "enum": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Level"
+     },
+     "source_render_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source Render Key"
+     },
+     "links": {
+      "items": {
+       "$ref": "#/components/schemas/FlowLinkOut"
+      },
+      "type": "array",
+      "title": "Links"
+     },
+     "kind": {
+      "type": "string",
+      "const": "segment",
+      "title": "Kind"
+     },
+     "segment_id": {
+      "type": "string",
+      "title": "Segment Id"
+     },
+     "target_render_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Target Render Key"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "page",
+     "role",
+     "level",
+     "source_render_key",
+     "links",
+     "kind",
+     "segment_id",
+     "target_render_key"
+    ],
+    "title": "FlowSegmentNodeOut"
+   },
+   "FlowTextNodeOut": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "title": "Id"
+     },
+     "page": {
+      "type": "integer",
+      "title": "Page"
+     },
+     "role": {
+      "type": "string",
+      "enum": [
+       "title",
+       "heading",
+       "paragraph",
+       "caption",
+       "footnote",
+       "reference"
+      ],
+      "title": "Role"
+     },
+     "level": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "enum": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Level"
+     },
+     "source_render_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source Render Key"
+     },
+     "links": {
+      "items": {
+       "$ref": "#/components/schemas/FlowLinkOut"
+      },
+      "type": "array",
+      "title": "Links"
+     },
+     "kind": {
+      "type": "string",
+      "const": "text",
+      "title": "Kind"
+     },
+     "block_id": {
+      "type": "string",
+      "title": "Block Id"
+     },
+     "raw_text": {
+      "type": "string",
+      "title": "Raw Text"
+     },
+     "formulas": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object",
+      "title": "Formulas"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "page",
+     "role",
+     "level",
+     "source_render_key",
+     "links",
+     "kind",
+     "block_id",
+     "raw_text",
+     "formulas"
+    ],
+    "title": "FlowTextNodeOut"
    },
    "FormulaOut": {
     "properties": {
@@ -5862,6 +6627,34 @@
       "type": "string",
       "format": "date-time",
       "title": "Created At"
+     },
+     "before_formulas": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Before Formulas"
+     },
+     "after_formulas": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Formulas"
      }
     },
     "type": "object",

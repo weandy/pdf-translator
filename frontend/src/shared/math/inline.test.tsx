@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InlineMathText } from "@/shared/math/inline";
+import { captionNoCpLen } from "@/shared/text/flowText";
+import { spaceCjkLatin } from "@/shared/text/typeset";
 
 describe("行内公式两侧的富文本样式", () => {
   let host: HTMLDivElement;
@@ -83,5 +85,94 @@ describe("行内公式两侧的富文本样式", () => {
     expect(host.querySelector("img")?.getAttribute("src")).toBe("/synthetic/m1.png");
     expect(host.querySelector("b")).toBeNull();
     expect(host.textContent).toBe("普通");
+  });
+
+  it("cpLinks 支持码点区间渲染、保留锚点内空格并拒绝跨公式屏障", async () => {
+    const jump = vi.fn();
+    const raw = "参见Fig. 1与<m1/>后文[12]";
+    const spaced = spaceCjkLatin(raw);
+    // 紧凑串: 参见Fig.1与后文[12] (公式屏障在 8 处)
+    await act(async () =>
+      root.render(
+        <InlineMathText
+          text={spaced}
+          formulas={{ m1: { latex: "x" } }}
+          fallbackUrl={() => ""}
+          cpLinks={[
+            { from_cp: 2, to_cp: 7, onActivate: jump },
+            { from_cp: 7, to_cp: 9, href: "https://example.test/blocked" },
+            { from_cp: 10, to_cp: 14, href: "https://example.test/ref" },
+          ]}
+        />,
+      ),
+    );
+    const anchors = [...host.querySelectorAll<HTMLAnchorElement>("a.ref-link")];
+    expect(anchors.map((a) => a.textContent)).toEqual(["Fig. 1", "[12]"]);
+    expect(anchors[1]?.getAttribute("href")).toBe("https://example.test/ref");
+    expect(anchors[1]?.getAttribute("target")).toBe("_blank");
+    await act(async () => anchors[0]?.click());
+    expect(jump).toHaveBeenCalledTimes(1);
+  });
+
+  it("cpLinks 在非 BMP 数学字符代理对与组合符文本中精确切片不断裂", async () => {
+    await act(async () =>
+      root.render(
+        <InlineMathText
+          text={"空间 𝔛 与 e\u0301 见 𝔛[1]"}
+          formulas={{}}
+          fallbackUrl={() => ""}
+          cpLinks={[
+            { from_cp: 2, to_cp: 3, href: "https://example.test/sym" },
+            { from_cp: 7, to_cp: 11, href: "https://example.test/ref" },
+          ]}
+        />,
+      ),
+    );
+    expect([...host.querySelectorAll("a.ref-link")].map((a) => a.textContent)).toEqual(["𝔛", "𝔛[1]"]);
+  });
+
+  it("captionNoCpLen 与 cpLinks 单趟渲染图注编号加粗与正文链接且零偏移", async () => {
+    const raw = "图 4. 参见 Fig. 1 与 <m1/> 后文";
+    // 紧凑串: 图4.参见Fig.1与后文，编号 "图4." 占 3 个码点，"Fig.1" 在 [5, 10)
+    await act(async () =>
+      root.render(
+        <InlineMathText
+          text={raw}
+          formulas={{ m1: { latex: "y" } }}
+          fallbackUrl={() => ""}
+          captionNoCpLen={captionNoCpLen(raw)}
+          cpLinks={[{ from_cp: 5, to_cp: 10, href: "https://example.test/fig1" }]}
+          highlight="Fig. 1"
+        />,
+      ),
+    );
+    expect([...host.querySelectorAll("span.no")].map((el) => el.textContent)).toEqual(["图 4."]);
+    const link = host.querySelector("a.ref-link");
+    expect(link?.textContent).toBe("Fig. 1");
+    expect(link?.querySelector("mark.term-highlight")?.textContent).toBe("Fig. 1");
+  });
+
+  it("图注编号跨标签或与链接重叠时不产生嵌套链接", async () => {
+    const raw = "<i>Fig.</i> 1a: 见 [3]";
+    // 紧凑串: Fig.1a:见[3]，编号 "Fig.1a:" 占 7 个码点，"[3]" 在 [8, 11)
+    await act(async () =>
+      root.render(
+        <InlineMathText
+          text={raw}
+          formulas={{}}
+          fallbackUrl={() => ""}
+          captionNoCpLen={captionNoCpLen(raw)}
+          cpLinks={[
+            { from_cp: 4, to_cp: 6, href: "https://example.test/cap" },
+            { from_cp: 8, to_cp: 11, href: "https://example.test/ref" },
+          ]}
+        />,
+      ),
+    );
+    expect([...host.querySelectorAll("span.no")].map((el) => el.textContent)).toEqual(["Fig.", "1a", ":"]);
+    const anchors = [...host.querySelectorAll<HTMLAnchorElement>("a.ref-link")];
+    expect(anchors.map((a) => a.textContent)).toEqual(["1a", "[3]"]);
+    expect(anchors[0]?.querySelector("span.no")?.textContent).toBe("1a");
+    expect(host.querySelector("a a")).toBeNull();
   });
 });

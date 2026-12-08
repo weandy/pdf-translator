@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from pdftr.domain.expansion import ExpansionOp, ExpansionStatus
-from pdftr.domain.ir import Revision, Segment, SegmentStatus
+from pdftr.domain.ir import Revision, Segment, SegmentStatus, revision_between
 from pdftr.domain.job import Job, JobStatus
 from pdftr.domain.stats import AdminStatsSnapshot, OverviewFailureSummary, StatsOut
 from pdftr.domain.submissions import (
@@ -368,6 +368,66 @@ class SqliteStore:
         )
 
     @retry_busy
+    def job_segments(self, job_id: str) -> tuple[Job | None, list[Segment]]:
+        # 显式读事务确保其他 SQLite 连接的发布或修订不会拆分两次读。
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                row = self._db.execute("SELECT data FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                rows = self._db.execute("SELECT data FROM segments WHERE job_id = ? ORDER BY idx", (job_id,)).fetchall()
+            finally:
+                self._db.rollback()
+        job = Job.model_validate_json(row[0]) if row else None
+        return job, [Segment.model_validate_json(r[0]) for r in rows]
+
+    def _revision_segment(self, job_id: str, segment_id: str) -> Segment:
+        job_row = self._db.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if job_row is None or job_row[0] != JobStatus.DONE:
+            raise RetranslateConflict("任务已变化，请刷新后重试")
+        row = self._db.execute("SELECT data FROM segments WHERE job_id = ? AND id = ?", (job_id, segment_id)).fetchone()
+        if row is None:
+            raise RetranslateConflict("段落已变化，请刷新后重试")
+        return Segment.model_validate_json(row[0])
+
+    @retry_busy
+    def commit_edit(self, before: Segment, after: Segment) -> None:
+        with self._lock, write_tx(self._db):
+            if self._revision_segment(before.job_id, before.id) != before:
+                raise RetranslateConflict("段落已变化，请刷新后重试")
+            self._save_segments([after])
+            if before.target != after.target or before.formulas != after.formulas:
+                self._insert_revision(revision_between(before, after, "edit"))
+
+    @retry_busy
+    def commit_revert(self, revision_id: int) -> Segment:
+        with self._lock, write_tx(self._db):
+            row = self._db.execute("SELECT data FROM revisions WHERE id = ?", (revision_id,)).fetchone()
+            rev = Revision.model_validate_json(row[0]) if row else None
+            if rev is None or rev.action == "revert" or rev.reverted_by is not None:
+                raise RetranslateConflict("修改记录已变化，请刷新后重试")
+            before = self._revision_segment(rev.job_id, rev.segment_id)
+            after = before.model_copy(update={
+                "target": rev.before, "status": rev.before_status, "quality": rev.before_quality,
+                "formulas": before.formulas if rev.before_formulas is None else rev.before_formulas,
+            })  # fmt: skip
+            self._save_segments([after])
+            undo = self._insert_revision(revision_between(before, after, "revert", reverts=rev.id))
+            rows = self._db.execute(
+                "SELECT data FROM revisions WHERE job_id = ? AND segment_id = ? AND id >= ? AND id < ?",
+                (rev.job_id, rev.segment_id, rev.id, undo.id),
+            ).fetchall()
+            affected = (Revision.model_validate_json(item[0]) for item in rows)
+            self._db.executemany(
+                "UPDATE revisions SET data = ? WHERE id = ?",
+                [
+                    (item.model_copy(update={"reverted_by": undo.id}).model_dump_json(), item.id)
+                    for item in affected
+                    if item.action != "revert" and item.reverted_by is None
+                ],
+            )
+        return after
+
+    @retry_busy
     def commit_retranslate(
         self,
         *,
@@ -390,8 +450,12 @@ class SqliteStore:
                 if row is None or Segment.model_validate_json(row[0]) != before:
                     raise RetranslateConflict("段落已变化，请刷新后重试")
             self._save_segments(updated_segments)
+            by_id = {segment.id: segment for segment in updated_segments}
             for rev in revisions_to_add:
-                self._insert_revision(rev)
+                self._insert_revision(rev.model_copy(update={
+                    "before_formulas": expected_before[rev.segment_id].formulas,
+                    "after_formulas": by_id[rev.segment_id].formulas,
+                }))  # fmt: skip
             if cost_delta_cny is not None or used_fallback:
                 if cost_delta_cny is not None:
                     job.cost_cny = (job.cost_cny or 0) + cost_delta_cny
